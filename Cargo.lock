@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-vnc"
-version = "0.4.1"
+version = "0.5.1"
 dependencies = [
  "des",
  "flate2",
