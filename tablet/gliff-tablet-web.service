@@ -2,7 +2,7 @@
 Description=gliff: the page that shows the tablet screen, on port 6080
 
 [Service]
-Environment=GLIFF_CONFIG_DIR=@CONFIG@
-ExecStart=@DATA@/venv/bin/python @DATA@/tablet-web.py
+Environment=@CONFIG_ENV@
+ExecStart=@PYTHON@ @BRIDGE@
 Restart=on-failure
 RestartSec=2

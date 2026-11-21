@@ -8,9 +8,19 @@ iOS 8.
 
 ## Set up
 
+Run the installer on the Linux desktop that provides the screen. It needs
+Hyprland, a running systemd user session, and Python 3 with `venv` and pip.
+
 ```
 bin/install-tablet
-sudo ufw allow from <tablet address> to any port 6080 proto tcp
+```
+
+The installer looks for a compatible `gliff-server` in `~/.local/bin`, on
+`PATH`, and in this checkout's release build. It skips builds that lack the
+tablet options. To use a specific build, pass its path:
+
+```
+GLIFF_SERVER=/path/to/gliff-server bin/install-tablet
 ```
 
 The installer puts the page and its bridge in `~/.local/share/gliff-tablet` (under `XDG_DATA_HOME` when it is set)
@@ -18,8 +28,16 @@ The installer puts the page and its bridge in `~/.local/share/gliff-tablet` (und
 its checksum, and websockify in a virtualenv) and two user units:
 
 - `gliff-tablet-vnc`: the new screen, served over VNC on 127.0.0.1:5900
-  only. Its side, alignment and size come from `~/.config/gliff/tablet.env`.
+  only. Its side, alignment and size come from `gliff/tablet.env` under
+  `XDG_CONFIG_HOME` (default `~/.config`).
 - `gliff-tablet-web`: the page and the bridge to that screen, on port 6080.
+
+If the desktop has a firewall, allow TCP port 6080 from the tablet's address.
+For example, on a desktop using UFW:
+
+```
+sudo ufw allow from <tablet address> to any port 6080 proto tcp
+```
 
 ## Use
 

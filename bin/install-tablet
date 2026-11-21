@@ -3,7 +3,7 @@
 # bridge in ~/.local/share/gliff-tablet, and the two user units the tablet
 # button in gliff's window starts and stops. See docs/tablet.md.
 set -eu
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gliff-tablet"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 # Where gliff's window keeps the password and tablet.env, which follows
@@ -13,18 +13,58 @@ NOVNC_VERSION=0.6.2   # the last noVNC without ES modules: it runs on iOS 8
 NOVNC_SHA256=70a27fe472b901faef7235a61e01aed884ec8c2234a666844acfd9da7e5bcf9b
 WEBSOCKIFY_VERSION=0.13.0
 
-# The server needs --vnc: the installed one if it has it, else this tree's.
+supports_tablet() {
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    help=$("$1" --help 2>/dev/null) || return 1
+    for option in vnc headless size position align vnc-password-file; do
+        printf '%s\n' "$help" | grep -Eq "^[[:space:]]*--$option([[:space:]]|$)" || return 1
+    done
+}
+
+absolute_path() {
+    case $1 in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+
+find_server_on_path() {
+    search=${PATH:-}:
+    while [ -n "$search" ]; do
+        dir=${search%%:*}
+        search=${search#*:}
+        if supports_tablet "${dir:-.}/gliff-server"; then
+            absolute_path "${dir:-.}/gliff-server"
+            return
+        fi
+    done
+    return 1
+}
+
+# Prefer an explicit choice, then a user installation. A system gliff-server
+# earlier on PATH may be the upstream build without the tablet options.
 SERVER="${GLIFF_SERVER:-}"
-if [ -z "$SERVER" ]; then
-    if command -v gliff-server >/dev/null && gliff-server --help 2>&1 | grep -q -- '--vnc'; then
-        SERVER="$(command -v gliff-server)"
-    elif [ -x "$ROOT/target/release/gliff-server" ] &&
-        "$ROOT/target/release/gliff-server" --help 2>&1 | grep -q -- '--vnc'; then
+if [ -n "$SERVER" ]; then
+    case $SERVER in
+        */*) ;;
+        *) SERVER=$(command -v "$SERVER") || SERVER= ;;
+    esac
+    if ! supports_tablet "$SERVER"; then
+        echo "GLIFF_SERVER must name an executable gliff-server with tablet options." >&2
+        exit 1
+    fi
+    SERVER=$(absolute_path "$SERVER")
+else
+    if supports_tablet "$HOME/.local/bin/gliff-server"; then
+        SERVER="$HOME/.local/bin/gliff-server"
+    elif SERVER=$(find_server_on_path); then
+        :
+    elif supports_tablet "$ROOT/target/release/gliff-server"; then
         mkdir -p "$DEST"
         install -m 755 "$ROOT/target/release/gliff-server" "$DEST/gliff-server"
         SERVER="$DEST/gliff-server"
     else
-        echo "No gliff-server with --vnc: install this fork, or run cargo build --release first." >&2
+        echo "No gliff-server with tablet options: install a compatible build or run cargo build --release first." >&2
         exit 1
     fi
 fi
@@ -49,13 +89,40 @@ fi
 "$DEST/venv/bin/python" -m pip install --quiet --disable-pip-version-check \
     "websockify==$WEBSOCKIFY_VERSION"
 
-# The units name the directories chosen here, so a custom XDG_DATA_HOME or
-# XDG_CONFIG_HOME works as the default does.
-fill() {
-    sed -e "s|@SERVER@|$SERVER|g" -e "s|@DATA@|$DEST|g" -e "s|@CONFIG@|$CONFIG|g" "$1"
+# EnvironmentFile takes a path, while ExecStart and Environment take quoted
+# words. Escape systemd specifiers in both and variable expansion in arguments.
+python3 - "$ROOT/tablet" "$UNITS" "$SERVER" "$DEST" "$CONFIG" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+templates, units, server, data, config = map(Path, sys.argv[1:])
+
+
+def unit_path(path):
+    value = str(path)
+    if not path.is_absolute() or "\n" in value or "\r" in value:
+        raise SystemExit(f"Expected an absolute, single-line path: {value!r}")
+    return value.replace("%", "%%")
+
+
+def word(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+values = {
+    "SERVER": word(unit_path(server)),
+    "TABLET_ENV": unit_path(config / "tablet.env"),
+    "PASSWORD_FILE": word(unit_path(config / "vnc-password").replace("$", "$$")),
+    "CONFIG_ENV": word("GLIFF_CONFIG_DIR=" + unit_path(config)),
+    "PYTHON": word(unit_path(data / "venv/bin/python")),
+    "BRIDGE": word(unit_path(data / "tablet-web.py").replace("$", "$$")),
 }
-fill "$ROOT/tablet/gliff-tablet-vnc.service" > "$UNITS/gliff-tablet-vnc.service"
-fill "$ROOT/tablet/gliff-tablet-web.service" > "$UNITS/gliff-tablet-web.service"
+for name in ("gliff-tablet-vnc.service", "gliff-tablet-web.service"):
+    template = (templates / name).read_text(encoding="utf-8")
+    unit = re.sub(r"@([A-Z_]+)@", lambda match: values[match[1]], template)
+    (units / name).write_text(unit, encoding="utf-8")
+PY
 systemctl --user daemon-reload
 echo "Installed. Open gliff and use the tablet button, or: systemctl --user start gliff-tablet-web gliff-tablet-vnc"
 echo "Let the tablet reach port 6080, for example: sudo ufw allow from <tablet address> to any port 6080 proto tcp"
