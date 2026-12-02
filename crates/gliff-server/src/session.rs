@@ -1127,7 +1127,8 @@ impl Session {
         self.settings.bitrate = bitrate;
         self.settings.framerate = self.fps_cmd;
         self.settings.vbv_ms = vbv;
-        self.encoder.set_rate(bitrate, self.fps_cmd, vbv);
+        self.encoder
+            .set_rate(bitrate, self.fps_cmd, vbv, self.frame_id == 0);
     }
 
     /// Refit the stream for CPU encoding and notify the client before its
@@ -1425,17 +1426,20 @@ impl VideoEncoder {
     /// also cannot change its rate live — every change re-creates the
     /// encoders and costs a keyframe — so `cpu_rebuild_due` paces the
     /// rebuilds: a congestion cut at once, other moves only when large and
-    /// at most every two seconds.
-    fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
+    /// at most every two seconds. `force_cpu` bypasses that pacing before
+    /// the first frame is encoded.
+    fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32, force_cpu: bool) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
             Self::Cpu(enc) => {
                 let s = enc.settings();
-                if cpu_rebuild_due(
-                    (s.bitrate, s.framerate),
-                    (bitrate, framerate),
-                    enc.rebuilt_at().elapsed(),
-                ) {
+                if force_cpu
+                    || cpu_rebuild_due(
+                        (s.bitrate, s.framerate),
+                        (bitrate, framerate),
+                        enc.rebuilt_at().elapsed(),
+                    )
+                {
                     enc.set_rate(bitrate, framerate);
                 }
             }
@@ -1985,6 +1989,34 @@ mod tests {
                 assert_eq!(got, [ClientMsg::RequestKeyframe, ClientMsg::Pong { t: 3 }]);
             })
             .await;
+    }
+
+    #[test]
+    fn cpu_encoder_applies_startup_rate_without_rebuild_delay() {
+        let mut enc = VideoEncoder::Cpu(Box::new(
+            gliff_sw::Encoder::new(
+                gliff_sw::EncoderSettings {
+                    width: 640,
+                    height: 360,
+                    bitrate: 3_000_000,
+                    framerate: 30,
+                },
+                false,
+            )
+            .unwrap(),
+        ));
+        // Normal pacing blocks an immediate upward rebuild right after creation.
+        enc.set_rate(12_000_000, 30, 500, false);
+        let VideoEncoder::Cpu(sw) = &enc else {
+            unreachable!()
+        };
+        assert_eq!(sw.settings().bitrate, 3_000_000);
+        // Before frame 0, `force_cpu` applies the LAN startup rate right away.
+        enc.set_rate(12_000_000, 30, 500, true);
+        let VideoEncoder::Cpu(sw) = &enc else {
+            unreachable!()
+        };
+        assert_eq!(sw.settings().bitrate, 12_000_000);
     }
 
     #[test]
