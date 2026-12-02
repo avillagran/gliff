@@ -131,9 +131,11 @@ pub async fn update_server(host: &str) -> Outcome {
         Err(e) => return Outcome::Failed(format!("Cannot read {}: {e}", server.display())),
     };
     // The same remote process receives, validates and adopts the binary.
-    // Quote the embedded program as one argument to the remote shell.
-    let script = format!("'{}'", SCRIPT.replace('\'', "'\\''"));
-    let argv = ssh_argv(host, &[], &["python3", "-I", "-c", &script, &size]);
+    // Encode the script as hex so no backslashes or nested quotes pass through
+    // the remote login shell (Fish interprets `\\` inside single quotes).
+    let remote = update_server_remote_command(&size);
+    let remote_refs: Vec<&str> = remote.iter().map(String::as_str).collect();
+    let argv = ssh_argv(host, &[], &remote_refs);
     let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
     let launcher = gio::SubprocessLauncher::new(
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
@@ -155,6 +157,20 @@ pub async fn update_server(host: &str) -> Outcome {
             Outcome::Failed("The upload timed out".into())
         }
     }
+}
+
+/// Build the remote `python3` command for [`update_server`], passing the
+/// embedded script as hex so POSIX shells and Fish parse it identically.
+fn update_server_remote_command(size: &str) -> [String; 6] {
+    let hex: String = SCRIPT.bytes().map(|b| format!("{b:02x}")).collect();
+    [
+        "python3".into(),
+        "-I".into(),
+        "-c".into(),
+        "'import sys;exec(bytes.fromhex(sys.argv.pop(1)).decode())'".into(),
+        hex,
+        size.into(),
+    ]
 }
 
 /// What `uname -m` says on `host`.
@@ -440,6 +456,22 @@ mod tests {
         );
         let off_path = r#"{"ok":true,"status":"installed","version":"1","on_path":false}"#;
         assert!(matches!(outcome(off_path, ""), Outcome::Shadowed(_)));
+    }
+
+    #[test]
+    fn update_server_command_has_no_shell_escapes_and_decodes_script() {
+        let remote = update_server_remote_command("42");
+        assert!(
+            remote.iter().all(|arg| !arg.contains('\\')),
+            "shell command must not rely on backslash escaping"
+        );
+        let hex = &remote[4];
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let decoded: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(String::from_utf8(decoded).unwrap(), SCRIPT);
     }
 
     #[test]
