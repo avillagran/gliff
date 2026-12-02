@@ -272,7 +272,7 @@ where
             .link
             .seed_rtt(Instant::now(), rtt.as_secs_f64() * 1000.0);
         if session.ctl.on_handshake_rtt(rtt) {
-            session.apply_rate();
+            session.set_rate(true);
         }
     }
     loop {
@@ -1122,13 +1122,16 @@ impl Session {
     /// Program the encoder with the current target at the commanded cadence,
     /// so bits per frame match the frames that really leave.
     fn apply_rate(&mut self) {
+        self.set_rate(false);
+    }
+
+    fn set_rate(&mut self, force_cpu: bool) {
         let bitrate = self.ctl.stream_bitrate();
         let vbv = self.ctl.vbv_ms(self.fps_cmd);
         self.settings.bitrate = bitrate;
         self.settings.framerate = self.fps_cmd;
         self.settings.vbv_ms = vbv;
-        self.encoder
-            .set_rate(bitrate, self.fps_cmd, vbv, self.frame_id == 0);
+        self.encoder.set_rate(bitrate, self.fps_cmd, vbv, force_cpu);
     }
 
     /// Refit the stream for CPU encoding and notify the client before its
