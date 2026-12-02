@@ -1100,8 +1100,6 @@ impl Controller {
         }
     }
 
-    /// Stop driving `name`. Its thread gives the pointer back and is joined
-    /// off the main loop.
     fn check_is_current(&self, name: &str, attempt: u64) -> bool {
         !self.closing.get() && self.checking.borrow().get(name) == Some(&attempt)
     }
@@ -1118,6 +1116,8 @@ impl Controller {
         self.checking.borrow_mut().remove(name);
     }
 
+    /// Stop driving `name`. Its thread gives the pointer back and is joined
+    /// off the main loop.
     pub fn stop_control(&self, name: &str) {
         self.cancel_check(name);
         let Some(mut driven) = self.driven.borrow_mut().remove(name) else {
