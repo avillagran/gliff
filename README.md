@@ -69,6 +69,8 @@ This downloads the latest `gliff-windows-x86_64.zip` release into
 `%LOCALAPPDATA%\Programs\Gliff`, adds `gliff` to your user `PATH`, creates a
 Start Menu shortcut, and launches Gliff.
 
+![Gliff running on Windows 11 connected to a remote Hyprland desktop](.github/assets/screenshot-windows.png)
+
 ### macOS
 
 Install `Gliff.app` into `/Applications` (or `~/Applications`):

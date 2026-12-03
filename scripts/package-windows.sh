@@ -34,6 +34,7 @@ name=gliff-windows-x86_64
 bundle="$stage/$name"
 mkdir -p -- "$bundle/$loader_path" "$bundle/share/glib-2.0/schemas" "$bundle/share/icons"
 install -m 755 -- "$binary" "$bundle/gliff.exe"
+install -m 644 -- "$repo_dir/pkgbuild/gliff.ico" "$bundle/gliff.ico"
 cp -L -- "${loaders[@]}" "$bundle/$loader_path/"
 
 # These are loaded or spawned at runtime and are absent from gliff.exe's imports.
@@ -87,9 +88,9 @@ if [[ $(grep -Fc "\"$loader_path/" "$cache") != "${#loaders[@]}" ]]; then
 fi
 
 dlls=("$bundle"/*.dll)
-if [[ ! -x "$bundle/gliff.exe" || ! -s "$bundle/share/glib-2.0/schemas/gschemas.compiled" ]] ||
+if [[ ! -x "$bundle/gliff.exe" || ! -s "$bundle/gliff.ico" || ! -s "$bundle/share/glib-2.0/schemas/gschemas.compiled" ]] ||
     (( ${#dlls[@]} == 0 )); then
-    fail 'bundle is missing the executable, schemas, or DLLs'
+    fail 'bundle is missing the executable, icon, schemas, or DLLs'
 fi
 
 # Use only Windows system paths so the smoke test cannot pick up UCRT64 DLLs.

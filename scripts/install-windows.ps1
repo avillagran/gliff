@@ -54,6 +54,12 @@ try {
         $Sc = $Ws.CreateShortcut((Join-Path $StartMenu "Gliff.lnk"))
         $Sc.TargetPath = Join-Path $Dir "gliff.exe"
         $Sc.WorkingDirectory = $Dir
+        $IconPath = Join-Path $Dir "gliff.ico"
+        if (Test-Path $IconPath) {
+            $Sc.IconLocation = "$IconPath,0"
+        } else {
+            $Sc.IconLocation = "$(Join-Path $Dir 'gliff.exe'),0"
+        }
         $Sc.Save()
     }
 

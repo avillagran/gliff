@@ -67,7 +67,7 @@ jobs:
       - name: Verify the UCRT64 toolchain
         run: |
           set -euo pipefail
-          for tool in cargo rustc pkg-config nasm gcc; do
+          for tool in cargo rustc pkg-config nasm gcc windres; do
             path=$(command -v "$tool")
             printf '%s\n' "$path"
             [[ "$path" == "$MSYSTEM_PREFIX/bin/"* ]]
