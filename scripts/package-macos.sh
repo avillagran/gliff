@@ -15,7 +15,7 @@ prefix=$(brew --prefix)
 export PATH="$prefix/bin:$PATH"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
-for tool in pkg-config dylibbundler codesign otool glib-compile-schemas gdk-pixbuf-query-loaders; do
+for tool in pkg-config dylibbundler codesign otool install_name_tool glib-compile-schemas gdk-pixbuf-query-loaders; do
     command -v "$tool" >/dev/null || fail "missing tool: $tool"
 done
 
@@ -58,6 +58,12 @@ for loader in "${loaders[@]}"; do
 done
 dylibbundler -od -b "${fix_files[@]}" -d "$frameworks" \
     -p '@executable_path/../Frameworks/' -s "$prefix/lib"
+for loader in "$resources/$loader_path"/*; do
+    if [[ -n $(otool -D "$loader" | sed -n '2p') ]]; then
+        chmod u+w -- "$loader"
+        install_name_tool -id "@loader_path/${loader##*/}" "$loader"
+    fi
+done
 
 schemas="$prefix/share/glib-2.0/schemas"
 if [[ -s "$schemas/gschemas.compiled" ]]; then
