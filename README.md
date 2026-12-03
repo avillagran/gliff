@@ -57,7 +57,28 @@ bin/install
 
 This uses the current checkout, including fixes newer than the last release.
 
-To build from source, see [docs/development.md](docs/development.md).
+### Windows
+
+Install the standalone Windows client (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/avillagran/gliff/feat/cross-platform-client/scripts/install-windows.ps1 | iex
+```
+
+This downloads the latest `gliff-windows-x86_64.zip` release into
+`%LOCALAPPDATA%\Programs\Gliff`, adds `gliff` to your user `PATH`, creates a
+Start Menu shortcut, and launches Gliff.
+
+### macOS
+
+Install `Gliff.app` into `/Applications` (or `~/Applications`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/feat/cross-platform-client/scripts/install-macos.sh | bash
+```
+
+To build from source, see [docs/development.md](docs/development.md) and
+[docs/cross-platform.md](docs/cross-platform.md).
 
 ## Use
 
@@ -150,5 +171,7 @@ gliff --server-bin 'gliff-server --low-bandwidth' user@host
   and Hyprland do, and what is tested where.
 - [docs/development.md](docs/development.md): building, running on one
   machine, and the tests.
+- [docs/cross-platform.md](docs/cross-platform.md): building, packaging, and
+  platform notes for Windows and macOS.
 
 gliff is released under the MIT license.
