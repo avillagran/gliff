@@ -2,19 +2,26 @@
 //! decodes the video, shows it, and forwards keyboard and pointer input.
 //!
 //! Decode runs on a worker thread (see `net`); this file is the UI. Decoded
-//! frames arrive as dmabufs, which GTK imports as textures, so the UI has no
-//! GPU code of its own; its one `unsafe` block hands GTK a dmabuf fd.
+//! frames arrive as BGRA pixels or, on Linux, dmabufs that GTK imports as
+//! textures.
+
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 mod clipboard;
 mod clipboard_ui;
 mod keymap;
 mod net;
 mod paintable;
+mod platform;
 mod recent;
 mod theme;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -25,6 +32,7 @@ use adw::prelude::*;
 use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
 use gliff_transport::SshTarget;
+#[cfg(target_os = "linux")]
 use gliff_vk::DisplayFrame;
 use gtk::gdk;
 use gtk::glib;
@@ -126,6 +134,7 @@ struct App {
     /// Evdev codes currently held on the remote, so they can all be released
     /// when the keyboard is handed back to the local compositor.
     pressed_keys: RefCell<BTreeSet<u32>>,
+    shortcuts: platform::ShortcutInhibitor,
     /// Set by the release hotkey: the pointer is over the picture but the
     /// keyboard stays local until the pointer leaves, or the picture is
     /// clicked.
@@ -397,7 +406,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         &entry,
     );
 
-    let ui = Rc::new(App {
+    let ui = Rc::new_cyclic(|ui: &std::rc::Weak<App>| App {
         window: window.clone(),
         video: video.clone(),
         frame,
@@ -418,6 +427,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_size: Cell::new((0, 0)),
         view_scale: Cell::new(1.0),
         pressed_keys: RefCell::new(BTreeSet::new()),
+        shortcuts: platform::ShortcutInhibitor::new(&window, {
+            let ui = ui.clone();
+            move |code, pressed| {
+                if let Some(ui) = ui.upgrade() {
+                    forward_key(&ui, code, pressed);
+                }
+            }
+        }),
         released: Cell::new(false),
         config_path: Config::default_path(),
         cli: cli.clone(),
@@ -964,6 +981,10 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
+        #[cfg(windows)]
+        if ui.video.has_focus() {
+            ui.shortcuts.inhibit(&ui.window);
+        }
         move_local_offer(
             previous.as_ref(),
             ui.cli.no_clipboard,
@@ -992,6 +1013,8 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
 
 /// Show no session: a black screen, as on a fresh window.
 fn show_nothing(ui: &Rc<App>) {
+    #[cfg(windows)]
+    ui.shortcuts.restore(&ui.window);
     release_pressed_keys(ui);
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
@@ -1271,6 +1294,7 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
 /// a plain memory texture for the CPU tier.
 fn frame_texture(f: Frame) -> Result<gdk::Texture, glib::Error> {
     match f {
+        #[cfg(target_os = "linux")]
         Frame::Dmabuf(f) => dmabuf_texture(f),
         Frame::Bgra(f) => {
             let bytes = glib::Bytes::from_owned(f.pixels);
@@ -1289,6 +1313,7 @@ fn frame_texture(f: Frame) -> Result<gdk::Texture, glib::Error> {
 /// Wrap a decoded frame's dmabuf as a GDK texture. The frame (and its fd)
 /// lives until GTK releases the texture, which returns the image to the
 /// decoder's ring.
+#[cfg(target_os = "linux")]
 fn dmabuf_texture(f: DisplayFrame) -> Result<gdk::Texture, glib::Error> {
     let display = gdk::Display::default()
         .ok_or_else(|| glib::Error::new(glib::FileError::Failed, "no display"))?;
@@ -1759,6 +1784,8 @@ fn release_capture(ui: &Rc<App>, window: &adw::ApplicationWindow) {
 /// local release events never reach us, so the remote would keep (say) Shift
 /// down until the next connection.
 fn release_pressed_keys(ui: &App) {
+    #[cfg(windows)]
+    ui.shortcuts.discard_pending();
     let held = std::mem::take(&mut *ui.pressed_keys.borrow_mut());
     for code in held {
         send(
@@ -1783,6 +1810,19 @@ fn track_key(ui: &App, code: u32, pressed: bool) -> bool {
     }
 }
 
+fn forward_key(ui: &App, code: u32, pressed: bool) {
+    tracing::debug!(code, pressed, "key event");
+    if track_key(ui, code, pressed) {
+        send(
+            ui,
+            ClientMsg::Key {
+                keycode: code,
+                pressed,
+            },
+        );
+    }
+}
+
 // GTK surface deltas are already logical pixels, not wheel detents.
 fn scroll_delta(delta: f64, surface: bool) -> (f64, Option<i32>) {
     if surface {
@@ -1801,9 +1841,8 @@ fn install_input_handlers(
     video.set_focusable(true);
     video.set_can_focus(true);
 
-    // Keyboard: hardware keycode minus 8 is the evdev code. The controller
-    // runs in the capture phase so that while the picture has the keyboard
-    // every key goes to the remote, ahead of any local handling.
+    // The capture phase sends keys to the remote ahead of local handling
+    // while the picture has the keyboard.
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
     let last_tap: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
@@ -1813,6 +1852,19 @@ fn install_input_handlers(
         let hotkey = hotkey.clone();
         let last_tap = last_tap.clone();
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
+            #[cfg(windows)]
+            let state = {
+                ui.shortcuts.dispatch_pending();
+                // The Win32 hook consumes logo keys before GDK sees them.
+                // Include their forwarded state when matching release chords.
+                let held = ui.pressed_keys.borrow();
+                if held.contains(&platform::KEY_LEFTMETA) || held.contains(&platform::KEY_RIGHTMETA)
+                {
+                    state | gdk::ModifierType::SUPER_MASK
+                } else {
+                    state
+                }
+            };
             let group = controller
                 .current_event()
                 .and_then(|event| {
@@ -1831,33 +1883,23 @@ fn install_input_handlers(
                 release_capture(&ui, &window);
                 return glib::Propagation::Stop;
             }
-            let code = keycode.saturating_sub(8);
-            tracing::debug!(code, "key pressed");
-            if track_key(&ui, code, true) {
-                send(
-                    &ui,
-                    ClientMsg::Key {
-                        keycode: code,
-                        pressed: true,
-                    },
-                );
+            if let Some(code) = platform::keycode_to_evdev(keycode, keyval) {
+                forward_key(&ui, code, true);
+            } else {
+                tracing::debug!(keycode, ?keyval, "unmapped key press");
             }
             glib::Propagation::Stop
         });
     }
     {
         let ui = ui.clone();
-        key.connect_key_released(move |_, _keyval, keycode, _state| {
-            let code = keycode.saturating_sub(8);
-            tracing::debug!(code, "key released");
-            if track_key(&ui, code, false) {
-                send(
-                    &ui,
-                    ClientMsg::Key {
-                        keycode: code,
-                        pressed: false,
-                    },
-                );
+        key.connect_key_released(move |_, keyval, keycode, _state| {
+            #[cfg(windows)]
+            ui.shortcuts.dispatch_pending();
+            if let Some(code) = platform::keycode_to_evdev(keycode, keyval) {
+                forward_key(&ui, code, false);
+            } else {
+                tracing::debug!(keycode, ?keyval, "unmapped key release");
             }
         });
     }
@@ -1992,17 +2034,6 @@ fn install_input_handlers(
 
     // While the video has focus, route system shortcuts (Super, Alt-Tab, ...)
     // to the remote session instead of the local compositor.
-    // The compositor answers asynchronously, and may refuse.
-    window.connect_realize(|window| {
-        if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-            toplevel.connect_shortcuts_inhibited_notify(|t| {
-                tracing::info!(
-                    inhibited = t.is_shortcuts_inhibited(),
-                    "compositor shortcut inhibit"
-                );
-            });
-        }
-    });
     let focus = gtk::EventControllerFocus::new();
     {
         let window = window.clone();
@@ -2013,9 +2044,11 @@ fn install_input_handlers(
         };
         focus.connect_enter(move |_| {
             tracing::debug!("video focused; inhibiting system shortcuts");
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
+            #[cfg(windows)]
+            if active(&ui).is_none() {
+                return;
             }
+            ui.shortcuts.inhibit(&window);
             if let Some(hint) = &hint {
                 if !ui.capture_hinted.replace(true) {
                     show_hint(&ui, hint);
@@ -2028,9 +2061,30 @@ fn install_input_handlers(
         let ui = ui.clone();
         focus.connect_leave(move |_| {
             tracing::debug!("video unfocused; restoring system shortcuts");
+            ui.shortcuts.restore(&window);
             release_pressed_keys(&ui);
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.restore_system_shortcuts();
+        });
+    }
+    #[cfg(windows)]
+    {
+        let ui_weak = Rc::downgrade(ui);
+        let focus = focus.downgrade();
+        window.connect_is_active_notify(move |window| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            if !window.is_active() {
+                ui.shortcuts.restore(window);
+                release_pressed_keys(&ui);
+            } else if active(&ui).is_some() && focus.upgrade().is_some_and(|f| f.contains_focus()) {
+                ui.shortcuts.inhibit(window);
+            }
+        });
+        let ui = Rc::downgrade(ui);
+        window.connect_unrealize(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                ui.shortcuts.shutdown();
+                release_pressed_keys(&ui);
             }
         });
     }

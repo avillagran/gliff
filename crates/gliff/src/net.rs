@@ -1,6 +1,6 @@
 //! The client's network and decode worker: connect (TCP or ssh), run the
-//! protocol, decode the streams on the GPU, and hand finished display frames
-//! (dmabufs) to the GTK thread. Input commands flow the other way.
+//! protocol, decode the streams, and hand finished display frames to the GTK
+//! thread. Input commands flow the other way.
 //!
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
@@ -20,6 +20,7 @@ use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::{spawn_ssh, Framed, SshTarget};
+#[cfg(target_os = "linux")]
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
@@ -214,8 +215,9 @@ impl Config {
     /// Take a later config. True when the coded stream changed and needs a
     /// new decoder. Keep the requested zoom: each frame clamps it against
     /// its actual size, without another UI request or CPU keyframe.
-    fn update(&mut self, next: Config, zoom: &mut Zoom) -> bool {
+    fn update(&mut self, next: Config, #[cfg(target_os = "linux")] zoom: &mut Zoom) -> bool {
         let rebuild = (next.stream, next.chroma) != (self.stream, self.chroma);
+        #[cfg(target_os = "linux")]
         if rebuild {
             zoom.asked_gpu = 1;
         }
@@ -226,10 +228,12 @@ impl Config {
 
 /// The GPU decoder's zoom control, behind a trait so the rule that a
 /// refused zoom is asked for only once can be tested without a GPU.
+#[cfg(target_os = "linux")]
 trait ZoomOutput {
     fn set_zoom(&mut self, zoom: u32) -> gliff_vk::Result<u32>;
 }
 
+#[cfg(target_os = "linux")]
 impl ZoomOutput for Decoder {
     fn set_zoom(&mut self, zoom: u32) -> gliff_vk::Result<u32> {
         Decoder::set_zoom(self, zoom)
@@ -243,6 +247,7 @@ struct Zoom {
     /// The zoom last asked of the current GPU decoder, granted or not, so
     /// one it refused is not asked for again on every frame. A decoder made
     /// by a StreamConfig starts at zoom 1.
+    #[cfg(target_os = "linux")]
     asked_gpu: u32,
 }
 
@@ -250,6 +255,7 @@ impl Zoom {
     fn new() -> Self {
         Self {
             wanted: 1,
+            #[cfg(target_os = "linux")]
             asked_gpu: 1,
         }
     }
@@ -272,6 +278,7 @@ impl Zoom {
 
     /// Ask the GPU decoder for the wanted zoom of a `stream`-sized output,
     /// within the budget. `None` when that zoom was asked for already.
+    #[cfg(target_os = "linux")]
     fn sync_gpu(
         &mut self,
         d: &mut impl ZoomOutput,
@@ -296,6 +303,7 @@ pub enum Endpoint {
 /// A decoded frame for the GTK thread: a dmabuf from the GPU tier, or plain
 /// BGRA pixels from the CPU tier.
 pub enum Frame {
+    #[cfg(target_os = "linux")]
     Dmabuf(DisplayFrame),
     Bgra(gliff_sw::PooledFrame),
 }
@@ -372,6 +380,7 @@ impl Worker {
 /// The decode pipeline: VA-API and Vulkan compute on the GPU, or OpenH264 on
 /// the CPU.
 enum VideoDecoder {
+    #[cfg(target_os = "linux")]
     Gpu(Box<Decoder>),
     Cpu(Box<gliff_sw::Decoder>),
 }
@@ -379,6 +388,7 @@ enum VideoDecoder {
 /// Open the GPU for decoding, or `None` for the CPU tier. In `Gpu` mode a
 /// machine without Vulkan compute or a VA-API H.264 decoder falls back to
 /// the CPU.
+#[cfg(target_os = "linux")]
 fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
     if mode == VideoMode::Cpu {
         tracing::info!("using the CPU video pipeline as requested");
@@ -398,13 +408,14 @@ fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
 }
 
 fn new_decoder(
-    gpu: &Option<Arc<Gpu>>,
+    #[cfg(target_os = "linux")] gpu: &Option<Arc<Gpu>>,
     chroma: ChromaMode,
     width: u32,
     height: u32,
 ) -> anyhow::Result<VideoDecoder> {
     validate_stream_size(width, height)?;
     let dual = chroma != ChromaMode::Single420;
+    #[cfg(target_os = "linux")]
     if let Some(gpu) = gpu {
         match Decoder::new(gpu, dual, width, height) {
             Ok(d) => return Ok(VideoDecoder::Gpu(Box::new(d))),
@@ -421,6 +432,7 @@ fn new_decoder(
 impl VideoDecoder {
     fn label(&self) -> &'static str {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Gpu(_) => "GPU",
             Self::Cpu(_) => "CPU",
         }
@@ -453,14 +465,22 @@ where
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
 
+    #[cfg(target_os = "linux")]
     let gpu = open_gpu(video);
+    #[cfg(target_os = "linux")]
+    let use_gpu = gpu.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let use_gpu = {
+        tracing::debug!(?video, "using the software decoder on this platform");
+        false
+    };
     let caps = ClientCaps {
         codecs: vec![Codec::H264],
         max_width: MAX_STREAM.0,
         max_height: MAX_STREAM.1,
         // The CPU tier asks for one 4:2:0 stream so it decodes one stream,
         // not two; the recombine also costs CPU on this side.
-        chroma: if gpu.is_some() {
+        chroma: if use_gpu {
             vec![ChromaMode::Dual420, ChromaMode::Single420]
         } else {
             vec![ChromaMode::Single420]
@@ -469,6 +489,7 @@ where
     };
     let _ = tokio::time::timeout(FIRST_KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
     let first_keymap = keymap.borrow_and_update().clone();
+    #[cfg(target_os = "linux")]
     if first_keymap.is_empty() {
         tracing::warn!("no local keymap yet; server will default to us");
     }
@@ -533,7 +554,13 @@ where
             other => anyhow::bail!("unexpected message before StreamConfig: {other:?}"),
         }
     };
-    let mut decoder = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
+    let mut decoder = new_decoder(
+        #[cfg(target_os = "linux")]
+        &gpu,
+        cfg.chroma,
+        cfg.stream.0,
+        cfg.stream.1,
+    )?;
     let mut video_label = tier_label(pipeline, &decoder);
     let _ = status.send(Status::Connected {
         video: video_label.clone(),
@@ -542,10 +569,13 @@ where
         fps_cap: cfg.fps_cap,
         headless,
     });
+    #[cfg(target_os = "linux")]
     let decode_on = match (&decoder, &gpu) {
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
         _ => "cpu",
     };
+    #[cfg(not(target_os = "linux"))]
+    let decode_on = "cpu";
     let ((width, height), scale_milli) = (cfg.stream, cfg.scale_milli);
     tracing::info!(width, height, scale_milli, decode_on, video = %video_label, "connected");
     let mut logged_first = false;
@@ -650,6 +680,7 @@ where
     let pool = gliff_sw::PixelPool::default();
     // Geometry of the picture the GPU decoder holds, for a redraw: a
     // geometry-only StreamConfig may have moved `view` on since.
+    #[cfg(target_os = "linux")]
     let mut last_gpu_geometry: Option<Geometry> = None;
     loop {
         let read = tokio::select! {
@@ -662,43 +693,37 @@ where
                 // A still screen sends no frame, so redraw the last picture
                 // at the new zoom now. The CPU tier has no copy to redraw
                 // and asks for a keyframe instead.
-                let redrawn = match &mut decoder {
-                    VideoDecoder::Gpu(d) => match zoom.sync_gpu(d.as_mut(), cfg.stream) {
-                        None => None,
-                        Some(set) => match set.and_then(|_| d.redraw()) {
+                #[cfg(target_os = "linux")]
+                if let VideoDecoder::Gpu(d) = &mut decoder {
+                    if let Some(set) = zoom.sync_gpu(d.as_mut(), cfg.stream) {
+                        match set.and_then(|_| d.redraw()) {
                             Ok(frame) => {
                                 tracing::info!(zoom = d.zoom(), "decoder output zoom");
-                                frame.map(Frame::Dmabuf)
+                                if let Some(frame) = frame {
+                                    let (stream, view, scale_milli) =
+                                        last_gpu_geometry.unwrap_or(cfg.geometry());
+                                    let picture = Picture {
+                                        frame: Frame::Dmabuf(frame),
+                                        stream,
+                                        view,
+                                        scale_milli,
+                                    };
+                                    // The redraw supersedes any older frame still waiting.
+                                    match frames.try_send(picture) {
+                                        Ok(()) => undelivered = None,
+                                        Err(std::sync::mpsc::TrySendError::Full(picture)) => {
+                                            undelivered = Some(picture)
+                                        }
+                                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "could not change the output zoom");
-                                None
-                            }
-                        },
-                    },
-                    VideoDecoder::Cpu(_) => {
-                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
-                        None
-                    }
-                };
-                if let Some(frame) = redrawn {
-                    let (stream, view, scale_milli) =
-                        last_gpu_geometry.unwrap_or(cfg.geometry());
-                    let picture = Picture {
-                        frame,
-                        stream,
-                        view,
-                        scale_milli,
-                    };
-                    // The redraw supersedes any older frame still waiting.
-                    match frames.try_send(picture) {
-                        Ok(()) => undelivered = None,
-                        Err(std::sync::mpsc::TrySendError::Full(picture)) => {
-                            undelivered = Some(picture)
+                            Err(e) => tracing::warn!(error = %e, "could not change the output zoom"),
                         }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
                     }
+                    continue;
                 }
+                let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
                 continue;
             }
             written = &mut writes => {
@@ -734,6 +759,7 @@ where
                                 None
                             }
                         },
+                        #[cfg(target_os = "linux")]
                         VideoDecoder::Gpu(_) => None,
                     },
                 };
@@ -771,6 +797,7 @@ where
                 in_decoder.push_back(cfg.geometry());
                 let t0 = std::time::Instant::now();
                 let decoded = match &mut decoder {
+                    #[cfg(target_os = "linux")]
                     VideoDecoder::Gpu(d) => {
                         if let Some(Err(e)) = zoom.sync_gpu(d.as_mut(), cfg.stream) {
                             tracing::warn!(error = %e, "could not change the output zoom");
@@ -808,6 +835,7 @@ where
                         // returns the previous one).
                         let (stream, pic_view, pic_scale) =
                             in_decoder.pop_front().unwrap_or(cfg.geometry());
+                        #[cfg(target_os = "linux")]
                         if matches!(frame, Frame::Dmabuf(_)) {
                             last_gpu_geometry = Some((stream, pic_view, pic_scale));
                         }
@@ -832,6 +860,7 @@ where
                         // picture means this access unit produced none, so
                         // its geometry entry goes with it. The CPU decoder
                         // holds it (drained later or by the next decode).
+                        #[cfg(target_os = "linux")]
                         if matches!(decoder, VideoDecoder::Gpu(_)) {
                             in_decoder.pop_front();
                         }
@@ -864,8 +893,18 @@ where
                 // A pace-only change (fps cap) must not reset the decoder;
                 // a coded-stream change does, and drops the frame waiting
                 // for the UI with it.
-                if cfg.update(next, &mut zoom) {
-                    decoder = new_decoder(&gpu, chroma, width, height)?;
+                if cfg.update(
+                    next,
+                    #[cfg(target_os = "linux")]
+                    &mut zoom,
+                ) {
+                    decoder = new_decoder(
+                        #[cfg(target_os = "linux")]
+                        &gpu,
+                        chroma,
+                        width,
+                        height,
+                    )?;
                     undelivered = None;
                     in_decoder.clear();
                 }
@@ -1079,16 +1118,34 @@ mod stream_tests {
         let mut next = cfg;
         next.fps_cap = 15;
         next.scale_milli = 1250;
-        assert!(!cfg.update(next, &mut zoom));
+        assert!(!cfg.update(
+            next,
+            #[cfg(target_os = "linux")]
+            &mut zoom,
+        ));
         assert_eq!(zoom.wanted, 4);
         // A chroma change rebuilds the decoder at zoom 1 but keeps the wish.
-        zoom.asked_gpu = 4;
+        #[cfg(target_os = "linux")]
+        {
+            zoom.asked_gpu = 4;
+        }
         next.chroma = ChromaMode::Single420;
-        assert!(cfg.update(next, &mut zoom));
+        assert!(cfg.update(
+            next,
+            #[cfg(target_os = "linux")]
+            &mut zoom,
+        ));
+        #[cfg(target_os = "linux")]
         assert_eq!((zoom.wanted, zoom.asked_gpu), (4, 1));
+        assert_eq!(zoom.wanted, 4);
         // A larger stream keeps the wish but applies its own safe clamp.
         let big = config((4096, 4096), (4096, 4096)).unwrap();
-        assert!(cfg.update(big, &mut zoom));
+        assert!(cfg.update(
+            big,
+            #[cfg(target_os = "linux")]
+            &mut zoom,
+        ));
+        #[cfg(target_os = "linux")]
         assert_eq!((zoom.wanted, zoom.asked_gpu), (4, 1));
         assert_eq!(clamp_zoom(zoom.wanted, big.stream), 1);
         assert_eq!(cfg, big);
@@ -1114,11 +1171,13 @@ mod stream_tests {
         assert_eq!((big.width, big.height), (4000, 4000));
     }
 
+    #[cfg(target_os = "linux")]
     struct FakeOutput {
         asked: Vec<u32>,
         refuse: bool,
     }
 
+    #[cfg(target_os = "linux")]
     impl ZoomOutput for FakeOutput {
         fn set_zoom(&mut self, zoom: u32) -> gliff_vk::Result<u32> {
             self.asked.push(zoom);
@@ -1130,6 +1189,7 @@ mod stream_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_refused_gpu_zoom_is_not_asked_for_again() {
         let mut gpu = FakeOutput {
@@ -1460,9 +1520,13 @@ mod session_tests {
             })
             .await
             .expect("a decoded picture");
-            let Frame::Bgra(f) = picture.frame else {
+            #[cfg(target_os = "linux")]
+            let Frame::Bgra(f) = picture.frame
+            else {
                 panic!("the CPU tier delivers BGRA");
             };
+            #[cfg(not(target_os = "linux"))]
+            let Frame::Bgra(f) = picture.frame;
             // 320x240 fits 20 times within 7680x4320 worth of pixels.
             assert_eq!((f.width, f.height), (w * 20, h * 20));
             assert!(u64::from(f.width) * u64::from(f.height) <= MAX_ZOOMED_PIXELS);

@@ -14,6 +14,7 @@ pub type Keymap = watch::Receiver<String>;
 /// server fall back to its default.
 pub const FIRST_KEYMAP_WAIT: Duration = Duration::from_secs(1);
 
+#[cfg(target_os = "linux")]
 pub fn watch() -> Keymap {
     let (tx, rx) = watch::channel(String::new());
     let sink = Box::new(move |text: String| {
@@ -24,4 +25,18 @@ pub fn watch() -> Keymap {
         tracing::warn!(error = %e, "cannot follow the local keymap; server will default to us");
     }
     rx
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn watch() -> Keymap {
+    let (_, rx) = watch::channel(String::new());
+    rx
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+#[test]
+fn default_keymap_does_not_keep_the_receiver_waiting() {
+    let keymap = watch();
+    assert!(keymap.borrow().is_empty());
+    assert!(keymap.has_changed().is_err());
 }

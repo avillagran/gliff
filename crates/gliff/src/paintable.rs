@@ -51,7 +51,7 @@ pub fn layout(view: (u32, u32), device: f64, width: f64, height: f64) -> Option<
     // The smallest even mode gives the compositor's alignment step at this
     // scale. Allow that much slack plus rounding when preserving exact integer
     // sampling; fractional scales can require more than ten device pixels.
-    let alignment = hypr_ipc::clean_mode(2, 2, device.clamp(0.5, 4.0) as f32).0;
+    let alignment = gliff_proto::clean_mode(2, 2, device.clamp(0.5, 4.0) as f32).0;
     let integer = fit.floor();
     let slack = (width * device - vw * integer).min(height * device - vh * integer);
     let factor = if integer >= 1.0 && slack < f64::from(alignment) + 1.0 {
@@ -255,7 +255,7 @@ mod tests {
     fn mode_alignment_slack_tracks_fractional_scale() {
         for device in [1.125, 1.25, 1.4, 1.75, 1.8, 2.5, 3.875] {
             let physical = (1410, 796);
-            let view = hypr_ipc::clean_mode(physical.0, physical.1, device as f32);
+            let view = gliff_proto::clean_mode(physical.0, physical.1, device as f32);
             let l = layout(view, device, 1410.5 / device, 796.25 / device).unwrap();
             assert_eq!(l.factor, 1.0, "scale {device}, view {view:?}");
         }

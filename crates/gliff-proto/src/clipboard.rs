@@ -199,6 +199,10 @@ pub fn parse_uri_list(body: &str) -> Vec<PathBuf> {
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    file_uri_path(uri, cfg!(windows)).map(PathBuf::from)
+}
+
+fn file_uri_path(uri: &str, windows: bool) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     // An authority (`file://host/path`) is only accepted when it is empty or
     // localhost; the path always starts at the first `/`.
@@ -207,11 +211,21 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     if !(host.is_empty() || host == "localhost") {
         return None;
     }
-    let decoded = percent_decode(&rest[slash..])?;
+    let mut decoded = percent_decode(&rest[slash..])?;
     if decoded.contains('\0') {
         return None;
     }
-    Some(PathBuf::from(decoded))
+    if windows && has_windows_drive(&decoded[1..]) {
+        if !decoded[3..].starts_with('/') {
+            return None;
+        }
+        decoded.remove(0);
+    }
+    Some(decoded)
+}
+
+fn has_windows_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -233,8 +247,16 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 fn percent_encode_path(path: &Path) -> String {
+    encode_uri_path(&path.to_string_lossy(), cfg!(windows))
+}
+
+fn encode_uri_path(path: &str, windows: bool) -> String {
     let mut out = String::new();
-    for b in path.to_string_lossy().bytes() {
+    if windows && has_windows_drive(path) {
+        out.push('/');
+    }
+    for b in path.bytes() {
+        let b = if windows && b == b'\\' { b'/' } else { b };
         let keep = b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b);
         if keep {
             out.push(b as char);
@@ -280,14 +302,20 @@ pub fn file_list_body(mime: &str, paths: &[PathBuf]) -> Option<String> {
 /// A peer-supplied relative path that is safe to create under a spool
 /// directory: non-empty, relative, and without `.`/`..` components or NULs.
 pub fn safe_relative_path(path: &str) -> Option<PathBuf> {
-    if path.is_empty() || path.contains('\0') {
+    if path.is_empty() || path.contains(['\0', '\\']) {
         return None;
     }
     let p = Path::new(path);
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
-            Component::Normal(n) if !n.is_empty() => out.push(n),
+            Component::Normal(n) if !n.is_empty() => {
+                #[cfg(windows)]
+                if !windows_file_name(n.to_str()?) {
+                    return None;
+                }
+                out.push(n);
+            }
             _ => return None,
         }
     }
@@ -296,6 +324,31 @@ pub fn safe_relative_path(path: &str) -> Option<PathBuf> {
     } else {
         Some(out)
     }
+}
+
+#[cfg(windows)]
+fn windows_file_name(name: &str) -> bool {
+    // Reject drive prefixes, alternate streams and Win32 name aliases before
+    // joining a peer-supplied component to the local spool.
+    if name.ends_with(['.', ' '])
+        || name.contains(|c| c < ' ' || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 /// Whether the entries of an offer are acceptable: every path safe and
@@ -507,6 +560,57 @@ mod tests {
             parse_uri_list(body),
             vec![PathBuf::from("/b"), PathBuf::from("/ok")]
         );
+    }
+
+    #[test]
+    fn windows_drive_uris_round_trip() {
+        let uri = "file:///C:/Users/Gliff/My%20Docs/%C3%BC%23.txt";
+        let path = r"C:\Users\Gliff\My Docs\ü#.txt";
+        let encoded = encode_uri_path(path, true);
+        assert_eq!(format!("file://{encoded}"), uri);
+        assert_eq!(
+            file_uri_path(uri, true).as_deref(),
+            Some("C:/Users/Gliff/My Docs/ü#.txt")
+        );
+        assert_eq!(
+            file_uri_path(uri, false).as_deref(),
+            Some("/C:/Users/Gliff/My Docs/ü#.txt")
+        );
+        assert_eq!(
+            file_uri_path("file:///1:/a", true).as_deref(),
+            Some("/1:/a")
+        );
+        assert_eq!(file_uri_path("file:///C:relative", true), None);
+        #[cfg(windows)]
+        {
+            let paths = [PathBuf::from(path)];
+            assert_eq!(uri_list(&paths), format!("{uri}\r\n"));
+            assert_eq!(parse_uri_list(uri), paths);
+        }
+    }
+
+    #[test]
+    fn protocol_paths_must_use_forward_slashes() {
+        for bad in [r"a\b.txt", r"a\..\b", r"C:\x", r"\\server\share"] {
+            assert_eq!(safe_relative_path(bad), None, "{bad:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spool_paths_cannot_name_devices_or_streams() {
+        for bad in [
+            "dir/C:escape",
+            "dir/a:stream",
+            "dir/NUL.txt",
+            "dir/CON .txt",
+            "dir/LPT¹.txt",
+            "dir/.. /file",
+            "dir/name.",
+        ] {
+            assert_eq!(safe_relative_path(bad), None, "{bad:?}");
+        }
+        assert!(safe_relative_path("dir/com-example.txt").is_some());
     }
 
     #[test]

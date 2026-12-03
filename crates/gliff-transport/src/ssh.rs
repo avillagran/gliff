@@ -1,6 +1,8 @@
 //! Spawn `gliff-server --stdio` over ssh and expose its stdio as a stream.
 
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// How to reach the server host over ssh.
 #[derive(Debug, Clone)]
@@ -55,6 +57,8 @@ pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
 
 fn ssh_command(target: &SshTarget) -> Command {
     let mut cmd = Command::new("ssh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("-T")
         .arg("-o")
         .arg("Compression=no")
@@ -78,7 +82,13 @@ fn ssh_command(target: &SshTarget) -> Command {
 /// Whether ssh's effective StrictHostKeyChecking for this host is the default
 /// `ask`, i.e. neither ssh config nor ssh_args set it.
 fn host_key_checking_is_default(target: &SshTarget) -> bool {
-    let Ok(out) = std::process::Command::new("ssh")
+    let mut cmd = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd
         .arg("-G")
         .args(&target.ssh_args)
         .arg("--")

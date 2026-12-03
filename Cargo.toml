@@ -53,6 +53,7 @@ clap = { version = "4", features = ["derive"] }
 rayon = "1"
 png = "0.17"
 proptest = "1"
+windows-sys = "0.61"
 
 wayland-client = "0.31"
 wayland-backend = "0.3"

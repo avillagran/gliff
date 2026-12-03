@@ -2,7 +2,7 @@
 //! an offer, and spooling a peer's files to disk when something pastes them.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -78,9 +78,14 @@ fn walk(
         return Err(FilesError::TooMany(out.entries.len() + 1).into());
     }
     let rel_str = rel
-        .to_str()
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
         .ok_or_else(|| FilesError::BadPath(rel.to_string_lossy().into_owned()))?
-        .to_string();
+        .join("/");
     if is_dir {
         out.entries.push(ClipboardFile {
             path: rel_str,
@@ -136,9 +141,8 @@ pub struct Spool {
 }
 
 impl Spool {
-    /// Create a fresh spool directory under `GLIFF_CLIPBOARD_DIR`, else
-    /// `$XDG_CACHE_HOME/gliff/clipboard`, else the system temp dir. It is
-    /// disk-backed on purpose: the runtime dir is RAM.
+    /// Create a fresh spool directory under `GLIFF_CLIPBOARD_DIR`, the user
+    /// cache, or the system temp directory.
     pub fn create() -> io::Result<Self> {
         Self::create_in(&default_base())
     }
@@ -146,11 +150,15 @@ impl Spool {
     pub fn create_in(base: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(base)?;
         sweep_stale(base);
-        // Pasted files can be private; the spool must not be readable by
-        // other local users, whatever the umask.
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            // Pasted files can be private, regardless of the umask.
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
         let pid = std::process::id();
         for n in 0u32.. {
             let dir = base.join(format!("{pid}-{n}"));
@@ -212,19 +220,68 @@ fn sweep_stale(base: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(unsafe_code)]
+fn process_alive(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else {
+        return false;
+    };
+    // SAFETY: a positive PID and signal 0 only check for process existence.
+    unsafe {
+        libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: OpenProcess takes scalar arguments and returns an owned handle on success.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        // SAFETY: read the calling thread's error immediately after OpenProcess failed.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code = 0;
+    // SAFETY: process is open and exit_code is a valid output buffer.
+    let queried = unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0;
+    // SAFETY: process is the handle owned by this function and is no longer used.
+    unsafe { CloseHandle(process) };
+    queried && exit_code == STILL_ACTIVE as u32
 }
 
 fn default_base() -> PathBuf {
     if let Some(d) = std::env::var_os("GLIFF_CLIPBOARD_DIR") {
         return PathBuf::from(d);
     }
+    #[cfg(windows)]
+    let cache = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    cache.join("gliff").join("clipboard")
+        .or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            #[cfg(target_os = "macos")]
+            let subdir = "Library/Caches";
+            #[cfg(not(target_os = "macos"))]
+            let subdir = ".cache";
+            Some(home.join(subdir))
+        });
+    cache
+        .unwrap_or_else(std::env::temp_dir)
+        .join("gliff")
+        .join("clipboard")
 }
 
 /// Stream every entry of the peer's offer into `spool` and return the
