@@ -6,12 +6,21 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner label
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-latest
 
 permissions:
   contents: read
 
 concurrency:
-  group: cross-platform-${{ github.ref }}
+  group: cross-platform-${{ github.ref }}-${{ inputs.macos_runner || 'default' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -77,7 +86,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK and packaging dependencies
