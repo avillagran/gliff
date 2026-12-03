@@ -24,7 +24,9 @@ use gliff_transport::{spawn_ssh, Framed, SshTarget};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
+use tokio::sync::oneshot;
 
+use crate::askpass::{self, AskpassPrompt};
 use crate::clipboard::{Bridge, ToWorker};
 use crate::keymap::{Keymap, FIRST_KEYMAP_WAIT};
 
@@ -105,6 +107,8 @@ pub enum Status {
         id: u32,
         progress: Progress,
     },
+    Askpass(AskpassPrompt),
+    AuthenticationCancelled,
     Error(String),
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
@@ -115,6 +119,10 @@ pub enum Status {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Incompatible(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("authentication cancelled")]
+struct AuthenticationCancelled;
 
 /// A remote cursor image: `argb` holds `width` x `height` BGRA pixels.
 pub struct CursorShape {
@@ -321,7 +329,7 @@ pub struct Worker {
 
 impl Worker {
     /// Run to completion on the calling thread (spawn it yourself).
-    pub fn run(self) {
+    pub fn run(self, shutdown: oneshot::Receiver<()>) {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -334,26 +342,54 @@ impl Worker {
         };
         let local = tokio::task::LocalSet::new();
         let status = self.status.clone();
-        let result: anyhow::Result<()> = local.block_on(&rt, async move {
-            match self.endpoint {
-                Endpoint::Tcp(ref addr) => {
-                    let stream = tokio::net::TcpStream::connect(addr).await?;
-                    stream.set_nodelay(true)?;
-                    let (rd, wr) = tokio::io::split(stream);
-                    session(
-                        rd,
-                        wr,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
-                }
-                Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
+        local.block_on(&rt, async move {
+            let result = tokio::select! {
+                biased;
+                // The input receiver cannot observe a closed tab until after
+                // the protocol handshake. This also covers SSH authentication.
+                _ = shutdown => return,
+                result = self.connect() => result,
+            };
+            let _ = status.send(match result {
+                Ok(()) => Status::Closed,
+                Err(e) if e.is::<AuthenticationCancelled>() => Status::AuthenticationCancelled,
+                Err(e) => match e.downcast::<Incompatible>() {
+                    Ok(Incompatible(message)) => Status::Incompatible(message),
+                    Err(e) => Status::Error(e.to_string()),
+                },
+            });
+        });
+    }
+
+    async fn connect(mut self) -> anyhow::Result<()> {
+        match self.endpoint {
+            Endpoint::Tcp(ref addr) => {
+                let stream = tokio::net::TcpStream::connect(addr).await?;
+                stream.set_nodelay(true)?;
+                let (rd, wr) = tokio::io::split(stream);
+                session(
+                    rd,
+                    wr,
+                    self.video,
+                    self.frames,
+                    self.status,
+                    self.input,
+                    self.keymap,
+                )
+                .await
+            }
+            Endpoint::Ssh(ref mut target) => {
+                let status = self.status.clone();
+                let broker = askpass::start_broker(target.host.clone(), move |prompt| {
+                    let _ = status.send(Status::Askpass(prompt));
+                })
+                .await
+                .context("cannot start SSH authentication helper")?;
+                target.askpass = Some(broker.config());
+                let ssh = spawn_ssh(target)?;
+                let result = tokio::select! {
+                    _ = broker.wait_for_cancel() => Err(AuthenticationCancelled.into()),
+                    result = session(
                         ssh.stdout,
                         ssh.stdin,
                         self.video,
@@ -361,18 +397,15 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
-                    )
-                    .await
+                    ) => result,
+                };
+                // SSH can exit as soon as the helper returns, before the
+                // cancellation notification wins the select.
+                if broker.cancelled() {
+                    return Err(AuthenticationCancelled.into());
                 }
+                result
             }
-        });
-        if let Err(e) = result {
-            let _ = status.send(match e.downcast::<Incompatible>() {
-                Ok(Incompatible(message)) => Status::Incompatible(message),
-                Err(e) => Status::Error(e.to_string()),
-            });
-        } else {
-            let _ = status.send(Status::Closed);
         }
     }
 }

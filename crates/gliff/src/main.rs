@@ -10,6 +10,7 @@
     windows_subsystem = "windows"
 )]
 
+mod askpass;
 mod clipboard;
 mod clipboard_ui;
 mod keymap;
@@ -42,6 +43,7 @@ use net::Frame;
 use net::{Endpoint, Picture, Status, Worker};
 use recent::Config;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::oneshot;
 
 /// A message plus optional trailing payload, sent from the UI to the worker.
 type OutSender = UnboundedSender<clipboard::ToWorker>;
@@ -152,6 +154,8 @@ struct Session {
     name: String,
     endpoint: Endpoint,
     input_tx: RefCell<Option<OutSender>>,
+    shutdown: RefCell<Option<oneshot::Sender<()>>>,
+    authentication: RefCell<Option<AuthenticationDialog>>,
     /// Bumped by every `start_session` and by `stop_session`, so pollers and
     /// delayed reconnects of an earlier worker can tell they are stale.
     generation: Cell<u64>,
@@ -207,6 +211,8 @@ impl Session {
             name: machine_name(&endpoint).to_string(),
             endpoint,
             input_tx: RefCell::new(None),
+            shutdown: RefCell::new(None),
+            authentication: RefCell::new(None),
             generation: Cell::new(0),
             conn: Cell::new(0),
             retries: Cell::new(0),
@@ -232,6 +238,9 @@ impl Session {
 }
 
 fn main() -> glib::ExitCode {
+    if let Some(code) = askpass::maybe_run_helper() {
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -475,6 +484,16 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     });
 
     install_input_handlers(&ui, &video, &window, hotkey, last_tap);
+    let weak_ui = Rc::downgrade(&ui);
+    window.connect_unrealize(move |_| {
+        if let Some(ui) = weak_ui.upgrade() {
+            for s in ui.sessions.borrow().iter() {
+                s.generation.set(s.generation.get() + 1);
+                s.shutdown.borrow_mut().take();
+                dismiss_authentication(s, false);
+            }
+        }
+    });
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
     refresh_tabs(&ui);
@@ -1014,6 +1033,9 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
+        if let Some(previous) = &previous {
+            dismiss_authentication(previous, true);
+        }
         if can_capture_shortcuts(ui) {
             ui.shortcuts.inhibit(&ui.window);
         } else {
@@ -1043,6 +1065,9 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     request_resize(ui);
     request_zoom(ui);
     refresh_tabs(ui);
+    if let Some(authentication) = s.authentication.borrow().as_ref() {
+        authentication.present(ui);
+    }
 }
 
 /// Show no session: a black screen, as on a fresh window.
@@ -1069,9 +1094,11 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     if was_active {
         release_pressed_keys(ui);
     }
-    // Bumping the generation stops its pollers and pending reconnects, and
-    // dropping the sender closes the worker's input, which ends it.
+    // Stop the pollers and pending reconnects, and end the worker even if
+    // SSH has not authenticated yet.
     s.generation.set(s.generation.get() + 1);
+    s.shutdown.borrow_mut().take();
+    dismiss_authentication(&s, false);
     s.input_tx.borrow_mut().take();
     ui.transfers.clear_connection(s.conn.get());
     s.last_frame.borrow_mut().take();
@@ -1159,6 +1186,8 @@ fn set_stats(ui: &App, s: &Rc<Session>, text: &str) {
 
 /// Go back to a black screen with no stream geometry.
 fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
+    s.shutdown.borrow_mut().take();
+    dismiss_authentication(s, false);
     if s.connected.replace(false) {
         refresh_tabs(ui);
     }
@@ -1177,13 +1206,115 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     }
 }
 
+type AuthenticationReply = oneshot::Sender<Option<String>>;
+
+struct AuthenticationDialog {
+    dialog: adw::AlertDialog,
+    reply: Rc<RefCell<Option<AuthenticationReply>>>,
+    presented: Cell<bool>,
+}
+
+impl AuthenticationDialog {
+    fn new(request: askpass::AskpassPrompt) -> Self {
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Connect to {}", request.host)),
+            Some(request.prompt.trim()),
+        );
+        dialog.set_heading_use_markup(false);
+        dialog.set_body_use_markup(false);
+        let mut password = None;
+        match request.kind {
+            askpass::Kind::Password => {
+                let entry = gtk::PasswordEntry::builder()
+                    .show_peek_icon(true)
+                    .activates_default(true)
+                    .build();
+                dialog.set_extra_child(Some(&entry));
+                dialog.set_focus(Some(&entry));
+                dialog.add_responses(&[("cancel", "Cancel"), ("accept", "Connect")]);
+                dialog.set_default_response(Some("accept"));
+                dialog.set_close_response("cancel");
+                password = Some(entry);
+            }
+            askpass::Kind::Confirm => {
+                dialog.add_responses(&[("cancel", "Cancel"), ("accept", "Continue")]);
+                dialog.set_close_response("cancel");
+            }
+            askpass::Kind::None => {
+                dialog.add_response("accept", "OK");
+                dialog.set_default_response(Some("accept"));
+                dialog.set_close_response("accept");
+            }
+        }
+        dialog.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
+        let reply = Rc::new(RefCell::new(Some(request.reply)));
+        let response_reply = reply.clone();
+        dialog.connect_response(None, move |_, response| {
+            let reply = response_reply.borrow_mut().take();
+            let answer = match (response, request.kind, &password) {
+                ("accept", askpass::Kind::Password, Some(entry)) if reply.is_some() => {
+                    Some(entry.text().to_string())
+                }
+                ("accept", askpass::Kind::Confirm, _) => Some("yes".into()),
+                ("accept", askpass::Kind::None, _) => Some(String::new()),
+                _ => None,
+            };
+            if let Some(entry) = &password {
+                entry.set_text("");
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(answer);
+            }
+        });
+        Self {
+            dialog,
+            reply,
+            presented: Cell::new(false),
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.reply
+            .borrow()
+            .as_ref()
+            .is_some_and(|reply| !reply.is_closed())
+    }
+
+    fn present(&self, ui: &Rc<App>) {
+        if self.pending() && !self.presented.replace(true) {
+            if ui.video.has_focus() {
+                release_capture(ui, &ui.window);
+            }
+            ui.shortcuts.restore(&ui.window);
+            self.dialog.present(Some(&ui.window));
+        }
+    }
+}
+
+fn dismiss_authentication(s: &Session, cancelled: bool) {
+    if let Some(authentication) = s.authentication.borrow_mut().take() {
+        let reply = authentication.reply.borrow_mut().take();
+        if let Some(reply) = reply {
+            if cancelled {
+                let _ = reply.send(None);
+            }
+            if authentication.presented.get() {
+                authentication.dialog.force_close();
+            }
+        }
+    }
+}
+
 /// Start a worker for the session. Each call is a new generation; pollers
 /// and reconnects from an older one stop themselves.
 fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let (frame_tx, frame_rx) = sync_channel::<Picture>(2);
     let (status_tx, status_rx) = channel::<Status>();
     let (input_tx, input_rx) = unbounded_channel::<clipboard::ToWorker>();
-    // Replacing the sender closes the old worker's input, which ends it.
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    dismiss_authentication(&s, false);
+    // Replacing the shutdown sender also ends a worker still in preauth.
+    *s.shutdown.borrow_mut() = Some(shutdown_tx);
     *s.input_tx.borrow_mut() = Some(input_tx);
     s.zoom.set(1);
     s.reset_resize();
@@ -1213,7 +1344,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 input: input_rx,
                 keymap,
             }
-            .run();
+            .run(shutdown_rx);
         })
         .expect("spawn network thread");
 
@@ -1377,6 +1508,13 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
         if s.generation.get() != generation {
             return glib::ControlFlow::Break;
         }
+        if s.authentication
+            .borrow()
+            .as_ref()
+            .is_some_and(|auth| !auth.pending())
+        {
+            dismiss_authentication(&s, false);
+        }
         while let Ok(status) = rx.try_recv() {
             match status {
                 // Pointer-mapping geometry (stream_size/view/scale) is not
@@ -1496,6 +1634,27 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                             let _ = tx.send(clipboard::ToWorker::CancelTransfer(id));
                         }
                     });
+                }
+                Status::Askpass(request) => {
+                    if !request.reply.is_closed() {
+                        dismiss_authentication(&s, false);
+                        let authentication = AuthenticationDialog::new(request);
+                        if is_active(&ui, &s) {
+                            authentication.present(&ui);
+                        }
+                        *s.authentication.borrow_mut() = Some(authentication);
+                    }
+                }
+                Status::AuthenticationCancelled => {
+                    show_disconnected(&ui, &s);
+                    s.last_error.borrow_mut().take();
+                    s.gave_up.set(true);
+                    set_status(
+                        &ui,
+                        &s,
+                        "Authentication cancelled — click the tab to reconnect",
+                    );
+                    return glib::ControlFlow::Break;
                 }
                 Status::Error(e) => {
                     tracing::error!(machine = %s.name, error = %e, "connection failed");

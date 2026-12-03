@@ -1,5 +1,7 @@
 //! Spawn `gliff-server --stdio` over ssh and expose its stdio as a stream.
 
+use std::path::PathBuf;
+
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -15,6 +17,14 @@ pub struct SshTarget {
     pub server_args: Vec<String>,
     /// Extra ssh options (e.g. `-J jump`).
     pub ssh_args: Vec<String>,
+    /// Optional helper for interactive authentication without a terminal.
+    pub askpass: Option<SshAskpass>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SshAskpass {
+    pub program: PathBuf,
+    pub env: Vec<(String, String)>,
 }
 
 impl SshTarget {
@@ -24,6 +34,7 @@ impl SshTarget {
             server_bin: "gliff-server".into(),
             server_args: Vec::new(),
             ssh_args: Vec::new(),
+            askpass: None,
         }
     }
 }
@@ -76,6 +87,14 @@ fn ssh_command(target: &SshTarget) -> Command {
         .arg(&target.server_bin)
         .arg("--stdio")
         .args(&target.server_args);
+    if let Some(askpass) = &target.askpass {
+        cmd.env("SSH_ASKPASS", &askpass.program)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .envs(askpass.env.iter().map(|(key, value)| (key, value)));
+        if std::env::var_os("DISPLAY").is_none() {
+            cmd.env("DISPLAY", ":0");
+        }
+    }
     cmd
 }
 
@@ -107,6 +126,39 @@ fn host_key_checking_is_default(target: &SshTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn askpass_is_configured_only_when_requested() {
+        use std::ffi::OsStr;
+
+        let mut target = SshTarget::new("example.test");
+        let cmd = ssh_command(&target);
+        assert_eq!(cmd.as_std().get_envs().count(), 0);
+
+        let program = PathBuf::from("gliff helper");
+        target.askpass = Some(SshAskpass {
+            program: program.clone(),
+            env: vec![("GLIFF_ASKPASS_TEST".into(), "test-value".into())],
+        });
+        let cmd = ssh_command(&target);
+        let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        assert_eq!(env[OsStr::new("SSH_ASKPASS")], Some(program.as_os_str()));
+        assert_eq!(
+            env[OsStr::new("SSH_ASKPASS_REQUIRE")],
+            Some(OsStr::new("force"))
+        );
+        assert_eq!(
+            env[OsStr::new("GLIFF_ASKPASS_TEST")],
+            Some(OsStr::new("test-value"))
+        );
+        assert_eq!(
+            env.get(OsStr::new("DISPLAY")).copied().flatten(),
+            std::env::var_os("DISPLAY")
+                .is_none()
+                .then_some(OsStr::new(":0")),
+        );
+    }
+
     #[test]
     fn host_cannot_supply_ssh_options() {
         let target = SshTarget::new("-oProxyCommand=touch /tmp/unwanted");
