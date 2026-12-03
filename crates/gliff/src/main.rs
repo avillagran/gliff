@@ -1935,9 +1935,7 @@ fn install_input_handlers(
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
             let time = platform::current_key_event_time();
             #[cfg(windows)]
-            if let Some(time) = time {
-                ui.shortcuts.dispatch_pending_up_to(time);
-            }
+            ui.shortcuts.dispatch_pending_for_key(keycode, true, time);
             if !can_capture_shortcuts(&ui) {
                 return glib::Propagation::Proceed;
             }
@@ -1983,9 +1981,11 @@ fn install_input_handlers(
         let ui = ui.clone();
         key.connect_key_released(move |_, keyval, keycode, _state| {
             #[cfg(windows)]
-            if let Some(time) = platform::current_key_event_time() {
-                ui.shortcuts.dispatch_pending_up_to(time);
-            }
+            ui.shortcuts.dispatch_pending_for_key(
+                keycode,
+                false,
+                platform::current_key_event_time(),
+            );
             if let Some(code) = platform::keycode_to_evdev(keycode, keyval) {
                 forward_key(&ui, code, false);
             } else {

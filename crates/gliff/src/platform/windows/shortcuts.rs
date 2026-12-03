@@ -22,7 +22,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForSingleObject, INFINITE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, MsgWaitForMultipleObjects, PeekMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_UP,
@@ -35,11 +38,35 @@ use crate::platform::{KEY_LEFTMETA, KEY_RIGHTMETA};
 const VK_LEFT_META: u32 = VK_LWIN as u32;
 const VK_RIGHT_META: u32 = VK_RWIN as u32;
 
-struct KeyEvent {
-    generation: usize,
-    code: u32,
-    pressed: bool,
-    time: u32,
+enum HookEvent {
+    Logo {
+        generation: usize,
+        code: u32,
+        pressed: bool,
+        time: u32,
+    },
+    Sync {
+        generation: usize,
+        vk: u32,
+        pressed: bool,
+    },
+}
+
+impl HookEvent {
+    fn generation(&self) -> usize {
+        match *self {
+            Self::Logo { generation, .. } | Self::Sync { generation, .. } => generation,
+        }
+    }
+}
+
+fn normalize_sync_vk(vk: u32) -> u32 {
+    match vk as u16 {
+        VK_LSHIFT | VK_RSHIFT => u32::from(VK_SHIFT),
+        VK_LCONTROL | VK_RCONTROL => u32::from(VK_CONTROL),
+        VK_LMENU | VK_RMENU => u32::from(VK_MENU),
+        _ => vk,
+    }
 }
 
 struct Events {
@@ -47,13 +74,13 @@ struct Events {
     // events when focus leaves the video or a different session takes over.
     generation: AtomicUsize,
     target_hwnd: AtomicUsize,
-    pending: ConcurrentQueue<KeyEvent>,
+    pending: ConcurrentQueue<HookEvent>,
     overflowed: AtomicBool,
 }
 
 struct Dispatcher {
     events: Arc<Events>,
-    buffered: RefCell<VecDeque<KeyEvent>>,
+    buffered: RefCell<VecDeque<HookEvent>>,
     send: Box<dyn Fn(u32, bool, Option<u32>)>,
 }
 
@@ -63,10 +90,10 @@ impl Dispatcher {
             events: Arc::new(Events {
                 generation: AtomicUsize::new(0),
                 target_hwnd: AtomicUsize::new(0),
-                pending: ConcurrentQueue::bounded(64),
+                pending: ConcurrentQueue::bounded(128),
                 overflowed: AtomicBool::new(false),
             }),
-            buffered: RefCell::new(VecDeque::with_capacity(64)),
+            buffered: RefCell::new(VecDeque::with_capacity(128)),
             send: Box::new(send),
         }
     }
@@ -77,7 +104,7 @@ impl Dispatcher {
         self.buffered.borrow_mut().clear();
     }
 
-    fn dispatch(&self, up_to: Option<u32>) {
+    fn drain_into_buffer(&self) -> Option<usize> {
         if self.events.overflowed.swap(false, Ordering::AcqRel) {
             self.discard_pending();
             (self.send)(KEY_LEFTMETA, false, None);
@@ -85,31 +112,104 @@ impl Dispatcher {
         }
         let generation = self.events.generation.load(Ordering::Acquire);
         if generation & 1 == 0 {
-            return;
+            return None;
         }
-        {
-            let mut buffered = self.buffered.borrow_mut();
-            while let Ok(event) = self.events.pending.pop() {
-                if event.generation == generation {
-                    buffered.push_back(event);
-                }
+        let mut buffered = self.buffered.borrow_mut();
+        while let Ok(event) = self.events.pending.pop() {
+            if event.generation() == generation {
+                buffered.push_back(event);
             }
         }
+        Some(generation)
+    }
+
+    fn emit_logo(&self, generation: usize, code: u32, pressed: bool, time: u32) {
+        // A release hotkey can invalidate the queue from inside send.
+        if generation == self.events.generation.load(Ordering::Acquire) {
+            (self.send)(code, pressed, Some(time));
+        }
+    }
+
+    fn dispatch_for_key(&self, vk: u32, pressed: bool, fallback_time: Option<u32>) {
+        let Some(_generation) = self.drain_into_buffer() else {
+            return;
+        };
+        let norm_vk = normalize_sync_vk(vk);
+        let sync_pos = self.buffered.borrow().iter().position(|event| {
+            matches!(
+                *event,
+                HookEvent::Sync {
+                    vk: ev_vk,
+                    pressed: ev_pressed,
+                    ..
+                } if ev_vk == norm_vk && ev_pressed == pressed
+            )
+        });
+        if let Some(mut remaining) = sync_pos {
+            loop {
+                let event = self.buffered.borrow_mut().pop_front();
+                let Some(event) = event else { break };
+                if remaining == 0 {
+                    // Consumed the exact hardware-order Sync marker for this GTK key;
+                    // leave any later Logo events queued until after GTK forwards it.
+                    break;
+                }
+                remaining -= 1;
+                if let HookEvent::Logo {
+                    generation,
+                    code,
+                    pressed,
+                    time,
+                } = event
+                {
+                    self.emit_logo(generation, code, pressed, time);
+                }
+            }
+            return;
+        }
+        // Fallback when no Sync marker was queued for this key: drain Logo events
+        // up to fallback_time without crossing a Sync marker for another GTK key.
         loop {
             let event = {
                 let mut buffered = self.buffered.borrow_mut();
-                if buffered.front().is_some_and(|event| {
-                    up_to.is_none_or(|time| (time.wrapping_sub(event.time) as i32) >= 0)
-                }) {
-                    buffered.pop_front()
-                } else {
-                    None
+                match buffered.front() {
+                    Some(HookEvent::Logo { time, .. })
+                        if fallback_time
+                            .is_none_or(|limit| (limit.wrapping_sub(*time) as i32) >= 0) =>
+                    {
+                        buffered.pop_front()
+                    }
+                    _ => None,
                 }
             };
+            let Some(HookEvent::Logo {
+                generation,
+                code,
+                pressed,
+                time,
+            }) = event
+            else {
+                break;
+            };
+            self.emit_logo(generation, code, pressed, time);
+        }
+    }
+
+    fn dispatch_idle(&self) {
+        let Some(_generation) = self.drain_into_buffer() else {
+            return;
+        };
+        loop {
+            let event = self.buffered.borrow_mut().pop_front();
             let Some(event) = event else { break };
-            // A release hotkey can invalidate the queue from inside send.
-            if event.generation == self.events.generation.load(Ordering::Acquire) {
-                (self.send)(event.code, event.pressed, Some(event.time));
+            if let HookEvent::Logo {
+                generation,
+                code,
+                pressed,
+                time,
+            } = event
+            {
+                self.emit_logo(generation, code, pressed, time);
             }
         }
     }
@@ -162,7 +262,7 @@ impl ShortcutInhibitor {
             Duration::from_millis(8),
             glib::Priority::DEFAULT_IDLE,
             move || {
-                dispatcher.dispatch(None);
+                dispatcher.dispatch_idle();
                 glib::ControlFlow::Continue
             },
         )));
@@ -197,9 +297,10 @@ impl ShortcutInhibitor {
         self.dispatcher.discard_pending();
     }
 
-    /// Deliver the hook events that precede the current GTK keyboard event.
-    pub fn dispatch_pending_up_to(&self, time: u32) {
-        self.dispatcher.dispatch(Some(time));
+    /// Deliver the hook events that preceded this GTK keyboard event in
+    /// hardware order.
+    pub fn dispatch_pending_for_key(&self, vk: u32, pressed: bool, fallback_time: Option<u32>) {
+        self.dispatcher.dispatch_for_key(vk, pressed, fallback_time);
     }
 }
 
@@ -216,14 +317,34 @@ struct HookContext {
 }
 
 impl HookContext {
-    fn handle_logo_key(&self, key: &KBDLLHOOKSTRUCT, foreground: impl FnOnce() -> usize) -> bool {
+    fn handle_key(&self, key: &KBDLLHOOKSTRUCT, foreground: impl FnOnce() -> usize) -> bool {
+        let pressed = key.flags & LLKHF_UP == 0;
         let (code, route) = match key.vkCode {
             VK_LEFT_META => (KEY_LEFTMETA, &self.left_route),
             VK_RIGHT_META => (KEY_RIGHTMETA, &self.right_route),
-            _ => return false,
+            vk => {
+                // Never swallow non-logo keys; record an ordering marker only
+                // while a logo key is held remotely or logo events are queued.
+                if self.left_route.get() == KeyRoute::Remote
+                    || self.right_route.get() == KeyRoute::Remote
+                    || !self.events.pending.is_empty()
+                {
+                    let generation = self.events.generation.load(Ordering::Acquire);
+                    if generation & 1 != 0 {
+                        let target = self.events.target_hwnd.load(Ordering::Acquire);
+                        if target != 0 && foreground() == target {
+                            let _ = self.events.pending.push(HookEvent::Sync {
+                                generation,
+                                vk: normalize_sync_vk(vk),
+                                pressed,
+                            });
+                        }
+                    }
+                }
+                return false;
+            }
         };
 
-        let pressed = key.flags & LLKHF_UP == 0;
         let previous = route.get();
         let queued = match (pressed, previous) {
             (true, KeyRoute::Up) | (false, KeyRoute::Remote) => {
@@ -233,7 +354,7 @@ impl HookContext {
                         let target = self.events.target_hwnd.load(Ordering::Acquire);
                         target != 0 && foreground() == target
                     })
-                    && self.queue_event(KeyEvent {
+                    && self.queue_event(HookEvent::Logo {
                         generation,
                         code,
                         pressed,
@@ -247,7 +368,7 @@ impl HookContext {
         swallow
     }
 
-    fn queue_event(&self, event: KeyEvent) -> bool {
+    fn queue_event(&self, event: HookEvent) -> bool {
         // The bounded queue keeps GTK and allocations out of the callback.
         let queued = self.events.pending.push(event).is_ok();
         if !queued {
@@ -283,14 +404,6 @@ impl HookThread {
         let thread = thread::Builder::new()
             .name("gliff-keyboard-hook".into())
             .spawn(move || {
-                HOOK.with(|hook| {
-                    let _ = hook.set(HookContext {
-                        events,
-                        left_route: Cell::new(KeyRoute::Up),
-                        right_route: Cell::new(KeyRoute::Up),
-                    });
-                });
-
                 let mut msg = MSG::default();
                 // SAFETY: msg is writable. This call creates the thread's message queue.
                 unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
@@ -304,6 +417,25 @@ impl HookThread {
                     let _ = ready.send(Err(io::Error::last_os_error()));
                     return;
                 }
+
+                // Sample physical logo key state after installing the hook and
+                // before pumping callbacks, so a Win key already held locally
+                // stays Local across repeats until Windows receives its keyup.
+                let initial_route = |vk: u16| {
+                    // SAFETY: GetAsyncKeyState queries the physical key state.
+                    if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        KeyRoute::Local
+                    } else {
+                        KeyRoute::Up
+                    }
+                };
+                HOOK.with(|ctx| {
+                    let _ = ctx.set(HookContext {
+                        events,
+                        left_route: Cell::new(initial_route(VK_LWIN)),
+                        right_route: Cell::new(initial_route(VK_RWIN)),
+                    });
+                });
 
                 if ready.send(Ok(())).is_ok() {
                     pump_messages(thread_event.as_raw_handle(), &mut msg);
@@ -375,7 +507,7 @@ unsafe extern "system" fn keyboard_hook(ncode: i32, wparam: WPARAM, lparam: LPAR
         let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         if HOOK.with(|hook| {
             hook.get().is_some_and(|ctx| {
-                ctx.handle_logo_key(key, || {
+                ctx.handle_key(key, || {
                     // SAFETY: this function takes no arguments and returns a borrowed HWND.
                     unsafe { GetForegroundWindow() as usize }
                 })
@@ -416,23 +548,80 @@ mod tests {
             ..left_up
         };
 
-        assert!(!hook.handle_logo_key(&left_down, || 2));
-        assert!(!hook.handle_logo_key(&left_down, || 1));
-        assert!(!hook.handle_logo_key(&left_up, || 1));
-        assert!(hook.handle_logo_key(&left_down, || 1));
-        assert!(!hook.handle_logo_key(&right_up, || 1));
-        assert!(hook.handle_logo_key(&left_up, || 2));
-        assert!(hook.handle_logo_key(&left_down, || 1));
+        assert!(!hook.handle_key(&left_down, || 2));
+        assert!(!hook.handle_key(&left_down, || 1));
+        assert!(!hook.handle_key(&left_up, || 1));
+        assert!(hook.handle_key(&left_down, || 1));
+        assert!(!hook.handle_key(&right_up, || 1));
+        assert!(hook.handle_key(&left_up, || 2));
+        assert!(hook.handle_key(&left_down, || 1));
         events.target_hwnd.store(0, Ordering::Relaxed);
         events.generation.store(2, Ordering::Relaxed);
-        assert!(hook.handle_logo_key(&left_up, || 2));
-        assert!(!hook.handle_logo_key(&left_up, || 2));
+        assert!(hook.handle_key(&left_up, || 2));
+        assert!(!hook.handle_key(&left_up, || 2));
 
         for pressed in [true, false, true] {
-            let event = events.pending.pop().unwrap();
-            assert_eq!((event.code, event.pressed), (KEY_LEFTMETA, pressed));
+            let HookEvent::Logo {
+                code,
+                pressed: ev_pressed,
+                ..
+            } = events.pending.pop().unwrap()
+            else {
+                panic!("expected logo event");
+            };
+            assert_eq!((code, ev_pressed), (KEY_LEFTMETA, pressed));
         }
         assert!(events.pending.is_empty());
+    }
+
+    #[test]
+    fn sync_marker_preserves_chord_order_even_with_later_gtk_message_time() {
+        let forwarded = Rc::new(RefCell::new(Vec::new()));
+        let dispatcher = Dispatcher::new({
+            let forwarded = forwarded.clone();
+            move |code, pressed, time| forwarded.borrow_mut().push((code, pressed, time))
+        });
+        dispatcher.events.generation.store(1, Ordering::Relaxed);
+        dispatcher.events.target_hwnd.store(1, Ordering::Relaxed);
+        let hook = HookContext {
+            events: dispatcher.events.clone(),
+            left_route: Cell::new(KeyRoute::Up),
+            right_route: Cell::new(KeyRoute::Up),
+        };
+        let win_down = KBDLLHOOKSTRUCT {
+            vkCode: VK_LEFT_META,
+            time: 100,
+            ..Default::default()
+        };
+        let key_k_down = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(b'K'),
+            time: 120,
+            ..Default::default()
+        };
+        let win_up = KBDLLHOOKSTRUCT {
+            vkCode: VK_LEFT_META,
+            flags: LLKHF_UP,
+            time: 140,
+            ..Default::default()
+        };
+
+        assert!(hook.handle_key(&win_down, || 1));
+        assert!(!hook.handle_key(&key_k_down, || 1));
+        assert!(hook.handle_key(&win_up, || 1));
+
+        // Even if GTK's GetMessageTime() already advanced to 200 (past win_up's 140),
+        // the Sync marker stops dispatch right before K down so Super stays held.
+        dispatcher.dispatch_for_key(u32::from(b'K'), true, Some(200));
+        assert_eq!(*forwarded.borrow(), [(KEY_LEFTMETA, true, Some(100))]);
+
+        dispatcher.dispatch_idle();
+        assert_eq!(
+            *forwarded.borrow(),
+            [
+                (KEY_LEFTMETA, true, Some(100)),
+                (KEY_LEFTMETA, false, Some(140)),
+            ]
+        );
     }
 
     #[test]
@@ -447,7 +636,7 @@ mod tests {
             assert!(dispatcher
                 .events
                 .pending
-                .push(KeyEvent {
+                .push(HookEvent::Logo {
                     generation: 1,
                     code: KEY_LEFTMETA,
                     pressed,
@@ -455,12 +644,12 @@ mod tests {
                 })
                 .is_ok());
         }
-        dispatcher.dispatch(Some(0));
+        dispatcher.dispatch_for_key(u32::from(b'A'), true, Some(0));
         assert_eq!(
             *forwarded.borrow(),
             [(KEY_LEFTMETA, true, Some(u32::MAX - 1))]
         );
-        dispatcher.dispatch(None);
+        dispatcher.dispatch_idle();
         assert_eq!(
             *forwarded.borrow(),
             [
