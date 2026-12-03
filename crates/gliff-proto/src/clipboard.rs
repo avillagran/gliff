@@ -302,7 +302,11 @@ pub fn file_list_body(mime: &str, paths: &[PathBuf]) -> Option<String> {
 /// A peer-supplied relative path that is safe to create under a spool
 /// directory: non-empty, relative, and without `.`/`..` components or NULs.
 pub fn safe_relative_path(path: &str) -> Option<PathBuf> {
-    if path.is_empty() || path.contains(['\0', '\\']) {
+    safe_relative_path_with(path, cfg!(windows))
+}
+
+fn safe_relative_path_with(path: &str, reject_backslash: bool) -> Option<PathBuf> {
+    if path.is_empty() || path.contains('\0') || (reject_backslash && path.contains('\\')) {
         return None;
     }
     let p = Path::new(path);
@@ -590,9 +594,21 @@ mod tests {
     }
 
     #[test]
-    fn protocol_paths_must_use_forward_slashes() {
+    fn windows_protocol_paths_must_use_forward_slashes() {
         for bad in [r"a\b.txt", r"a\..\b", r"C:\x", r"\\server\share"] {
-            assert_eq!(safe_relative_path(bad), None, "{bad:?}");
+            assert_eq!(safe_relative_path_with(bad, true), None, "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_preserve_literal_backslashes() {
+        for path in [r"a\b.txt", r"dir/a\..\b", r"C:\x", r"\\server\share"] {
+            assert_eq!(
+                safe_relative_path_with(path, false),
+                Some(PathBuf::from(path))
+            );
+            assert_eq!(safe_relative_path(path), Some(PathBuf::from(path)));
         }
     }
 

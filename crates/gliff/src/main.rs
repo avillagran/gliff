@@ -406,6 +406,12 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         &entry,
     );
 
+    let hotkey = ReleaseHotkey::parse(&cli.release_hotkey).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
+        ReleaseHotkey::None
+    });
+    let last_tap = Rc::new(RefCell::new(None));
+
     let ui = Rc::new_cyclic(|ui: &std::rc::Weak<App>| App {
         window: window.clone(),
         video: video.clone(),
@@ -429,8 +435,29 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         pressed_keys: RefCell::new(BTreeSet::new()),
         shortcuts: platform::ShortcutInhibitor::new(&window, {
             let ui = ui.clone();
+            #[cfg(windows)]
+            let (hotkey, last_tap) = (hotkey.clone(), last_tap.clone());
             move |code, pressed| {
                 if let Some(ui) = ui.upgrade() {
+                    #[cfg(windows)]
+                    {
+                        if !can_capture_shortcuts(&ui) {
+                            return;
+                        }
+                        let keyval = if code == platform::KEY_LEFTMETA {
+                            gdk::Key::Super_L
+                        } else {
+                            gdk::Key::Super_R
+                        };
+                        if pressed
+                            && matches!(hotkey, ReleaseHotkey::DoubleTap { .. })
+                            && hotkey.matches(keyval, gdk::ModifierType::empty(), None, &last_tap)
+                        {
+                            release_pressed_keys(&ui);
+                            release_capture(&ui, &ui.window);
+                            return;
+                        }
+                    }
                     forward_key(&ui, code, pressed);
                 }
             }
@@ -441,11 +468,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         keymap: keymap::watch(),
     });
 
-    let hotkey = ReleaseHotkey::parse(&cli.release_hotkey).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
-        ReleaseHotkey::None
-    });
-    install_input_handlers(&ui, &video, &window, hotkey);
+    install_input_handlers(&ui, &video, &window, hotkey, last_tap);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
     refresh_tabs(&ui);
@@ -660,6 +683,10 @@ fn is_active(ui: &App, s: &Rc<Session>) -> bool {
         .borrow()
         .as_ref()
         .is_some_and(|a| Rc::ptr_eq(a, s))
+}
+
+fn can_capture_shortcuts(ui: &App) -> bool {
+    ui.video.has_focus() && active(ui).is_some_and(|s| s.connected.get())
 }
 
 /// Every running session's input. A local clipboard change revokes the
@@ -981,9 +1008,10 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
-        #[cfg(windows)]
-        if ui.video.has_focus() {
+        if can_capture_shortcuts(ui) {
             ui.shortcuts.inhibit(&ui.window);
+        } else {
+            ui.shortcuts.restore(&ui.window);
         }
         move_local_offer(
             previous.as_ref(),
@@ -1013,7 +1041,6 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
 
 /// Show no session: a black screen, as on a fresh window.
 fn show_nothing(ui: &Rc<App>) {
-    #[cfg(windows)]
     ui.shortcuts.restore(&ui.window);
     release_pressed_keys(ui);
     let previous = ui.active.take();
@@ -1137,6 +1164,8 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     ui.transfers.clear_connection(s.conn.get());
     set_stats(ui, s, "");
     if is_active(ui, s) {
+        ui.shortcuts.restore(&ui.window);
+        release_pressed_keys(ui);
         ui.frame.clear();
         ui.video.set_cursor(None);
     }
@@ -1374,6 +1403,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     // reduced-resolution stream never triggers one. A
                     // background session is resized when it is shown.
                     if is_active(&ui, &s) {
+                        if can_capture_shortcuts(&ui) {
+                            ui.shortcuts.inhibit(&ui.window);
+                        }
                         request_resize(&ui);
                         if headless && s.cursor.borrow().is_none() {
                             let cursor = hidden_cursor();
@@ -1604,6 +1636,7 @@ enum ReleaseHotkey {
     None,
     DoubleTap {
         keyval: gdk::Key,
+        either_super: bool,
         within: Duration,
     },
     Chord {
@@ -1617,6 +1650,14 @@ const CHORD_MODS: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK
     .union(gdk::ModifierType::SHIFT_MASK)
     .union(gdk::ModifierType::SUPER_MASK);
 
+fn chord_modifiers(state: gdk::ModifierType, meta_is_super: bool) -> gdk::ModifierType {
+    let mut mods = state & CHORD_MODS;
+    if meta_is_super && state.contains(gdk::ModifierType::META_MASK) {
+        mods |= gdk::ModifierType::SUPER_MASK;
+    }
+    mods
+}
+
 impl ReleaseHotkey {
     fn parse(spec: &str) -> Result<Self, String> {
         let s = spec.trim();
@@ -1628,8 +1669,14 @@ impl ReleaseHotkey {
             .strip_prefix("double-")
             .or_else(|| lower.strip_prefix("double:"))
         {
+            let either_super = matches!(rest.trim(), "super" | "logo" | "win" | "meta");
             return Ok(Self::DoubleTap {
-                keyval: key_from_name(rest)?,
+                keyval: if either_super {
+                    gdk::Key::Super_L
+                } else {
+                    key_from_name(rest)?
+                },
+                either_super,
                 within: Duration::from_millis(400),
             });
         }
@@ -1665,10 +1712,16 @@ impl ReleaseHotkey {
             Self::None => false,
             Self::Chord { mods, keyval: k } => {
                 (same_key(keyval, *k) || unshifted.is_some_and(|base| same_key(base, *k)))
-                    && (state & CHORD_MODS) == *mods
+                    && chord_modifiers(state, cfg!(target_os = "macos")) == *mods
             }
-            Self::DoubleTap { keyval: k, within } => {
-                if !same_key(keyval, *k) && !unshifted.is_some_and(|base| same_key(base, *k)) {
+            Self::DoubleTap {
+                keyval: k,
+                either_super,
+                within,
+            } => {
+                let matches_key =
+                    |key| same_key(key, *k) || (*either_super && same_key(key, gdk::Key::Super_R));
+                if !matches_key(keyval) && !unshifted.is_some_and(matches_key) {
                     return false;
                 }
                 let now = Instant::now();
@@ -1701,6 +1754,9 @@ impl ReleaseHotkey {
         };
         match self {
             Self::None => "release disabled".into(),
+            Self::DoubleTap {
+                either_super: true, ..
+            } => "double-tap Super".into(),
             Self::DoubleTap { keyval, .. } => format!("double-tap {}", name(keyval)),
             Self::Chord { mods, keyval } => {
                 let mut parts = Vec::new();
@@ -1728,12 +1784,11 @@ impl ReleaseHotkey {
 /// as `ISO_Left_Tab`; normalize those direct keyvals. The event handler also
 /// translates the hardware key without Shift/Lock for punctuation keys.
 fn same_key(pressed: gdk::Key, key: gdk::Key) -> bool {
-    let unshifted = |k: gdk::Key| {
-        if k == gdk::Key::ISO_Left_Tab {
-            gdk::Key::Tab
-        } else {
-            k.to_lower()
-        }
+    let unshifted = |k: gdk::Key| match k {
+        gdk::Key::ISO_Left_Tab => gdk::Key::Tab,
+        gdk::Key::Meta_L => gdk::Key::Super_L,
+        gdk::Key::Meta_R => gdk::Key::Super_R,
+        _ => k.to_lower(),
     };
     unshifted(pressed) == unshifted(key)
 }
@@ -1745,6 +1800,10 @@ fn key_from_name(name: &str) -> Result<gdk::Key, String> {
         "esc" => Some("Escape"),
         "enter" | "return" => Some("Return"),
         "space" => Some("space"),
+        "super_l" => Some("Super_L"),
+        "super_r" => Some("Super_R"),
+        "meta_l" => Some("Meta_L"),
+        "meta_r" => Some("Meta_R"),
         _ => None,
     };
     let title = {
@@ -1763,8 +1822,6 @@ fn key_from_name(name: &str) -> Result<gdk::Key, String> {
     Err(format!("unknown key '{name}'"))
 }
 
-/// Give the keyboard back to the local compositor by dropping video focus,
-/// which fires the focus-leave handler that restores system shortcuts.
 /// True while the address bar shows and holds the focus. GTK4 focuses the
 /// text inside the entry, so ask the window for the focus widget and walk
 /// up; a folded address bar is unmapped.
@@ -1774,6 +1831,7 @@ fn address_bar_in_use(window: &adw::ApplicationWindow, entry: &gtk::Entry) -> bo
             .is_some_and(|f| f == *entry || f.is_ancestor(entry))
 }
 
+/// Drop video focus so the focus handler gives shortcuts back to the local system.
 fn release_capture(ui: &Rc<App>, window: &adw::ApplicationWindow) {
     ui.released.set(true);
     gtk::prelude::GtkWindowExt::set_focus(window, gtk::Widget::NONE);
@@ -1837,6 +1895,7 @@ fn install_input_handlers(
     video: &gtk::Widget,
     window: &adw::ApplicationWindow,
     hotkey: ReleaseHotkey,
+    last_tap: Rc<RefCell<Option<Instant>>>,
 ) {
     video.set_focusable(true);
     video.set_can_focus(true);
@@ -1845,7 +1904,6 @@ fn install_input_handlers(
     // while the picture has the keyboard.
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let last_tap: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
     {
         let ui = ui.clone();
         let window = window.clone();
@@ -1853,8 +1911,13 @@ fn install_input_handlers(
         let last_tap = last_tap.clone();
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
             #[cfg(windows)]
+            ui.shortcuts
+                .dispatch_pending_up_to(controller.current_event_time());
+            if !can_capture_shortcuts(&ui) {
+                return glib::Propagation::Proceed;
+            }
+            #[cfg(windows)]
             let state = {
-                ui.shortcuts.dispatch_pending();
                 // The Win32 hook consumes logo keys before GDK sees them.
                 // Include their forwarded state when matching release chords.
                 let held = ui.pressed_keys.borrow();
@@ -1893,9 +1956,10 @@ fn install_input_handlers(
     }
     {
         let ui = ui.clone();
-        key.connect_key_released(move |_, keyval, keycode, _state| {
+        key.connect_key_released(move |_controller, keyval, keycode, _state| {
             #[cfg(windows)]
-            ui.shortcuts.dispatch_pending();
+            ui.shortcuts
+                .dispatch_pending_up_to(_controller.current_event_time());
             if let Some(code) = platform::keycode_to_evdev(keycode, keyval) {
                 forward_key(&ui, code, false);
             } else {
@@ -2034,7 +2098,6 @@ fn install_input_handlers(
 
     // While the video has focus, route system shortcuts (Super, Alt-Tab, ...)
     // to the remote session instead of the local compositor.
-    let focus = gtk::EventControllerFocus::new();
     {
         let window = window.clone();
         let ui = ui.clone();
@@ -2042,12 +2105,17 @@ fn install_input_handlers(
             ReleaseHotkey::None => None,
             hk => Some(format!("Shortcuts captured — {} to release", hk.describe())),
         };
-        focus.connect_enter(move |_| {
-            tracing::debug!("video focused; inhibiting system shortcuts");
-            #[cfg(windows)]
-            if active(&ui).is_none() {
+        video.connect_has_focus_notify(move |video| {
+            if !video.has_focus() {
+                tracing::debug!("video unfocused; restoring system shortcuts");
+                ui.shortcuts.restore(&window);
+                release_pressed_keys(&ui);
                 return;
             }
+            if !can_capture_shortcuts(&ui) {
+                return;
+            }
+            tracing::debug!("video focused; inhibiting system shortcuts");
             ui.shortcuts.inhibit(&window);
             if let Some(hint) = &hint {
                 if !ui.capture_hinted.replace(true) {
@@ -2056,19 +2124,9 @@ fn install_input_handlers(
             }
         });
     }
-    {
-        let window = window.clone();
-        let ui = ui.clone();
-        focus.connect_leave(move |_| {
-            tracing::debug!("video unfocused; restoring system shortcuts");
-            ui.shortcuts.restore(&window);
-            release_pressed_keys(&ui);
-        });
-    }
     #[cfg(windows)]
     {
         let ui_weak = Rc::downgrade(ui);
-        let focus = focus.downgrade();
         window.connect_is_active_notify(move |window| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -2076,7 +2134,7 @@ fn install_input_handlers(
             if !window.is_active() {
                 ui.shortcuts.restore(window);
                 release_pressed_keys(&ui);
-            } else if active(&ui).is_some() && focus.upgrade().is_some_and(|f| f.contains_focus()) {
+            } else if can_capture_shortcuts(&ui) {
                 ui.shortcuts.inhibit(window);
             }
         });
@@ -2088,7 +2146,6 @@ fn install_input_handlers(
             }
         });
     }
-    video.add_controller(focus);
 }
 
 /// In fullscreen the header leaves the layout, so the picture gets the whole
@@ -2723,6 +2780,39 @@ mod tests {
             assert!(hotkey.matches(shifted, mods, Some(base), &lt));
             assert!(!hotkey.matches(shifted, mods, None, &lt));
         }
+    }
+
+    #[test]
+    fn macos_command_matches_super_in_release_chords() {
+        use gdk::ModifierType as Mod;
+
+        assert_eq!(chord_modifiers(Mod::META_MASK, true), Mod::SUPER_MASK);
+        assert_eq!(
+            chord_modifiers(Mod::META_MASK | Mod::SHIFT_MASK, true),
+            Mod::SUPER_MASK | Mod::SHIFT_MASK
+        );
+        assert_eq!(chord_modifiers(Mod::META_MASK, false), Mod::empty());
+
+        #[cfg(target_os = "macos")]
+        assert!(ReleaseHotkey::parse("super+escape").unwrap().matches(
+            gdk::Key::Escape,
+            Mod::META_MASK,
+            None,
+            &RefCell::new(None)
+        ));
+    }
+
+    #[test]
+    fn double_super_accepts_either_logo_key() {
+        let hk = ReleaseHotkey::parse("double-super").unwrap();
+        let lt = RefCell::new(None);
+        let none = gdk::ModifierType::empty();
+        assert!(!hk.matches(gdk::Key::Super_L, none, None, &lt));
+        assert!(hk.matches(gdk::Key::Super_R, none, None, &lt));
+        let right_only = ReleaseHotkey::parse("double-Super_R").unwrap();
+        assert!(!right_only.matches(gdk::Key::Meta_L, none, None, &lt));
+        assert!(!right_only.matches(gdk::Key::Meta_R, none, None, &lt));
+        assert!(right_only.matches(gdk::Key::Super_R, none, None, &lt));
     }
 
     #[test]

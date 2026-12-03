@@ -11,7 +11,8 @@ use super::{
 };
 
 /// GDK Win32 reports virtual-key codes. Use the keyval for keys where GDK
-/// can distinguish a side or the numeric keypad.
+/// can distinguish a side or the numeric keypad. Num Lock off can produce
+/// ordinary navigation VKeys and keyvals, which map to navigation codes.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) fn windows_vk_to_evdev(vk: u32, key: Key) -> Option<u32> {
     if let Some(code) = keypad_key_to_evdev(key) {
@@ -132,14 +133,14 @@ mod tests {
         for (vk, key, code) in [
             (0x10, Key::Shift_L, 42),
             (0x10, Key::Shift_R, 54),
-            (0xa1, Key::VoidSymbol, 54),
+            (0xa1, Key::Shift_R, 54),
             (0x11, Key::Control_L, 29),
             (0x11, Key::Control_R, 97),
-            (0xa3, Key::VoidSymbol, 97),
+            (0xa3, Key::Control_R, 97),
             (0x12, Key::Alt_L, 56),
             (0x12, Key::Alt_R, 100),
             (0x12, Key::ISO_Level3_Shift, 100),
-            (0xa5, Key::VoidSymbol, 100),
+            (0xa5, Key::Alt_R, 100),
             (0x5b, Key::Meta_L, 125),
             (0x5c, Key::Meta_R, 126),
             (0x5d, Key::Menu, 127),
@@ -149,23 +150,41 @@ mod tests {
     }
 
     #[test]
-    fn win32_oem_navigation_keypad_and_media() {
+    fn win32_keypad_virtual_keys_and_return() {
+        for (vk, key, code) in [
+            (0x60, Key::KP_0, 82),
+            (0x61, Key::KP_1, 79),
+            (0x62, Key::KP_2, 80),
+            (0x63, Key::KP_3, 81),
+            (0x64, Key::KP_4, 75),
+            (0x65, Key::KP_5, 76),
+            (0x66, Key::KP_6, 77),
+            (0x67, Key::KP_7, 71),
+            (0x68, Key::KP_8, 72),
+            (0x69, Key::KP_9, 73),
+            (0x6f, Key::KP_Divide, 98),
+        ] {
+            assert_eq!(windows_vk_to_evdev(vk, key), Some(code), "{vk:#x} {key:?}");
+            assert_eq!(windows_vk_to_evdev(vk, Key::VoidSymbol), Some(code));
+        }
+        assert_eq!(windows_vk_to_evdev(0x0d, Key::Return), Some(28));
+        // Preserve the keypad distinction whenever GDK supplies it.
+        assert_eq!(windows_vk_to_evdev(0x0d, Key::KP_Enter), Some(96));
+    }
+
+    #[test]
+    fn win32_oem_navigation_and_media() {
         for (vk, key, code) in [
             (0xba, Key::colon, 39),
             (0xdc, Key::bar, 43),
             (0xe2, Key::less, 86),
             (0x2d, Key::Insert, 110),
-            (0x2d, Key::KP_Insert, 82),
-            (0x0d, Key::Return, 28),
-            (0x0d, Key::KP_Enter, 96),
-            (0x6f, Key::KP_Divide, 98),
+            (0x2e, Key::Delete, 111),
+            (0x0c, Key::Clear, 76),
             (0xbf, Key::slash, 53),
-            (0x6f, Key::VoidSymbol, 98),
-            (0x65, Key::VoidSymbol, 76),
-            (0x25, Key::KP_Left, 75),
             (0x25, Key::Left, 105),
             (0xae, Key::VoidSymbol, 114),
-            (0xb3, Key::AudioPlay, 164),
+            (0xb3, Key::VoidSymbol, 164),
             (0, Key::F24, 194),
         ] {
             assert_eq!(windows_vk_to_evdev(vk, key), Some(code), "{vk:#x} {key:?}");

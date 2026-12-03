@@ -28,13 +28,13 @@ toml = "1"
 gliff-vk.workspace = true
 hypr-capture.workspace = true
 drm-fourcc.workspace = true
-hypr-ipc.workspace = true
 hypr-input.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 concurrent-queue = "2"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",

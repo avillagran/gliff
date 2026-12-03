@@ -63,6 +63,9 @@ for loader in "$resources/$loader_path"/*; do
         chmod u+w -- "$loader"
         install_name_tool -id "@loader_path/${loader##*/}" "$loader"
     fi
+    # Resources are sealed as data when signing the app.
+    codesign --force --sign - "$loader"
+    codesign --verify --strict "$loader"
 done
 
 schemas="$prefix/share/glib-2.0/schemas"
@@ -163,6 +166,9 @@ done
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
+for file in "$frameworks"/*.dylib "$macos/gliff-bin"; do
+    codesign --verify --strict "$file"
+done
 env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin "$macos/gliff" --help
 

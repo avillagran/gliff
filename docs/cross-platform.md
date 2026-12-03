@@ -61,3 +61,11 @@ Gliff uses the system OpenSSH client (`/usr/bin/ssh`). The remote uses its
 default US keymap on macOS as well. Gliff forwards keystrokes it receives while
 captured. macOS-reserved shortcuts such as `Command+Tab` remain local, and
 `Shift+Esc` releases capture by default.
+
+## Platform notes
+
+Text and image clipboard sync use GTK4's native clipboard support on Windows
+and macOS. Remote file pasting currently advertises the POSIX
+`text/uri-list` format. Native Windows Explorer drag and paste support via
+`CF_HDROP` is planned. `GdkContentProvider` serializes native values
+synchronously, while Gliff streams the remote files asynchronously over SSH.

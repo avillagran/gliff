@@ -241,24 +241,23 @@ fn process_alive(pid: u32) -> bool {
 #[allow(unsafe_code)]
 fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
 
     // SAFETY: OpenProcess takes scalar arguments and returns an owned handle on success.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if process.is_null() {
         // SAFETY: read the calling thread's error immediately after OpenProcess failed.
         return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
     }
-    let mut exit_code = 0;
-    // SAFETY: process is open and exit_code is a valid output buffer.
-    let queried = unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0;
+    // SAFETY: process is open with synchronize access. A zero timeout never blocks.
+    let alive = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
     // SAFETY: process is the handle owned by this function and is no longer used.
     unsafe { CloseHandle(process) };
-    queried && exit_code == STILL_ACTIVE as u32
+    alive
 }
 
 fn default_base() -> PathBuf {
@@ -305,7 +304,11 @@ pub async fn fetch_files(
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let file = tokio::fs::File::create(&dest).await?;
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .await?;
         let got = transfers
             .fetch(
                 ClipboardItem::File(i as u32),

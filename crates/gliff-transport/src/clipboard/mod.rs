@@ -912,6 +912,34 @@ mod tests {
     }
 
     #[test]
+    fn fetch_files_does_not_overwrite_an_existing_destination() {
+        run(async {
+            let (a, b, _ae, be) = pair();
+            tokio::task::spawn_local(serve_requests(b, be, b"new".to_vec()));
+            let base = tempfile::tempdir().unwrap();
+            let spool = Spool::create_in(base.path()).unwrap();
+            let dest = spool.dir().join("Report.txt");
+            std::fs::write(&dest, b"original").unwrap();
+            let name = if spool.dir().join("report.txt").exists() {
+                "report.txt"
+            } else {
+                "Report.txt"
+            };
+            let files = [ClipboardFile {
+                path: name.into(),
+                size: 3,
+                dir: false,
+            }];
+
+            let result = fetch_files(&a, &files, 0, &spool, &Meter::default()).await;
+            assert!(
+                matches!(result, Err(TransferError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        });
+    }
+
+    #[test]
     fn a_file_longer_than_declared_is_refused() {
         run(async {
             let (a, b, _ae, be) = pair();
