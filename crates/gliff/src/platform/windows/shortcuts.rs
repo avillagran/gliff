@@ -90,10 +90,10 @@ impl Dispatcher {
             events: Arc::new(Events {
                 generation: AtomicUsize::new(0),
                 target_hwnd: AtomicUsize::new(0),
-                pending: ConcurrentQueue::bounded(128),
+                pending: ConcurrentQueue::bounded(512),
                 overflowed: AtomicBool::new(false),
             }),
-            buffered: RefCell::new(VecDeque::with_capacity(128)),
+            buffered: RefCell::new(VecDeque::with_capacity(512)),
             send: Box::new(send),
         }
     }
@@ -323,22 +323,19 @@ impl HookContext {
             VK_LEFT_META => (KEY_LEFTMETA, &self.left_route),
             VK_RIGHT_META => (KEY_RIGHTMETA, &self.right_route),
             vk => {
-                // Never swallow non-logo keys; record an ordering marker only
-                // while a logo key is held remotely or logo events are queued.
-                if self.left_route.get() == KeyRoute::Remote
-                    || self.right_route.get() == KeyRoute::Remote
-                    || !self.events.pending.is_empty()
-                {
-                    let generation = self.events.generation.load(Ordering::Acquire);
-                    if generation & 1 != 0 {
-                        let target = self.events.target_hwnd.load(Ordering::Acquire);
-                        if target != 0 && foreground() == target {
-                            let _ = self.events.pending.push(HookEvent::Sync {
-                                generation,
-                                vk: normalize_sync_vk(vk),
-                                pressed,
-                            });
-                        }
+                // Never swallow non-logo keys; record an ordering marker for
+                // every key in an active capture so plain keys never consume a
+                // later chord's marker, and treat queue overflow as fatal to
+                // the current generation so a dropped marker cannot reorder keys.
+                let generation = self.events.generation.load(Ordering::Acquire);
+                if generation & 1 != 0 {
+                    let target = self.events.target_hwnd.load(Ordering::Acquire);
+                    if target != 0 && foreground() == target {
+                        let _ = self.queue_event(HookEvent::Sync {
+                            generation,
+                            vk: normalize_sync_vk(vk),
+                            pressed,
+                        });
                     }
                 }
                 return false;
@@ -621,6 +618,103 @@ mod tests {
                 (KEY_LEFTMETA, true, Some(100)),
                 (KEY_LEFTMETA, false, Some(140)),
             ]
+        );
+    }
+
+    #[test]
+    fn plain_key_before_super_chord_does_not_pull_super_ahead_of_it() {
+        let forwarded = Rc::new(RefCell::new(Vec::new()));
+        let dispatcher = Dispatcher::new({
+            let forwarded = forwarded.clone();
+            move |code, pressed, time| forwarded.borrow_mut().push((code, pressed, time))
+        });
+        dispatcher.events.generation.store(1, Ordering::Relaxed);
+        dispatcher.events.target_hwnd.store(1, Ordering::Relaxed);
+        let hook = HookContext {
+            events: dispatcher.events.clone(),
+            left_route: Cell::new(KeyRoute::Up),
+            right_route: Cell::new(KeyRoute::Up),
+        };
+        let key_k_down = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(b'K'),
+            time: 50,
+            ..Default::default()
+        };
+        let key_k_up = KBDLLHOOKSTRUCT {
+            flags: LLKHF_UP,
+            time: 60,
+            ..key_k_down
+        };
+        let win_down = KBDLLHOOKSTRUCT {
+            vkCode: VK_LEFT_META,
+            time: 100,
+            ..Default::default()
+        };
+        let chord_k_down = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(b'K'),
+            time: 120,
+            ..Default::default()
+        };
+        let win_up = KBDLLHOOKSTRUCT {
+            vkCode: VK_LEFT_META,
+            flags: LLKHF_UP,
+            time: 140,
+            ..Default::default()
+        };
+
+        assert!(!hook.handle_key(&key_k_down, || 1));
+        assert!(!hook.handle_key(&key_k_up, || 1));
+        assert!(hook.handle_key(&win_down, || 1));
+        assert!(!hook.handle_key(&chord_k_down, || 1));
+        assert!(hook.handle_key(&win_up, || 1));
+
+        // Plain K down and up arrive first; neither should emit Win down.
+        dispatcher.dispatch_for_key(u32::from(b'K'), true, Some(200));
+        dispatcher.dispatch_for_key(u32::from(b'K'), false, Some(200));
+        assert!(forwarded.borrow().is_empty());
+
+        // Chord K down emits Win down and stops before Win up.
+        dispatcher.dispatch_for_key(u32::from(b'K'), true, Some(200));
+        assert_eq!(*forwarded.borrow(), [(KEY_LEFTMETA, true, Some(100))]);
+
+        dispatcher.dispatch_idle();
+        assert_eq!(
+            *forwarded.borrow(),
+            [
+                (KEY_LEFTMETA, true, Some(100)),
+                (KEY_LEFTMETA, false, Some(140)),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_overflow_invalidates_generation_instead_of_reordering() {
+        let forwarded = Rc::new(RefCell::new(Vec::new()));
+        let dispatcher = Dispatcher::new({
+            let forwarded = forwarded.clone();
+            move |code, pressed, time| forwarded.borrow_mut().push((code, pressed, time))
+        });
+        dispatcher.events.generation.store(1, Ordering::Relaxed);
+        dispatcher.events.target_hwnd.store(1, Ordering::Relaxed);
+        let hook = HookContext {
+            events: dispatcher.events.clone(),
+            left_route: Cell::new(KeyRoute::Up),
+            right_route: Cell::new(KeyRoute::Up),
+        };
+        let key_k_down = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(b'K'),
+            time: 10,
+            ..Default::default()
+        };
+        for _ in 0..513 {
+            assert!(!hook.handle_key(&key_k_down, || 1));
+        }
+        assert!(dispatcher.events.overflowed.load(Ordering::Acquire));
+
+        dispatcher.dispatch_for_key(u32::from(b'K'), true, Some(50));
+        assert_eq!(
+            *forwarded.borrow(),
+            [(KEY_LEFTMETA, false, None), (KEY_RIGHTMETA, false, None)]
         );
     }
 
