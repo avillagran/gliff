@@ -59,8 +59,8 @@ done
 dylibbundler -od -b "${fix_files[@]}" -d "$frameworks" \
     -p '@executable_path/../Frameworks/' -s "$prefix/lib"
 for loader in "$resources/$loader_path"/*; do
+    chmod u+w "$loader"
     if [[ -n $(otool -D "$loader" | sed -n '2p') ]]; then
-        chmod u+w -- "$loader"
         install_name_tool -id "@loader_path/${loader##*/}" "$loader"
     fi
     # Resources are sealed as data when signing the app.
