@@ -13,7 +13,10 @@ pub struct ShortcutInhibitor;
 
 #[cfg(target_os = "linux")]
 impl ShortcutInhibitor {
-    pub fn new(window: &adw::ApplicationWindow, _send: impl Fn(u32, bool) + 'static) -> Self {
+    pub fn new(
+        window: &adw::ApplicationWindow,
+        _send: impl Fn(u32, bool, Option<u32>) + 'static,
+    ) -> Self {
         // Wayland answers asynchronously and the compositor may refuse.
         window.connect_realize(|window| {
             if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {

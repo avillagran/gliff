@@ -10,6 +10,27 @@ use super::{
     KEY_RIGHTMETA, LETTERS,
 };
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRoute {
+    Up,
+    Local,
+    Remote,
+}
+
+#[cfg(any(windows, test))]
+impl KeyRoute {
+    /// A physical press keeps its route until keyup, including auto-repeat.
+    fn transition(self, pressed: bool, captured: bool) -> (Self, bool) {
+        match (pressed, self) {
+            (true, Self::Up) if captured => (Self::Remote, true),
+            (true, Self::Up | Self::Local) => (Self::Local, false),
+            (true, Self::Remote) => (Self::Remote, true),
+            (false, route) => (Self::Up, route == Self::Remote),
+        }
+    }
+}
+
 /// GDK Win32 reports virtual-key codes. Use the keyval for keys where GDK
 /// can distinguish a side or the numeric keypad. Num Lock off can produce
 /// ordinary navigation VKeys and keyvals, which map to navigation codes.
@@ -109,6 +130,23 @@ pub(super) fn windows_vk_to_evdev(vk: u32, key: Key) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_logo_repeat_after_focus_enters_gliff_stays_local() {
+        let (route, swallowed) = KeyRoute::Up.transition(true, false);
+        assert_eq!((route, swallowed), (KeyRoute::Local, false));
+        let (route, swallowed) = route.transition(true, true);
+        assert_eq!((route, swallowed), (KeyRoute::Local, false));
+        assert_eq!(route.transition(false, false), (KeyRoute::Up, false));
+    }
+
+    #[test]
+    fn captured_logo_release_after_focus_leaves_gliff_stays_swallowed() {
+        let (route, swallowed) = KeyRoute::Up.transition(true, true);
+        assert_eq!((route, swallowed), (KeyRoute::Remote, true));
+        assert_eq!(route.transition(true, false), (KeyRoute::Remote, true));
+        assert_eq!(route.transition(false, false), (KeyRoute::Up, true));
+    }
 
     #[test]
     fn win32_letters_digits_and_function_keys() {

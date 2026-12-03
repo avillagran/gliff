@@ -437,7 +437,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
             let ui = ui.clone();
             #[cfg(windows)]
             let (hotkey, last_tap) = (hotkey.clone(), last_tap.clone());
-            move |code, pressed| {
+            move |code, pressed, _time| {
                 if let Some(ui) = ui.upgrade() {
                     #[cfg(windows)]
                     {
@@ -451,7 +451,13 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
                         };
                         if pressed
                             && matches!(hotkey, ReleaseHotkey::DoubleTap { .. })
-                            && hotkey.matches(keyval, gdk::ModifierType::empty(), None, &last_tap)
+                            && hotkey.matches(
+                                keyval,
+                                gdk::ModifierType::empty(),
+                                None,
+                                _time,
+                                &last_tap,
+                            )
                         {
                             release_pressed_keys(&ui);
                             release_capture(&ui, &ui.window);
@@ -1645,6 +1651,26 @@ enum ReleaseHotkey {
     },
 }
 
+#[derive(Clone, Copy)]
+enum TapTime {
+    Monotonic(Instant),
+    Win32(u32),
+}
+
+impl TapTime {
+    fn elapsed_since(self, previous: Self) -> Option<Duration> {
+        match (self, previous) {
+            (Self::Monotonic(now), Self::Monotonic(previous)) => {
+                now.checked_duration_since(previous)
+            }
+            (Self::Win32(now), Self::Win32(previous)) => {
+                Some(Duration::from_millis(now.wrapping_sub(previous).into()))
+            }
+            _ => None,
+        }
+    }
+}
+
 const CHORD_MODS: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK
     .union(gdk::ModifierType::ALT_MASK)
     .union(gdk::ModifierType::SHIFT_MASK)
@@ -1706,7 +1732,8 @@ impl ReleaseHotkey {
         keyval: gdk::Key,
         state: gdk::ModifierType,
         unshifted: Option<gdk::Key>,
-        last_tap: &RefCell<Option<Instant>>,
+        message_time: Option<u32>,
+        last_tap: &RefCell<Option<TapTime>>,
     ) -> bool {
         match self {
             Self::None => false,
@@ -1724,18 +1751,14 @@ impl ReleaseHotkey {
                 if !matches_key(keyval) && !unshifted.is_some_and(matches_key) {
                     return false;
                 }
-                let now = Instant::now();
-                let mut lt = last_tap.borrow_mut();
-                match *lt {
-                    Some(prev) if now.duration_since(prev) <= *within => {
-                        *lt = None;
-                        true
-                    }
-                    _ => {
-                        *lt = Some(now);
-                        false
-                    }
-                }
+                let now =
+                    message_time.map_or_else(|| TapTime::Monotonic(Instant::now()), TapTime::Win32);
+                let double_tap = last_tap
+                    .borrow()
+                    .and_then(|previous| now.elapsed_since(previous))
+                    .is_some_and(|elapsed| elapsed <= *within);
+                last_tap.replace((!double_tap).then_some(now));
+                double_tap
             }
         }
     }
@@ -1895,7 +1918,7 @@ fn install_input_handlers(
     video: &gtk::Widget,
     window: &adw::ApplicationWindow,
     hotkey: ReleaseHotkey,
-    last_tap: Rc<RefCell<Option<Instant>>>,
+    last_tap: Rc<RefCell<Option<TapTime>>>,
 ) {
     video.set_focusable(true);
     video.set_can_focus(true);
@@ -1910,9 +1933,11 @@ fn install_input_handlers(
         let hotkey = hotkey.clone();
         let last_tap = last_tap.clone();
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
+            let time = platform::current_key_event_time();
             #[cfg(windows)]
-            ui.shortcuts
-                .dispatch_pending_up_to(controller.current_event_time());
+            if let Some(time) = time {
+                ui.shortcuts.dispatch_pending_up_to(time);
+            }
             if !can_capture_shortcuts(&ui) {
                 return glib::Propagation::Proceed;
             }
@@ -1941,7 +1966,7 @@ fn install_input_handlers(
             let unshifted = gtk::prelude::WidgetExt::display(&window)
                 .translate_key(keycode, base_state, group)
                 .map(|(base, _, _, _)| base);
-            if hotkey.matches(keyval, state, unshifted, &last_tap) {
+            if hotkey.matches(keyval, state, unshifted, time, &last_tap) {
                 release_pressed_keys(&ui);
                 release_capture(&ui, &window);
                 return glib::Propagation::Stop;
@@ -1956,10 +1981,11 @@ fn install_input_handlers(
     }
     {
         let ui = ui.clone();
-        key.connect_key_released(move |_controller, keyval, keycode, _state| {
+        key.connect_key_released(move |_, keyval, keycode, _state| {
             #[cfg(windows)]
-            ui.shortcuts
-                .dispatch_pending_up_to(_controller.current_event_time());
+            if let Some(time) = platform::current_key_event_time() {
+                ui.shortcuts.dispatch_pending_up_to(time);
+            }
             if let Some(code) = platform::keycode_to_evdev(keycode, keyval) {
                 forward_key(&ui, code, false);
             } else {
@@ -2734,13 +2760,26 @@ mod tests {
     fn chord_matches_only_with_exact_mods() {
         let hk = ReleaseHotkey::parse("shift+escape").unwrap();
         let lt = RefCell::new(None);
-        assert!(hk.matches(gdk::Key::Escape, gdk::ModifierType::SHIFT_MASK, None, &lt));
+        assert!(hk.matches(
+            gdk::Key::Escape,
+            gdk::ModifierType::SHIFT_MASK,
+            None,
+            None,
+            &lt
+        ));
         // Bare Escape, no Shift: not a match (so it reaches the remote).
-        assert!(!hk.matches(gdk::Key::Escape, gdk::ModifierType::empty(), None, &lt));
+        assert!(!hk.matches(
+            gdk::Key::Escape,
+            gdk::ModifierType::empty(),
+            None,
+            None,
+            &lt
+        ));
         // Extra lock bits are ignored.
         assert!(hk.matches(
             gdk::Key::Escape,
             gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::LOCK_MASK,
+            None,
             None,
             &lt
         ));
@@ -2754,14 +2793,14 @@ mod tests {
         let shift = gdk::ModifierType::SHIFT_MASK;
         // GTK reports Ctrl+Shift+q as Q, and Shift+Tab as ISO_Left_Tab.
         let hk = ReleaseHotkey::parse("ctrl+shift+q").unwrap();
-        assert!(hk.matches(gdk::Key::Q, ctrl | shift, None, &lt));
+        assert!(hk.matches(gdk::Key::Q, ctrl | shift, None, None, &lt));
         let hk = ReleaseHotkey::parse("shift+tab").unwrap();
-        assert!(hk.matches(gdk::Key::ISO_Left_Tab, shift, None, &lt));
+        assert!(hk.matches(gdk::Key::ISO_Left_Tab, shift, None, None, &lt));
         // Caps Lock turns q into Q as well.
         let hk = ReleaseHotkey::parse("ctrl+alt+q").unwrap();
         let lock = gdk::ModifierType::LOCK_MASK;
-        assert!(hk.matches(gdk::Key::Q, ctrl | alt | lock, None, &lt));
-        assert!(!hk.matches(gdk::Key::W, ctrl | alt, None, &lt));
+        assert!(hk.matches(gdk::Key::Q, ctrl | alt | lock, None, None, &lt));
+        assert!(!hk.matches(gdk::Key::W, ctrl | alt, None, None, &lt));
     }
 
     #[test]
@@ -2777,8 +2816,8 @@ mod tests {
             ),
         ] {
             let hotkey = ReleaseHotkey::parse(spec).unwrap();
-            assert!(hotkey.matches(shifted, mods, Some(base), &lt));
-            assert!(!hotkey.matches(shifted, mods, None, &lt));
+            assert!(hotkey.matches(shifted, mods, Some(base), None, &lt));
+            assert!(!hotkey.matches(shifted, mods, None, None, &lt));
         }
     }
 
@@ -2798,6 +2837,7 @@ mod tests {
             gdk::Key::Escape,
             Mod::META_MASK,
             None,
+            None,
             &RefCell::new(None)
         ));
     }
@@ -2807,12 +2847,33 @@ mod tests {
         let hk = ReleaseHotkey::parse("double-super").unwrap();
         let lt = RefCell::new(None);
         let none = gdk::ModifierType::empty();
-        assert!(!hk.matches(gdk::Key::Super_L, none, None, &lt));
-        assert!(hk.matches(gdk::Key::Super_R, none, None, &lt));
+        assert!(!hk.matches(gdk::Key::Super_L, none, None, None, &lt));
+        assert!(hk.matches(gdk::Key::Super_R, none, None, None, &lt));
         let right_only = ReleaseHotkey::parse("double-Super_R").unwrap();
-        assert!(!right_only.matches(gdk::Key::Meta_L, none, None, &lt));
-        assert!(!right_only.matches(gdk::Key::Meta_R, none, None, &lt));
-        assert!(right_only.matches(gdk::Key::Super_R, none, None, &lt));
+        assert!(!right_only.matches(gdk::Key::Meta_L, none, None, None, &lt));
+        assert!(!right_only.matches(gdk::Key::Meta_R, none, None, None, &lt));
+        assert!(right_only.matches(gdk::Key::Super_R, none, None, None, &lt));
+    }
+
+    #[test]
+    fn double_super_uses_hook_event_times_even_when_dispatched_together() {
+        let hotkey = ReleaseHotkey::parse("double-super").unwrap();
+        let mods = gdk::ModifierType::empty();
+        let start = u32::MAX - 100;
+        for (gap, expected) in [(500, false), (200, true)] {
+            let last_tap = RefCell::new(None);
+            assert!(!hotkey.matches(gdk::Key::Super_L, mods, None, Some(start), &last_tap));
+            assert_eq!(
+                hotkey.matches(
+                    gdk::Key::Super_L,
+                    mods,
+                    None,
+                    Some(start.wrapping_add(gap)),
+                    &last_tap,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2820,9 +2881,9 @@ mod tests {
         let hk = ReleaseHotkey::parse("double-escape").unwrap();
         let lt = RefCell::new(None);
         let none = gdk::ModifierType::empty();
-        assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // first tap forwarded
-        assert!(hk.matches(gdk::Key::Escape, none, None, &lt)); // quick second releases
-        assert!(!hk.matches(gdk::Key::Escape, none, None, &lt)); // counter reset
+        assert!(!hk.matches(gdk::Key::Escape, none, None, None, &lt)); // first tap forwarded
+        assert!(hk.matches(gdk::Key::Escape, none, None, None, &lt)); // quick second releases
+        assert!(!hk.matches(gdk::Key::Escape, none, None, None, &lt)); // counter reset
     }
 }
 

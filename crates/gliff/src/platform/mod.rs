@@ -13,6 +13,21 @@ pub use macos::ShortcutInhibitor;
 #[cfg(windows)]
 pub use windows::ShortcutInhibitor;
 
+/// On Win32, read the original message time before forwarding the GTK key.
+#[cfg(windows)]
+pub fn current_key_event_time() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageTime;
+
+    // SAFETY: GetMessageTime returns the Win32 timestamp of the last message retrieved on the calling UI thread.
+    let time = unsafe { GetMessageTime() as u32 };
+    Some(time)
+}
+
+#[cfg(not(windows))]
+pub fn current_key_event_time() -> Option<u32> {
+    None
+}
+
 pub fn keycode_to_evdev(keycode: u32, keyval: Key) -> Option<u32> {
     #[cfg(target_os = "linux")]
     let code = {

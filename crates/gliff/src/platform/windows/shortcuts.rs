@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use concurrent_queue::ConcurrentQueue;
+use gdk4_win32::Win32Surface;
 use gtk4::glib;
 use libadwaita::{self as adw, prelude::*};
 use windows_sys::Win32::Foundation::{
@@ -19,16 +20,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject, INFINITE,
+    CreateEventW, SetEvent, WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetWindowThreadProcessId,
-    MsgWaitForMultipleObjects, PeekMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_UP, MSG, PM_NOREMOVE, PM_REMOVE,
-    QS_ALLINPUT, WH_KEYBOARD_LL, WM_QUIT,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, MsgWaitForMultipleObjects, PeekMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_UP,
+    MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_QUIT,
 };
 
+use super::KeyRoute;
 use crate::platform::{KEY_LEFTMETA, KEY_RIGHTMETA};
 
 const VK_LEFT_META: u32 = VK_LWIN as u32;
@@ -53,11 +54,11 @@ struct Events {
 struct Dispatcher {
     events: Arc<Events>,
     buffered: RefCell<VecDeque<KeyEvent>>,
-    send: Box<dyn Fn(u32, bool)>,
+    send: Box<dyn Fn(u32, bool, Option<u32>)>,
 }
 
 impl Dispatcher {
-    fn new(send: impl Fn(u32, bool) + 'static) -> Self {
+    fn new(send: impl Fn(u32, bool, Option<u32>) + 'static) -> Self {
         Self {
             events: Arc::new(Events {
                 generation: AtomicUsize::new(0),
@@ -79,8 +80,8 @@ impl Dispatcher {
     fn dispatch(&self, up_to: Option<u32>) {
         if self.events.overflowed.swap(false, Ordering::AcqRel) {
             self.discard_pending();
-            (self.send)(KEY_LEFTMETA, false);
-            (self.send)(KEY_RIGHTMETA, false);
+            (self.send)(KEY_LEFTMETA, false, None);
+            (self.send)(KEY_RIGHTMETA, false, None);
         }
         let generation = self.events.generation.load(Ordering::Acquire);
         if generation & 1 == 0 {
@@ -108,7 +109,7 @@ impl Dispatcher {
             let Some(event) = event else { break };
             // A release hotkey can invalidate the queue from inside send.
             if event.generation == self.events.generation.load(Ordering::Acquire) {
-                (self.send)(event.code, event.pressed);
+                (self.send)(event.code, event.pressed, Some(event.time));
             }
         }
     }
@@ -121,7 +122,10 @@ pub struct ShortcutInhibitor {
 }
 
 impl ShortcutInhibitor {
-    pub fn new(_window: &adw::ApplicationWindow, send: impl Fn(u32, bool) + 'static) -> Self {
+    pub fn new(
+        _window: &adw::ApplicationWindow,
+        send: impl Fn(u32, bool, Option<u32>) + 'static,
+    ) -> Self {
         Self {
             dispatcher: Rc::new(Dispatcher::new(send)),
             hook: RefCell::new(None),
@@ -133,19 +137,13 @@ impl ShortcutInhibitor {
         if !window.is_active() || self.source.borrow().is_some() {
             return;
         }
-        let mut pid = 0;
-        // SAFETY: GetForegroundWindow takes no arguments. The process lookup
-        // validates the HWND and receives a writable PID buffer.
-        let foreground = unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null()
-                || GetWindowThreadProcessId(hwnd, &mut pid) == 0
-                || pid != GetCurrentProcessId()
-            {
-                return;
-            }
-            hwnd
+        let Some(surface) = window.surface().and_downcast::<Win32Surface>() else {
+            return;
         };
+        let hwnd = surface.handle().0;
+        if hwnd.is_null() {
+            return;
+        }
         let events = &self.dispatcher.events;
         if self.hook.borrow().is_none() {
             match HookThread::start(Arc::clone(events)) {
@@ -156,9 +154,7 @@ impl ShortcutInhibitor {
                 }
             };
         }
-        events
-            .target_hwnd
-            .store(foreground as usize, Ordering::Release);
+        events.target_hwnd.store(hwnd as usize, Ordering::Release);
         events.generation.fetch_or(1, Ordering::Release);
         let dispatcher = self.dispatcher.clone();
         // Let GDK handle ready keyboard events before draining the rest.
@@ -215,52 +211,49 @@ impl Drop for ShortcutInhibitor {
 
 struct HookContext {
     events: Arc<Events>,
-    captured_left: Cell<bool>,
-    captured_right: Cell<bool>,
+    left_route: Cell<KeyRoute>,
+    right_route: Cell<KeyRoute>,
 }
 
 impl HookContext {
     fn handle_logo_key(&self, key: &KBDLLHOOKSTRUCT, foreground: impl FnOnce() -> usize) -> bool {
-        let (code, captured) = match key.vkCode {
-            VK_LEFT_META => (KEY_LEFTMETA, &self.captured_left),
-            VK_RIGHT_META => (KEY_RIGHTMETA, &self.captured_right),
+        let (code, route) = match key.vkCode {
+            VK_LEFT_META => (KEY_LEFTMETA, &self.left_route),
+            VK_RIGHT_META => (KEY_RIGHTMETA, &self.right_route),
             _ => return false,
         };
 
         let pressed = key.flags & LLKHF_UP == 0;
-        if pressed && captured.get() {
-            // Repeat presses belong to the same swallowed press/release pair.
-            return true;
-        }
-        if !pressed && !captured.replace(false) {
-            return false;
-        }
+        let previous = route.get();
+        let queued = match (pressed, previous) {
+            (true, KeyRoute::Up) | (false, KeyRoute::Remote) => {
+                let generation = self.events.generation.load(Ordering::Acquire);
+                generation & 1 != 0
+                    && (!pressed || {
+                        let target = self.events.target_hwnd.load(Ordering::Acquire);
+                        target != 0 && foreground() == target
+                    })
+                    && self.queue_event(KeyEvent {
+                        generation,
+                        code,
+                        pressed,
+                        time: key.time,
+                    })
+            }
+            _ => false,
+        };
+        let (next, swallow) = previous.transition(pressed, queued);
+        route.set(next);
+        swallow
+    }
 
-        let generation = self.events.generation.load(Ordering::Acquire);
-        let target = self.events.target_hwnd.load(Ordering::Acquire);
-        if generation & 1 == 0 || target == 0 || foreground() != target {
-            // Windows never saw a captured press. Consume its matching release
-            // even when capture has since ended.
-            return !pressed;
-        }
+    fn queue_event(&self, event: KeyEvent) -> bool {
         // The bounded queue keeps GTK and allocations out of the callback.
-        let queued = self
-            .events
-            .pending
-            .push(KeyEvent {
-                generation,
-                code,
-                pressed,
-                time: key.time,
-            })
-            .is_ok();
-        if pressed {
-            captured.set(queued);
-        }
+        let queued = self.events.pending.push(event).is_ok();
         if !queued {
             self.events.overflowed.store(true, Ordering::Release);
         }
-        queued || !pressed
+        queued
     }
 }
 
@@ -293,8 +286,8 @@ impl HookThread {
                 HOOK.with(|hook| {
                     let _ = hook.set(HookContext {
                         events,
-                        captured_left: Cell::new(false),
-                        captured_right: Cell::new(false),
+                        left_route: Cell::new(KeyRoute::Up),
+                        right_route: Cell::new(KeyRoute::Up),
                     });
                 });
 
@@ -401,14 +394,14 @@ mod tests {
 
     #[test]
     fn logo_releases_follow_their_press_across_a_focus_change() {
-        let dispatcher = Dispatcher::new(|_, _| {});
+        let dispatcher = Dispatcher::new(|_, _, _| {});
         let events = &dispatcher.events;
         events.generation.store(1, Ordering::Relaxed);
         events.target_hwnd.store(1, Ordering::Relaxed);
         let hook = HookContext {
             events: events.clone(),
-            captured_left: Cell::new(false),
-            captured_right: Cell::new(false),
+            left_route: Cell::new(KeyRoute::Up),
+            right_route: Cell::new(KeyRoute::Up),
         };
         let left_down = KBDLLHOOKSTRUCT {
             vkCode: VK_LEFT_META,
@@ -424,16 +417,21 @@ mod tests {
         };
 
         assert!(!hook.handle_logo_key(&left_down, || 2));
+        assert!(!hook.handle_logo_key(&left_down, || 1));
         assert!(!hook.handle_logo_key(&left_up, || 1));
         assert!(hook.handle_logo_key(&left_down, || 1));
         assert!(!hook.handle_logo_key(&right_up, || 1));
+        assert!(hook.handle_logo_key(&left_up, || 2));
+        assert!(hook.handle_logo_key(&left_down, || 1));
         events.target_hwnd.store(0, Ordering::Relaxed);
         events.generation.store(2, Ordering::Relaxed);
         assert!(hook.handle_logo_key(&left_up, || 2));
         assert!(!hook.handle_logo_key(&left_up, || 2));
 
-        let event = events.pending.pop().unwrap();
-        assert_eq!((event.code, event.pressed), (KEY_LEFTMETA, true));
+        for pressed in [true, false, true] {
+            let event = events.pending.pop().unwrap();
+            assert_eq!((event.code, event.pressed), (KEY_LEFTMETA, pressed));
+        }
         assert!(events.pending.is_empty());
     }
 
@@ -442,7 +440,7 @@ mod tests {
         let forwarded = Rc::new(RefCell::new(Vec::new()));
         let dispatcher = Dispatcher::new({
             let forwarded = forwarded.clone();
-            move |code, pressed| forwarded.borrow_mut().push((code, pressed))
+            move |code, pressed, time| forwarded.borrow_mut().push((code, pressed, time))
         });
         dispatcher.events.generation.store(1, Ordering::Relaxed);
         for (pressed, time) in [(true, u32::MAX - 1), (false, 1)] {
@@ -458,11 +456,17 @@ mod tests {
                 .is_ok());
         }
         dispatcher.dispatch(Some(0));
-        assert_eq!(*forwarded.borrow(), [(KEY_LEFTMETA, true)]);
+        assert_eq!(
+            *forwarded.borrow(),
+            [(KEY_LEFTMETA, true, Some(u32::MAX - 1))]
+        );
         dispatcher.dispatch(None);
         assert_eq!(
             *forwarded.borrow(),
-            [(KEY_LEFTMETA, true), (KEY_LEFTMETA, false)]
+            [
+                (KEY_LEFTMETA, true, Some(u32::MAX - 1)),
+                (KEY_LEFTMETA, false, Some(1)),
+            ]
         );
     }
 }

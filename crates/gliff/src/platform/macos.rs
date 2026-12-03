@@ -136,7 +136,10 @@ pub struct ShortcutInhibitor;
 
 #[cfg(target_os = "macos")]
 impl ShortcutInhibitor {
-    pub fn new(_window: &adw::ApplicationWindow, _send: impl Fn(u32, bool) + 'static) -> Self {
+    pub fn new(
+        _window: &adw::ApplicationWindow,
+        _send: impl Fn(u32, bool, Option<u32>) + 'static,
+    ) -> Self {
         Self
     }
 
