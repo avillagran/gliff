@@ -49,6 +49,7 @@ enum HookEvent {
         generation: usize,
         vk: u32,
         pressed: bool,
+        stale: bool,
     },
 }
 
@@ -105,20 +106,27 @@ impl Dispatcher {
     }
 
     fn drain_into_buffer(&self) -> Option<usize> {
-        if self.events.overflowed.swap(false, Ordering::AcqRel) {
-            self.discard_pending();
-            (self.send)(KEY_LEFTMETA, false, None);
-            (self.send)(KEY_RIGHTMETA, false, None);
-        }
         let generation = self.events.generation.load(Ordering::Acquire);
         if generation & 1 == 0 {
             return None;
         }
-        let mut buffered = self.buffered.borrow_mut();
-        while let Ok(event) = self.events.pending.pop() {
-            if event.generation() == generation {
-                buffered.push_back(event);
+        {
+            let mut buffered = self.buffered.borrow_mut();
+            while let Ok(event) = self.events.pending.pop() {
+                if event.generation() == generation {
+                    buffered.push_back(event);
+                }
             }
+        }
+        // Check overflow after draining so an overflow triggered mid-drain
+        // cannot allow a later event to slip past a dropped marker.
+        // Bump generation inside discard_pending() BEFORE clearing overflowed.
+        if self.events.overflowed.load(Ordering::Acquire) {
+            self.discard_pending();
+            while self.events.pending.pop().is_ok() {}
+            (self.send)(KEY_LEFTMETA, false, None);
+            (self.send)(KEY_RIGHTMETA, false, None);
+            return None;
         }
         Some(generation)
     }
@@ -200,16 +208,34 @@ impl Dispatcher {
             return;
         };
         loop {
-            let event = self.buffered.borrow_mut().pop_front();
-            let Some(event) = event else { break };
-            if let HookEvent::Logo {
-                generation,
-                code,
-                pressed,
-                time,
-            } = event
-            {
-                self.emit_logo(generation, code, pressed, time);
+            let next = {
+                let mut buffered = self.buffered.borrow_mut();
+                match buffered.front_mut() {
+                    Some(HookEvent::Logo { .. }) => buffered.pop_front(),
+                    Some(HookEvent::Sync { stale, .. }) => {
+                        if *stale {
+                            // Survived a full idle cycle without a matching GTK
+                            // key event; expire the orphaned marker.
+                            buffered.pop_front()
+                        } else {
+                            // Keep a freshly queued Sync marker across one idle
+                            // tick so an in-flight GTK key event can still match it.
+                            *stale = true;
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            };
+            match next {
+                Some(HookEvent::Logo {
+                    generation,
+                    code,
+                    pressed,
+                    time,
+                }) => self.emit_logo(generation, code, pressed, time),
+                Some(HookEvent::Sync { .. }) => continue,
+                None => break,
             }
         }
     }
@@ -335,6 +361,7 @@ impl HookContext {
                             generation,
                             vk: normalize_sync_vk(vk),
                             pressed,
+                            stale: false,
                         });
                     }
                 }
@@ -366,6 +393,12 @@ impl HookContext {
     }
 
     fn queue_event(&self, event: HookEvent) -> bool {
+        // Once this generation has overflowed, refuse further events until the
+        // main thread invalidates the generation so a later event can never
+        // take a freed slot after a dropped Sync or Logo event.
+        if self.events.overflowed.load(Ordering::Acquire) {
+            return false;
+        }
         // The bounded queue keeps GTK and allocations out of the callback.
         let queued = self.events.pending.push(event).is_ok();
         if !queued {
@@ -668,6 +701,11 @@ mod tests {
         assert!(!hook.handle_key(&chord_k_down, || 1));
         assert!(hook.handle_key(&win_up, || 1));
 
+        // An immediate idle tick must not discard the fresh plain-K Sync
+        // marker and pull Win down ahead of plain K.
+        dispatcher.dispatch_idle();
+        assert!(forwarded.borrow().is_empty());
+
         // Plain K down and up arrive first; neither should emit Win down.
         dispatcher.dispatch_for_key(u32::from(b'K'), true, Some(200));
         dispatcher.dispatch_for_key(u32::from(b'K'), false, Some(200));
@@ -688,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_overflow_invalidates_generation_instead_of_reordering() {
+    fn sync_overflow_blocks_subsequent_events_and_invalidates_generation() {
         let forwarded = Rc::new(RefCell::new(Vec::new()));
         let dispatcher = Dispatcher::new({
             let forwarded = forwarded.clone();
@@ -706,10 +744,19 @@ mod tests {
             time: 10,
             ..Default::default()
         };
+        let win_down = KBDLLHOOKSTRUCT {
+            vkCode: VK_LEFT_META,
+            time: 20,
+            ..Default::default()
+        };
         for _ in 0..513 {
             assert!(!hook.handle_key(&key_k_down, || 1));
         }
         assert!(dispatcher.events.overflowed.load(Ordering::Acquire));
+
+        // Even if a slot opens before drain finishes, overflowed refuses new pushes.
+        assert!(dispatcher.events.pending.pop().is_ok());
+        assert!(!hook.handle_key(&win_down, || 1));
 
         dispatcher.dispatch_for_key(u32::from(b'K'), true, Some(50));
         assert_eq!(
