@@ -1,0 +1,103 @@
+name: Cross-Platform Client
+
+on:
+  push:
+    branches: [main, "feat/cross-platform*"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: cargo fmt --all --check
+      - run: mbx clippy --workspace --all-targets --locked -- -D warnings
+      - run: mbx test --workspace --locked
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: strict
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-ntldd
+            zip
+      - name: Verify the UCRT64 toolchain
+        run: |
+          set -euo pipefail
+          for tool in cargo rustc pkg-config nasm gcc; do
+            path=$(command -v "$tool")
+            printf '%s\n' "$path"
+            [[ "$path" == "$MSYSTEM_PREFIX/bin/"* ]]
+          done
+          version=$(rustc -vV)
+          printf '%s\n' "$version"
+          grep -Fxq 'host: x86_64-pc-windows-gnu' <<< "$version"
+      - run: cargo clippy -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --all-targets --locked -- -D warnings
+      - run: cargo test -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --locked
+      - run: cargo build --release -p gliff --locked
+      - run: ./scripts/package-windows.sh target/release/gliff.exe dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gliff-windows-x86_64
+          path: dist/gliff-windows-x86_64.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK and packaging dependencies
+        run: |
+          brew install gtk4 libadwaita librsvg adwaita-icon-theme hicolor-icon-theme pkgconf nasm dylibbundler
+          prefix=$(brew --prefix)
+          printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig:%s/share/pkgconfig\n' "$prefix" "$prefix" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --all-targets --locked -- -D warnings
+      - run: cargo test -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --locked
+      - run: cargo build --release -p gliff --locked
+      - name: Package Gliff.app
+        id: package
+        run: |
+          ./scripts/package-macos.sh target/release/gliff dist
+          printf 'artifact=Gliff-macos-%s\n' "$(uname -m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: dist/${{ steps.package.outputs.artifact }}.tar.gz
+          if-no-files-found: error
