@@ -49,7 +49,7 @@ enum HookEvent {
         generation: usize,
         vk: u32,
         pressed: bool,
-        stale: bool,
+        idle_ticks: u8,
     },
 }
 
@@ -101,8 +101,11 @@ impl Dispatcher {
 
     fn discard_pending(&self) {
         self.events.generation.fetch_add(2, Ordering::AcqRel);
-        self.events.overflowed.store(false, Ordering::Release);
         self.buffered.borrow_mut().clear();
+        // Purge queued events while overflowed is still closed so the hook
+        // thread cannot enqueue a new-generation event that gets dropped here.
+        while self.events.pending.pop().is_ok() {}
+        self.events.overflowed.store(false, Ordering::Release);
     }
 
     fn drain_into_buffer(&self) -> Option<usize> {
@@ -120,10 +123,8 @@ impl Dispatcher {
         }
         // Check overflow after draining so an overflow triggered mid-drain
         // cannot allow a later event to slip past a dropped marker.
-        // Bump generation inside discard_pending() BEFORE clearing overflowed.
         if self.events.overflowed.load(Ordering::Acquire) {
             self.discard_pending();
-            while self.events.pending.pop().is_ok() {}
             (self.send)(KEY_LEFTMETA, false, None);
             (self.send)(KEY_RIGHTMETA, false, None);
             return None;
@@ -212,15 +213,15 @@ impl Dispatcher {
                 let mut buffered = self.buffered.borrow_mut();
                 match buffered.front_mut() {
                     Some(HookEvent::Logo { .. }) => buffered.pop_front(),
-                    Some(HookEvent::Sync { stale, .. }) => {
-                        if *stale {
-                            // Survived a full idle cycle without a matching GTK
-                            // key event; expire the orphaned marker.
+                    Some(HookEvent::Sync { idle_ticks, .. }) => {
+                        if *idle_ticks >= 16 {
+                            // Survived ~128 ms of idle cycles without a
+                            // matching GTK key event; expire the orphaned marker.
                             buffered.pop_front()
                         } else {
-                            // Keep a freshly queued Sync marker across one idle
-                            // tick so an in-flight GTK key event can still match it.
-                            *stale = true;
+                            // Keep a queued Sync marker across idle ticks while
+                            // GTK finishes delivering the corresponding key event.
+                            *idle_ticks += 1;
                             None
                         }
                     }
@@ -361,7 +362,7 @@ impl HookContext {
                             generation,
                             vk: normalize_sync_vk(vk),
                             pressed,
-                            stale: false,
+                            idle_ticks: 0,
                         });
                     }
                 }
