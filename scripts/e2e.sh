@@ -90,6 +90,20 @@ if [ "$HAS_GPU" = 1 ]; then
     $PROBE roundtrip 2>/dev/null | grep -q "^PASS min RGB PSNR" || fail "GPU codec round-trip"
 fi
 $PROBE --video cpu roundtrip 2>/dev/null | grep -q "^PASS min RGB PSNR" || fail "CPU codec round-trip"
+# AVD on Apple Silicon exposes H.264 decode without a VA-API encoder.
+# Frame 0 can succeed even if exporting the remaining DPB slots breaks
+# frame 1. Require every frame and the reference-pixel check in both modes.
+if grep -qx 'PASS VA-API H.264 decode' <<< "$PROBE_GPU"; then
+    for chroma in single dual; do
+        flags=()
+        [ "$chroma" = single ] && flags+=(--single)
+        check=$(timeout 60 "$PROBE" roundtrip --video cpu --decode gpu \
+            --width 1216 --height 688 --frames 32 "${flags[@]}" 2>&1) ||
+            fail "decode-only $chroma ($check)"
+        grep -Fqx 'PASS decoded 32/32 frames' <<< "$check" &&
+            grep -q '^PASS min RGB PSNR' <<< "$check" || fail "decode-only $chroma ($check)"
+    done
+fi
 echo "   probe checks PASS"
 
 echo "== 2. capture->4:4:4 pipeline =="
