@@ -436,67 +436,60 @@ impl Ladder {
         // Down-moves need real (not app-limited) evidence: a static screen's
         // refinement trickle must not read as a slow link.
         let real = link.rate_recent_bps(now).is_some();
-        let at = |mult: f64| {
-            Self::select(
-                rate,
-                pixels,
-                dual,
-                can_drop_aux,
-                max_fps,
-                mult * QUALITY_BPP,
-            )
-        };
-        let sel = at(1.0);
-        let down = at(DOWN_FLOOR_MULT);
+        let max_fps = max_fps.max(1);
         // A lower session ceiling (a slower output) applies at once; it
         // is not a link problem.
         let current = Rung {
             fps: self.rung.fps(max_fps),
             ..self.rung
         };
-        let worse = current.better_than(&down) && current.differs(&down);
-        // A step up is worth making when it is big enough, or when it
-        // reaches the ceiling, which a rung just under it would otherwise
-        // never take.
-        let up_to =
-            |to: &Rung| to.better_than(&current) && (to.differs(&current) || to.fps == max_fps);
+        // The chroma stream goes only when 0.9x the quality cannot pay for
+        // it and comes back only when 1.25x can, so it does not toggle with
+        // the rate; the frame rate is what the kept streams pay for at the
+        // quality itself.
+        let band = if current.aux { DOWN_FLOOR_MULT } else { 1.25 };
+        let aux = Self::select(
+            rate,
+            pixels,
+            dual,
+            can_drop_aux,
+            max_fps,
+            band * QUALITY_BPP,
+        )
+        .aux;
+        let streams = if dual && aux { 2.0 } else { 1.0 };
+        let next = Rung {
+            aux,
+            fps: Self::affordable_fps(rate, pixels, streams, QUALITY_BPP)
+                .clamp(MIN_FPS.min(max_fps), max_fps),
+        };
+        let up = next.better_than(&current);
+        // The last step up to the ceiling is taken however small.
+        if !next.differs(&current) && !(up && next.fps == max_fps) {
+            self.below_since = None;
+            return None;
+        }
 
         if slow_start {
-            if up_to(&sel) || (worse && real && recent_congestion) {
-                self.move_to(now, sel);
-                return Some(sel);
+            if up || (real && recent_congestion) {
+                self.move_to(now, next);
+                return Some(next);
             }
             return None;
         }
 
-        if up_to(&sel) {
+        if up {
             self.below_since = None;
-            // Step up after a full hold, to the rung the link pays for.
-            // Restoring the chroma stream takes the rung 1.25x headroom
-            // pays for, so a dip does not drop it again; asking that of a
-            // frame-rate step would put the ceiling out of reach, since the
-            // controller's target, and so the measured rate, tops out at
-            // 0.1 bpp there.
-            let headroom = at(1.25);
-            let up = if sel.aux == current.aux {
-                sel
-            } else if headroom.aux {
-                headroom
-            } else {
-                Rung {
-                    aux: false,
-                    ..Self::select(rate, pixels, false, can_drop_aux, max_fps, QUALITY_BPP)
-                }
-            };
+            // Step up only after a full hold.
             let held = self
                 .last_change
                 .is_none_or(|t| now.duration_since(t) >= self.hold_up);
-            if up_to(&up) && held {
+            if held {
                 self.last_step_up = Some(now);
-                self.move_to(now, up);
-                return Some(up);
+                self.move_to(now, next);
+                return Some(next);
             }
-        } else if worse && real {
+        } else if real {
             let since = *self.below_since.get_or_insert(now);
             if recent_congestion || now.duration_since(since) >= HOLD_DOWN {
                 // An up-step that flaps straight back down halves how often
@@ -508,11 +501,8 @@ impl Ladder {
                 {
                     self.hold_up = (2 * self.hold_up).min(MAX_HOLD_UP);
                 }
-                // A dip the 0.9x band still pays chroma for costs frame
-                // rate only, or the next step up would restore it again.
-                let to = if down.aux && !sel.aux { down } else { sel };
-                self.move_to(now, to);
-                return Some(to);
+                self.move_to(now, next);
+                return Some(next);
             }
         } else {
             self.below_since = None;
@@ -1220,14 +1210,14 @@ mod tests {
 
     #[test]
     fn a_dip_within_the_down_band_keeps_dual420() {
-        // At 11 Mbit/s the nominal rung is Single420, but the 0.9x band
-        // still pays for Dual420 at 31 fps: only the frame rate drops.
+        // At 11 Mbit/s the quality itself pays for Dual420 at only 28 fps,
+        // but 0.9x of it still pays for 30: only the frame rate drops.
         let (link, now) = link_at(11e6);
         let mut ladder = Ladder::new(30);
         ladder.rung = rung(true, 37);
         assert_eq!(
             ladder.consider(now, &link, false, true, 1920 * 1080, true, true, 60),
-            Some(rung(true, 31))
+            Some(rung(true, 28))
         );
     }
 
