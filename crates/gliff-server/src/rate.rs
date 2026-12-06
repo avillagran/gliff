@@ -654,12 +654,11 @@ impl RateController {
 
     /// Called once, before the first frame, with the handshake round trip.
     /// On a local network (`rtt <= LAN_RTT`) this lifts the start rate to
-    /// half the ceiling and unlocks the budget-sized buffer window; returns
-    /// true when the encoder needs the new rate and window.
-    pub fn on_handshake_rtt(&mut self, rtt: Duration) -> bool {
+    /// half the ceiling and unlocks the budget-sized buffer window.
+    pub fn on_handshake_rtt(&mut self, rtt: Duration) {
         debug_assert!(!self.got_ack);
         if rtt > LAN_RTT {
-            return false;
+            return;
         }
         self.lan_start = true;
         let next = (self.effective_max() / 2).max(self.target);
@@ -670,7 +669,6 @@ impl RateController {
             "local-network start"
         );
         self.target = next;
-        true
     }
 
     /// Per-stream bits available for one frame at this pace.
@@ -904,9 +902,9 @@ mod tests {
         }
 
         /// The handshake ping came back after `rtt`, before any frame.
-        fn handshake(&mut self, rtt: Duration) -> bool {
+        fn handshake(&mut self, rtt: Duration) {
             self.link.seed_rtt(self.now, rtt.as_secs_f64() * 1000.0);
-            self.ctl.on_handshake_rtt(rtt)
+            self.ctl.on_handshake_rtt(rtt);
         }
 
         /// Run at 1 ms steps: pace `fps`, frame size from the target, ack
@@ -1366,7 +1364,7 @@ mod tests {
         let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
         assert!(ctl.budget_per_frame(30) < ctl.floor_bpf);
 
-        assert!(ctl.on_handshake_rtt(Duration::from_micros(1500)));
+        ctl.on_handshake_rtt(Duration::from_micros(1500));
         assert_eq!(ctl.target(), ctl.effective_max() / 2);
         assert!(ctl.is_slow_start());
         assert_eq!(ctl.vbv_ms(30), 500);
@@ -1377,7 +1375,7 @@ mod tests {
     fn a_wan_handshake_keeps_the_cautious_start() {
         for rtt in [Duration::from_micros(5100), Duration::from_millis(70)] {
             let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
-            assert!(!ctl.on_handshake_rtt(rtt), "rtt {rtt:?}");
+            ctl.on_handshake_rtt(rtt);
             assert_eq!(ctl.target(), INITIAL_BPS, "rtt {rtt:?}");
             assert_eq!(ctl.vbv_ms(30), 250, "rtt {rtt:?}");
         }
@@ -1387,22 +1385,22 @@ mod tests {
     fn a_lan_start_respects_the_caps() {
         // 4K starts at half its 99.5 Mbit/s ceiling.
         let mut ctl = RateController::new(3840 * 2160, 2, 60, None);
-        assert!(ctl.on_handshake_rtt(Duration::from_millis(1)));
+        ctl.on_handshake_rtt(Duration::from_millis(1));
         assert_eq!(ctl.target(), 49_766_400);
         // `--bitrate` stays a ceiling and never gets lowered below target.
         let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(2_000_000));
-        assert!(ctl.on_handshake_rtt(Duration::from_millis(1)));
+        ctl.on_handshake_rtt(Duration::from_millis(1));
         assert_eq!(ctl.target(), 2_000_000);
         assert_eq!(ctl.vbv_ms(30), 100);
         let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(8_000_000));
-        assert!(ctl.on_handshake_rtt(Duration::from_millis(1)));
+        ctl.on_handshake_rtt(Duration::from_millis(1));
         assert_eq!(ctl.target(), 4_000_000);
     }
 
     #[test]
     fn a_lan_start_holds_on_a_fast_link() {
         let mut sim = Sim::new(1920 * 1080, 2, 60);
-        assert!(sim.handshake(Duration::from_micros(1500)));
+        sim.handshake(Duration::from_micros(1500));
         let start = sim.ctl.target();
         sim.run(1.0, 30, 1.5, 300e6);
         assert!(
@@ -1420,7 +1418,7 @@ mod tests {
         // A few-ms ping over a link that cannot carry the start rate
         // (weak Wi-Fi, powerline): queueing must cut it as in any start.
         let mut sim = Sim::new(2560 * 1440, 2, 60);
-        assert!(sim.handshake(Duration::from_millis(2)));
+        sim.handshake(Duration::from_millis(2));
         assert!(sim.ctl.target() > 10_000_000);
         sim.run(8.0, 30, 2.0, 4e6);
         assert!(!sim.ladder.rung().aux, "{:?}", sim.ladder.rung());

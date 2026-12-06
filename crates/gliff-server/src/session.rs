@@ -126,15 +126,21 @@ where
             features: features(),
         })
         .await?;
+    // The client answers a Ping at once during the handshake, so its Pong
+    // measures the link before encoder setup, and the encoder starts at
+    // the rate that round trip allows.
+    let ping_sent = Instant::now();
+    writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
+    let (handshake_rtt, first_msg) = await_pong(&mut reader, ping_sent).await?;
     let ladder = Ladder::new(START_FPS);
     let start_fps = ladder.rung().fps(MAX_FPS);
     let fps_cmd = start_fps;
     let on_gpu = matches!(video, VideoTier::Gpu(_));
-    let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd) {
+    let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd, handshake_rtt) {
         Ok(start) => Ok(start),
         Err(e) if on_gpu => {
             tracing::warn!(error = %format!("{e:#}"), "cannot start the GPU video pipeline; falling back to the CPU pipeline");
-            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
+            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd, handshake_rtt)
         }
         Err(e) => Err(e),
     };
@@ -147,10 +153,6 @@ where
         settings,
         encoder,
     } = report_setup(&mut writer, started).await?;
-    // Pipelined behind HelloAck: the Pong seeds the round-trip estimate
-    // before the first frame ack arrives.
-    let ping_sent = Instant::now();
-    writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
     writer
         .write_msg(&stream_config(
             codec,
@@ -162,7 +164,6 @@ where
             start_fps,
         ))
         .await?;
-    let (handshake_rtt, first_msg) = await_pong(&mut reader, ping_sent).await?;
 
     let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
     // The GPU tier imports the captured dmabuf, so it cannot take the wl_shm
@@ -266,14 +267,10 @@ where
         cursor_shape_id: 0,
     };
 
-    // Before the first frame is coded, so it gets the start rate.
     if let Some(rtt) = handshake_rtt {
         session
             .link
             .seed_rtt(Instant::now(), rtt.as_secs_f64() * 1000.0);
-        if session.ctl.on_handshake_rtt(rtt) {
-            session.set_rate(true);
-        }
     }
     loop {
         let flow = tokio::select! {
@@ -403,8 +400,8 @@ enum Inbound {
 }
 
 /// Wait up to [`LAN_RTT`] for the answer to the handshake Ping sent at
-/// `sent`, before capture/input setup hides the wire latency. Returns the
-/// round trip, or any message that arrived ahead of the Pong.
+/// `sent`. Returns the round trip, or any message that arrived ahead of
+/// the Pong.
 async fn await_pong<R>(
     reader: &mut Framed<R>,
     sent: Instant,
@@ -1126,16 +1123,12 @@ impl Session {
     /// Program the encoder with the current target at the commanded cadence,
     /// so bits per frame match the frames that really leave.
     fn apply_rate(&mut self) {
-        self.set_rate(false);
-    }
-
-    fn set_rate(&mut self, force_cpu: bool) {
         let bitrate = self.ctl.stream_bitrate();
         let vbv = self.ctl.vbv_ms(self.fps_cmd);
         self.settings.bitrate = bitrate;
         self.settings.framerate = self.fps_cmd;
         self.settings.vbv_ms = vbv;
-        self.encoder.set_rate(bitrate, self.fps_cmd, vbv, force_cpu);
+        self.encoder.set_rate(bitrate, self.fps_cmd, vbv);
     }
 
     /// Refit the stream for CPU encoding and notify the client before its
@@ -1346,6 +1339,7 @@ impl VideoStart {
         caps: &ClientCaps,
         output: &SessionOutput,
         fps: u32,
+        handshake_rtt: Option<Duration>,
     ) -> Result<Self> {
         // The CPU tier defaults to one 4:2:0 stream: dual-stream 4:4:4
         // doubles the encode work, which the CPU pays for where the GPU
@@ -1370,12 +1364,15 @@ impl VideoStart {
             );
         }
         let streams = if chroma == ChromaMode::Dual420 { 2 } else { 1 };
-        let ctl = RateController::new(
+        let mut ctl = RateController::new(
             stream.0 as u64 * stream.1 as u64,
             streams,
             MAX_FPS,
             cfg.bitrate,
         );
+        if let Some(rtt) = handshake_rtt {
+            ctl.on_handshake_rtt(rtt);
+        }
         let settings = encoder_settings(
             stream.0,
             stream.1,
@@ -1428,20 +1425,17 @@ impl VideoEncoder {
     /// also cannot change its rate live — every change re-creates the
     /// encoders and costs a keyframe — so `cpu_rebuild_due` paces the
     /// rebuilds: a congestion cut at once, other moves only when large and
-    /// at most every two seconds. `force_cpu` bypasses that pacing before
-    /// the first frame is encoded.
-    fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32, force_cpu: bool) {
+    /// at most every two seconds.
+    fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
             Self::Cpu(enc) => {
                 let s = enc.settings();
-                if force_cpu
-                    || cpu_rebuild_due(
-                        (s.bitrate, s.framerate),
-                        (bitrate, framerate),
-                        enc.rebuilt_at().elapsed(),
-                    )
-                {
+                if cpu_rebuild_due(
+                    (s.bitrate, s.framerate),
+                    (bitrate, framerate),
+                    enc.rebuilt_at().elapsed(),
+                ) {
                     enc.set_rate(bitrate, framerate);
                 }
             }
@@ -1991,34 +1985,6 @@ mod tests {
                 assert_eq!(got, [ClientMsg::RequestKeyframe, ClientMsg::Pong { t: 3 }]);
             })
             .await;
-    }
-
-    #[test]
-    fn cpu_encoder_applies_startup_rate_without_rebuild_delay() {
-        let mut enc = VideoEncoder::Cpu(Box::new(
-            gliff_sw::Encoder::new(
-                gliff_sw::EncoderSettings {
-                    width: 640,
-                    height: 360,
-                    bitrate: 3_000_000,
-                    framerate: 30,
-                },
-                false,
-            )
-            .unwrap(),
-        ));
-        // Normal pacing blocks an immediate upward rebuild right after creation.
-        enc.set_rate(12_000_000, 30, 500, false);
-        let VideoEncoder::Cpu(sw) = &enc else {
-            unreachable!()
-        };
-        assert_eq!(sw.settings().bitrate, 3_000_000);
-        // Before frame 0, `force_cpu` applies the LAN startup rate right away.
-        enc.set_rate(12_000_000, 30, 500, true);
-        let VideoEncoder::Cpu(sw) = &enc else {
-            unreachable!()
-        };
-        assert_eq!(sw.settings().bitrate, 12_000_000);
     }
 
     #[test]
