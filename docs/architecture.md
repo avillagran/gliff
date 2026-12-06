@@ -182,18 +182,18 @@ Every crate with `unsafe` documents the safety requirements at each block.
   Above the controller the ladder picks the frame rate the measured rate
   pays for at 0.08 bits per pixel per stream, so text stays sharp and frame
   rate is what gives: `0.85 x rate / (streams x pixels x 0.08)`, up to the
-  session's ceiling. Below 30 fps it drops the auxiliary chroma stream and
-  recomputes for one stream, with 5 fps as the floor; resolution is never
-  reduced. A move under 15% of the frame rate is not made, except the last
-  step up to the ceiling, so the cadence does not wander with every rate
-  sample. During slow start the ladder moves
+  session's ceiling, with 5 fps as the floor; resolution is never reduced.
+  The auxiliary chroma stream goes when even 0.9x that quality cannot pay
+  for it at 30 fps, and comes back only when 1.25x can, so it does not
+  toggle with the rate. A move under 15% of the frame rate is not made,
+  except the last step up to the ceiling, so the cadence does not wander
+  with every rate sample. During slow start the ladder moves
   freely (the seed jump), so a LAN reaches full quality in under a second
   and a slow link lands on its rung at the first real measurement; after
-  that, a step up waits for a hold that doubles on a flap, and restoring
-  the chroma stream also needs 1.25x headroom. The
-  controller's ceiling counts the most streams the session has used, so
-  after a drop to one stream the target can still grow to what restoring
-  the second needs. An fps-only rung change reprograms the rate without an
+  that, a step down waits 2 s or for congestion, and a step up for a hold
+  that doubles on a flap. The controller's ceiling counts the most streams
+  the session has used, so after a drop to one stream the target can still
+  grow to what restoring the second needs. An fps-only rung change reprograms the rate without an
   encoder rebuild, a keyframe, or a client decoder reset.
   When the screen is still and the link has room, the last frame is
   re-encoded (at most 8 times, 200 ms apart, stopping once a pass codes
