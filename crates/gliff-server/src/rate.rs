@@ -472,12 +472,16 @@ impl Ladder {
         if up_to(&sel) {
             self.below_since = None;
             // Step up after a full hold, to the rung the link pays for.
-            // Restoring the chroma stream also needs 1.25x headroom; asking
-            // that of a frame-rate step would put the ceiling out of reach,
-            // since the controller's target, and so the measured rate, tops
-            // out at 0.1 bpp there.
-            let up = if !sel.aux || current.aux || at(1.25).aux {
+            // Restoring the chroma stream takes the rung 1.25x headroom
+            // pays for, so a dip does not drop it again; asking that of a
+            // frame-rate step would put the ceiling out of reach, since the
+            // controller's target, and so the measured rate, tops out at
+            // 0.1 bpp there.
+            let headroom = at(1.25);
+            let up = if sel.aux == current.aux {
                 sel
+            } else if headroom.aux {
+                headroom
             } else {
                 Rung {
                     aux: false,
