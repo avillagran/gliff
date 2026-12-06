@@ -508,8 +508,11 @@ impl Ladder {
                 {
                     self.hold_up = (2 * self.hold_up).min(MAX_HOLD_UP);
                 }
-                self.move_to(now, sel);
-                return Some(sel);
+                // A dip the 0.9x band still pays chroma for costs frame
+                // rate only, or the next step up would restore it again.
+                let to = if down.aux && !sel.aux { down } else { sel };
+                self.move_to(now, to);
+                return Some(to);
             }
         } else {
             self.below_since = None;
@@ -1247,6 +1250,19 @@ mod tests {
         assert_eq!(
             ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
             Some(rung(false, 60))
+        );
+    }
+
+    #[test]
+    fn a_dip_within_the_down_band_keeps_dual420() {
+        // At 11 Mbit/s the nominal rung is Single420, but the 0.9x band
+        // still pays for Dual420 at 31 fps: only the frame rate drops.
+        let (link, now) = link_at(11e6);
+        let mut ladder = Ladder::new(30);
+        ladder.rung = rung(true, 37);
+        assert_eq!(
+            ladder.consider(now, &link, false, true, 1920 * 1080, true, true, 60),
+            Some(rung(true, 31))
         );
     }
 
