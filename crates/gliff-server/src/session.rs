@@ -129,8 +129,8 @@ where
     // The client answers a Ping at once during the handshake, so its Pong
     // measures the link before encoder setup, and the encoder starts at
     // the rate that round trip allows.
-    let ping_sent = Instant::now();
-    writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
+    let (ping_sent, ping_t) = (Instant::now(), now_ms());
+    writer.write_msg(&ServerMsg::Ping { t: ping_t }).await?;
     let handshake_rtt = await_pong(&mut reader, ping_sent).await?;
     let ladder = Ladder::new(START_FPS);
     let start_fps = ladder.rung().fps(MAX_FPS);
@@ -153,6 +153,12 @@ where
         settings,
         encoder,
     } = report_setup(&mut writer, started).await?;
+    // A Pong that missed the wait is read only after encoder, capture and
+    // input setup, which its round trip would count: ask again here, after
+    // the encoder, and seed from that answer instead.
+    if handshake_rtt.is_none() {
+        writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
+    }
     writer
         .write_msg(&stream_config(
             codec,
@@ -265,6 +271,7 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        late_ping: handshake_rtt.is_none().then_some(ping_t),
     };
 
     if let Some(rtt) = handshake_rtt {
@@ -523,6 +530,8 @@ struct Session {
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    /// The handshake Ping whose Pong missed the wait; it seeds nothing.
+    late_ping: Option<u64>,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -639,8 +648,8 @@ impl Session {
                 },
                 Vec::new(),
             ),
+            ClientMsg::Pong { t } if self.late_ping == Some(t) => self.late_ping = None,
             ClientMsg::Pong { t } => {
-                // A Pong the handshake wait did not read only seeds the estimate.
                 let rtt_ms = now_ms().saturating_sub(t) as f64;
                 self.link.seed_rtt(Instant::now(), rtt_ms);
             }
