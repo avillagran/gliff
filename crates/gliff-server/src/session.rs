@@ -131,7 +131,7 @@ where
     // the rate that round trip allows.
     let ping_sent = Instant::now();
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
-    let (handshake_rtt, first_msg) = await_pong(&mut reader, ping_sent).await?;
+    let handshake_rtt = await_pong(&mut reader, ping_sent).await?;
     let ladder = Ladder::new(START_FPS);
     let start_fps = ladder.rung().fps(MAX_FPS);
     let fps_cmd = start_fps;
@@ -220,7 +220,7 @@ where
         compositor_clipboard,
     );
 
-    let mut msg_rx = spawn_reader(reader, first_msg);
+    let mut msg_rx = spawn_reader(reader);
     let (writer, mut write_reports) = Writer::spawn(writer);
 
     capturer.request_frame().ok();
@@ -399,52 +399,42 @@ enum Inbound {
     Clipboard(ClipboardMsg, Bytes),
 }
 
-/// Wait up to [`LAN_RTT`] for the answer to the handshake Ping sent at
-/// `sent`. Returns the round trip, or any message that arrived ahead of
-/// the Pong.
-async fn await_pong<R>(
-    reader: &mut Framed<R>,
-    sent: Instant,
-) -> Result<(Option<Duration>, Option<ClientMsg>)>
+/// The round trip of the handshake Ping sent at `sent`, when its Pong
+/// arrives within [`LAN_RTT`]. The client sends the Pong before anything
+/// else; a later one is read and handled by the session as before.
+async fn await_pong<R>(reader: &mut Framed<R>, sent: Instant) -> Result<Option<Duration>>
 where
     R: AsyncRead + Unpin,
 {
     // `read_msg` keeps a partly read frame across a cancellation, so the
     // timeout cannot break the framing.
-    let msg = match tokio::time::timeout(LAN_RTT, reader.read_msg::<ClientMsg>()).await {
-        Err(_) => return Ok((None, None)),
-        Ok(msg) => msg.context("read Pong")?,
-    };
-    if let ClientMsg::Pong { .. } = msg {
-        return Ok((Some(sent.elapsed()), None));
+    let deadline = tokio::time::Instant::from_std(sent + LAN_RTT);
+    match tokio::time::timeout_at(deadline, reader.read_msg::<ClientMsg>()).await {
+        Err(_) => Ok(None),
+        Ok(msg) => match msg.context("read Pong")? {
+            ClientMsg::Pong { .. } => Ok(Some(sent.elapsed())),
+            other => anyhow::bail!("expected Pong before anything else, got {other:?}"),
+        },
     }
-    Ok((None, Some(msg)))
 }
 
 /// Drain the socket on its own task so a burst of input (a mouse drag) can
 /// never starve frame capture and a blocked write can never block reads.
-/// Clipboard chunks are read here so the socket stays framed. `first` is a
-/// message already read, handed on ahead of the rest.
-fn spawn_reader<R>(
-    mut reader: Framed<R>,
-    mut first: Option<ClientMsg>,
-) -> UnboundedReceiver<Inbound>
+/// Clipboard chunks are read here so the socket stays framed.
+fn spawn_reader<R>(mut reader: Framed<R>) -> UnboundedReceiver<Inbound>
 where
     R: AsyncRead + Unpin + 'static,
 {
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     tokio::task::spawn_local(async move {
         loop {
-            let msg = match first.take() {
-                Some(m) => m,
-                None => match reader.read_msg::<ClientMsg>().await {
-                    Ok(m) => m,
-                    Err(gliff_transport::Error::Closed) => break,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "cannot read from the client");
-                        break;
-                    }
-                },
+            let msg = match reader.read_msg::<ClientMsg>().await {
+                Ok(m) => m,
+                Err(gliff_transport::Error::Closed) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot read from the client");
+                    break;
+                }
             };
             let inbound = match msg.into_clipboard() {
                 Err(msg) => Inbound::Msg(msg),
@@ -1952,39 +1942,15 @@ mod tests {
         let (server, client) = tokio::io::duplex(4096);
         let mut reader = Framed::new(server);
         let mut client = Framed::new(client);
-        // Nothing within the wait: no round trip, nothing consumed.
-        let (rtt, first) = await_pong(&mut reader, Instant::now()).await.unwrap();
-        assert!(rtt.is_none() && first.is_none());
+        // Nothing within the wait: no round trip.
+        assert_eq!(await_pong(&mut reader, Instant::now()).await.unwrap(), None);
 
-        let sent = Instant::now();
+        // A Pong in time gives the round trip.
         client.write_msg(&ClientMsg::Pong { t: 1 }).await.unwrap();
-        let (rtt, first) = await_pong(&mut reader, sent).await.unwrap();
-        assert!(rtt.is_some_and(|d| d <= LAN_RTT));
-        assert!(first.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_message_ahead_of_the_pong_keeps_its_place() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let (server, client) = tokio::io::duplex(4096);
-                let mut reader = Framed::new(server);
-                let mut client = Framed::new(client);
-                client.write_msg(&ClientMsg::RequestKeyframe).await.unwrap();
-                client.write_msg(&ClientMsg::Pong { t: 3 }).await.unwrap();
-                let (rtt, first) = await_pong(&mut reader, Instant::now()).await.unwrap();
-                assert!(rtt.is_none());
-                let mut rx = spawn_reader(reader, first);
-                let mut got = Vec::new();
-                for _ in 0..2 {
-                    let Some(Inbound::Msg(msg)) = rx.recv().await else {
-                        panic!("no message");
-                    };
-                    got.push(msg);
-                }
-                assert_eq!(got, [ClientMsg::RequestKeyframe, ClientMsg::Pong { t: 3 }]);
-            })
-            .await;
+        assert!(await_pong(&mut reader, Instant::now())
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[test]

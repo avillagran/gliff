@@ -678,12 +678,13 @@ impl RateController {
 
     /// The rate-control buffer window: small when the budget is tight or
     /// nothing is known yet, so one keyframe cannot stall a slow link. A
-    /// local-network start sizes it by the budget from the first frame:
-    /// the link can take the keyframe the larger window allows.
+    /// local-network start with a roomy budget takes the large window from
+    /// the first frame: the link can take the keyframe it allows.
     pub fn vbv_ms(&self, fps_cmd: u32) -> u32 {
-        if !self.got_ack && !self.lan_start {
+        let roomy = self.budget_per_frame(fps_cmd) >= 2 * self.floor_bpf;
+        if !self.got_ack && !(self.lan_start && roomy) {
             250
-        } else if self.budget_per_frame(fps_cmd) < 2 * self.floor_bpf {
+        } else if !roomy {
             100
         } else {
             500
@@ -1387,11 +1388,12 @@ mod tests {
         let mut ctl = RateController::new(3840 * 2160, 2, 60, None);
         ctl.on_handshake_rtt(Duration::from_millis(1));
         assert_eq!(ctl.target(), 49_766_400);
-        // `--bitrate` stays a ceiling and never gets lowered below target.
+        // `--bitrate` stays a ceiling and never gets lowered below target;
+        // a budget that tight keeps the cautious window.
         let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(2_000_000));
         ctl.on_handshake_rtt(Duration::from_millis(1));
         assert_eq!(ctl.target(), 2_000_000);
-        assert_eq!(ctl.vbv_ms(30), 100);
+        assert_eq!(ctl.vbv_ms(30), 250);
         let mut ctl = RateController::new(1920 * 1080, 2, 60, Some(8_000_000));
         ctl.on_handshake_rtt(Duration::from_millis(1));
         assert_eq!(ctl.target(), 4_000_000);

@@ -173,9 +173,11 @@ Every crate with `unsafe` documents the safety requirements at each block.
   0.85x the delivered rate, and cut to 0.85x the recent delivered rate only
   after two consecutive evaluations of sustained queueing while blocked —
   one TCP loss-recovery stall never cuts. A handshake ping answered within
-  5 ms (a local network) starts at half the ceiling with the full 500 ms
-  window instead: from 3 Mbit/s a desktop's first keyframe is a blur that a
-  still screen never sends enough to refine. A future UDP transport feeds
+  5 ms, which suggests a local network, starts at half the ceiling instead,
+  with the 500 ms window from the first frame when that budget is roomy:
+  from 3 Mbit/s a desktop's first keyframe is a blur that a still screen
+  never sends enough to refine. A short ping over a slow link still cuts
+  in slow start. A future UDP transport feeds
   the same estimator inputs (bytes sent, acks, a blocked marker).
   Above the controller the ladder picks the frame rate the measured rate
   pays for at 0.08 bits per pixel per stream, so text stays sharp and frame
