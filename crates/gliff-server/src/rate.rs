@@ -341,7 +341,7 @@ impl Rung {
 
 /// Per-stream bits per pixel per frame the ladder aims for. Sharp desktop
 /// text wants ~0.1; the frame rate is whatever the link pays for at this.
-pub const QUALITY_BPP: f64 = 0.08;
+const QUALITY_BPP: f64 = 0.08;
 /// The frame rate is not given below this before the chroma detail is.
 const AUX_MIN_FPS: u32 = 30;
 /// The absolute frame-rate floor.
@@ -355,8 +355,6 @@ const FPS_STEP: f64 = 0.15;
 /// measured capacity while downward moves wait for confirmed congestion.
 pub struct Ladder {
     rung: Rung,
-    /// Per-stream bits per pixel the frame rate is chosen for.
-    quality_bpp: f64,
     hold_up: Duration,
     below_since: Option<Instant>,
     last_change: Option<Instant>,
@@ -369,17 +367,12 @@ const MAX_HOLD_UP: Duration = Duration::from_secs(300);
 const DOWN_FLOOR_MULT: f64 = 0.9;
 
 impl Ladder {
-    /// Start at `start_fps` with full chroma, aiming for `quality_bpp`.
-    pub fn new(start_fps: u32, quality_bpp: f64) -> Self {
+    /// Start at `start_fps` with full chroma.
+    pub fn new(start_fps: u32) -> Self {
         Self {
             rung: Rung {
                 aux: true,
                 fps: start_fps.max(MIN_FPS),
-            },
-            quality_bpp: if quality_bpp.is_finite() && quality_bpp > 0.0 {
-                quality_bpp
-            } else {
-                QUALITY_BPP
             },
             hold_up: HOLD_UP,
             below_since: None,
@@ -450,7 +443,7 @@ impl Ladder {
                 dual,
                 can_drop_aux,
                 max_fps,
-                mult * self.quality_bpp,
+                mult * QUALITY_BPP,
             )
         };
         let sel = at(1.0);
@@ -866,7 +859,7 @@ mod tests {
             Self {
                 link: LinkEstimator::new(),
                 ctl: RateController::new(pixels, streams, max_fps, None),
-                ladder: Ladder::new(30, QUALITY_BPP),
+                ladder: Ladder::new(30),
                 pixels,
                 streams,
                 max_fps,
@@ -1165,15 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn a_higher_quality_bar_lowers_the_frame_rate() {
-        let pixels = 2560 * 1600;
-        let sharp = Ladder::select(90e6, pixels, true, true, 240, 2.0 * QUALITY_BPP);
-        let fast = Ladder::select(90e6, pixels, true, true, 240, QUALITY_BPP);
-        assert!(sharp.aux && fast.aux);
-        assert!(sharp.fps * 2 <= fast.fps + 1, "{sharp:?} vs {fast:?}");
-    }
-
-    #[test]
     fn a_dual_only_client_pays_for_two_streams_on_every_rung() {
         // The client decodes only Dual420: rungs cannot drop the aux
         // stream, so the satellite rate buys a lower frame rate instead of
@@ -1186,7 +1170,7 @@ mod tests {
     fn small_rate_changes_do_not_move_the_frame_rate() {
         let pixels = 2560 * 1440;
         let (link, now) = link_at(40e6);
-        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        let mut ladder = Ladder::new(30);
         let first = ladder.consider(now, &link, true, false, pixels, true, true, 240);
         assert!(first.is_some());
         // A few percent more: within FPS_STEP, no move however long held.
@@ -1201,7 +1185,7 @@ mod tests {
     #[test]
     fn a_slower_monitor_lowers_the_ceiling_without_a_step() {
         let (link, now) = link_at(200e6);
-        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        let mut ladder = Ladder::new(30);
         let up = ladder.consider(now, &link, true, false, 1920 * 1080, true, true, 240);
         assert_eq!(up, Some(rung(true, 240)));
         // The window moves to a 60 Hz monitor: the rung's fps is capped
@@ -1216,13 +1200,13 @@ mod tests {
     #[test]
     fn startup_downshift_waits_for_congestion() {
         let (link, now) = link_at(2.5e6);
-        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        let mut ladder = Ladder::new(30);
         let moved = ladder.consider(now, &link, true, false, 2560 * 1440, true, true, 60);
         assert_eq!(moved, None);
         let moved = ladder.consider(now, &link, true, true, 2560 * 1440, true, true, 60);
         assert!(moved.is_some_and(|r| !r.aux), "{moved:?}");
         let (link, now) = link_at(50e6);
-        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        let mut ladder = Ladder::new(30);
         assert_eq!(
             ladder.consider(now, &link, true, false, 1920 * 1080, true, true, 60),
             Some(rung(true, 60))
@@ -1233,7 +1217,7 @@ mod tests {
     fn a_flap_doubles_the_up_hold() {
         let pixels = 2560 * 1440;
         let (link, mut now) = link_at(2.5e6);
-        let mut ladder = Ladder::new(30, QUALITY_BPP);
+        let mut ladder = Ladder::new(30);
         ladder.rung = rung(false, 15);
         // Probe up succeeds after the hold on a briefly-better link...
         let (good, good_now) = link_at(8e6);
