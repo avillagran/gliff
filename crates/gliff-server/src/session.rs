@@ -581,14 +581,13 @@ impl Session {
                     let now = Instant::now();
                     if paused {
                         tracing::debug!("pausing video stream");
-                        self.pending = None;
                         self.refines = MAX_REFINES;
                         self.ctl.note_idle(now);
                     } else {
                         tracing::debug!("resuming video stream");
                         self.want_keyframe = true;
                         self.next_send_at = now;
-                        if self.last_frame.is_some() {
+                        if self.pending.is_none() && self.last_frame.is_some() {
                             self.refines = 0;
                             self.next_refine_at = now;
                         }
@@ -818,9 +817,9 @@ impl Session {
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
                 }
-                if !self.paused {
-                    self.pending = Some(image);
-                }
+                // Retain the latest captured frame even while paused so resume
+                // encodes current screen contents instead of a stale last_frame.
+                self.pending = Some(image);
                 self.capture_asked = false;
                 self.blocked_noted = false;
             }

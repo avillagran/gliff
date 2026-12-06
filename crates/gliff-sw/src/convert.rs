@@ -4,6 +4,7 @@
 //! floating-point reference these kernels are tested against; the fixed-point
 //! result may differ from it by one code value where a sample rounds at .5.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use gliff_proto::chroma::Yuv444;
@@ -119,6 +120,11 @@ pub fn bgra_to_dual_i420_into(bgra: &[u8], stride: usize, main: &mut I420, aux: 
         w.is_multiple_of(2) && h.is_multiple_of(2),
         "dimensions must be even"
     );
+    thread_local! {
+        static DUAL_ROW_SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> =
+            const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+
     let (cw, half) = (w / 2, h / 2);
     let (aux_u, aux_v) = aux.y.split_at_mut(half * w);
     conv_pool().install(|| {
@@ -131,30 +137,34 @@ pub fn bgra_to_dual_i420_into(bgra: &[u8], stride: usize, main: &mut I420, aux: 
             .zip(aux_u.par_chunks_mut(w))
             .zip(aux_v.par_chunks_mut(w))
             .enumerate()
-            .for_each_init(
-                || (vec![0u8; w], vec![0u8; w]),
-                |(row_u, row_v), (by, ((((((y, mu), mv), au), av), odd_u), odd_v))| {
-                    let top = &bgra[2 * by * stride..][..w * 4];
-                    let bottom = &bgra[(2 * by + 1) * stride..][..w * 4];
-                    let (y_top, y_bottom) = y.split_at_mut(w);
-                    row_y(top, y_top);
-                    row_y(bottom, y_bottom);
+            .for_each(|(by, ((((((y, mu), mv), au), av), odd_u), odd_v))| {
+                let top = &bgra[2 * by * stride..][..w * 4];
+                let bottom = &bgra[(2 * by + 1) * stride..][..w * 4];
+                let (y_top, y_bottom) = y.split_at_mut(w);
+                row_y(top, y_top);
+                row_y(bottom, y_bottom);
 
-                    // Even row: even columns go to main U/V, odd columns to aux U/V.
-                    row_uv(top, row_u, row_v, 1);
-                    for ((pair, e), o) in row_u.chunks_exact(2).zip(mu).zip(au) {
+                // Even row: even columns go to main U/V, odd columns to aux U/V.
+                DUAL_ROW_SCRATCH.with_borrow_mut(|(row_u, row_v)| {
+                    if row_u.len() < w {
+                        row_u.resize(w, 0);
+                        row_v.resize(w, 0);
+                    }
+                    let (ru, rv) = (&mut row_u[..w], &mut row_v[..w]);
+                    row_uv(top, ru, rv, 1);
+                    for ((pair, e), o) in ru.chunks_exact(2).zip(mu).zip(au) {
                         *e = pair[0];
                         *o = pair[1];
                     }
-                    for ((pair, e), o) in row_v.chunks_exact(2).zip(mv).zip(av) {
+                    for ((pair, e), o) in rv.chunks_exact(2).zip(mv).zip(av) {
                         *e = pair[0];
                         *o = pair[1];
                     }
+                });
 
-                    // Odd row: full-width U in top half of aux luma, V in bottom half.
-                    row_uv(bottom, odd_u, odd_v, 1);
-                },
-            );
+                // Odd row: full-width U in top half of aux luma, V in bottom half.
+                row_uv(bottom, odd_u, odd_v, 1);
+            });
     });
 }
 
