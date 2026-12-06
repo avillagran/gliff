@@ -179,8 +179,9 @@ Every crate with `unsafe` documents the safety requirements at each block.
   rate is what gives: `0.85 x rate / (streams x pixels x 0.08)`, up to the
   session's ceiling. Below 30 fps it drops the auxiliary chroma stream and
   recomputes for one stream, with 5 fps as the floor; resolution is never
-  reduced. A move under 15% of the frame rate is not made, so the cadence
-  does not wander with every rate sample. During slow start the ladder moves
+  reduced. A move under 15% of the frame rate is not made, except the last
+  step up to the ceiling, so the cadence does not wander with every rate
+  sample. During slow start the ladder moves
   freely (the seed jump), so a LAN reaches full quality in under a second
   and a slow link lands on its rung at the first real measurement; after
   that, step-ups need 1.25x headroom and a hold that doubles on a flap. The

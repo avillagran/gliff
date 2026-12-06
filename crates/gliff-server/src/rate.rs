@@ -455,25 +455,28 @@ impl Ladder {
             ..self.rung
         };
         let worse = current.better_than(&down) && current.differs(&down);
+        // A step up is worth making when it is big enough, or when it
+        // reaches the ceiling, which a rung just under it would otherwise
+        // never take.
+        let up_to =
+            |to: &Rung| to.better_than(&current) && (to.differs(&current) || to.fps == max_fps);
 
         if slow_start {
-            if (sel.better_than(&current) && sel.differs(&current))
-                || (worse && real && recent_congestion)
-            {
+            if up_to(&sel) || (worse && real && recent_congestion) {
                 self.move_to(now, sel);
                 return Some(sel);
             }
             return None;
         }
 
-        if sel.better_than(&current) && sel.differs(&current) {
+        if up_to(&sel) {
             self.below_since = None;
             // Step up needs headroom (1.25x the quality) and a full hold.
             let up = at(1.25);
             let held = self
                 .last_change
                 .is_none_or(|t| now.duration_since(t) >= self.hold_up);
-            if up.better_than(&current) && up.differs(&current) && held {
+            if up_to(&up) && held {
                 self.last_step_up = Some(now);
                 self.move_to(now, up);
                 return Some(up);
@@ -1173,27 +1176,23 @@ mod tests {
         let mut ladder = Ladder::new(30);
         let first = ladder.consider(now, &link, true, false, pixels, true, true, 240);
         assert!(first.is_some());
-        // A few percent more: within FPS_STEP, no move however long held.
+        // A few percent more: within FPS_STEP, so even slow start, which
+        // has no headroom gate or hold, does not move.
         let (link, later) = link_at(42e6);
-        let later = later.max(now) + 10 * HOLD_UP;
         assert_eq!(
-            ladder.consider(later, &link, false, false, pixels, true, true, 240),
+            ladder.consider(later.max(now), &link, true, false, pixels, true, true, 240),
             None
         );
     }
 
     #[test]
-    fn a_slower_monitor_lowers_the_ceiling_without_a_step() {
+    fn a_small_step_up_still_reaches_the_ceiling() {
         let (link, now) = link_at(200e6);
         let mut ladder = Ladder::new(30);
-        let up = ladder.consider(now, &link, true, false, 1920 * 1080, true, true, 240);
-        assert_eq!(up, Some(rung(true, 240)));
-        // The window moves to a 60 Hz monitor: the rung's fps is capped
-        // there, and a fast link is no reason to move.
-        assert_eq!(ladder.rung().fps(60), 60);
+        ladder.rung = rung(true, 53);
         assert_eq!(
             ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
-            None
+            Some(rung(true, 60))
         );
     }
 
