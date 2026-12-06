@@ -184,7 +184,8 @@ Every crate with `unsafe` documents the safety requirements at each block.
   sample. During slow start the ladder moves
   freely (the seed jump), so a LAN reaches full quality in under a second
   and a slow link lands on its rung at the first real measurement; after
-  that, step-ups need 1.25x headroom and a hold that doubles on a flap. The
+  that, a step up waits for a hold that doubles on a flap, and restoring
+  the chroma stream also needs 1.25x headroom. The
   controller's ceiling counts the most streams the session has used, so
   after a drop to one stream the target can still grow to what restoring
   the second needs. An fps-only rung change reprograms the rate without an

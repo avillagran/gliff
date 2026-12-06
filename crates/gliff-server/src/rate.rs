@@ -471,8 +471,16 @@ impl Ladder {
 
         if up_to(&sel) {
             self.below_since = None;
-            // Step up needs headroom (1.25x the quality) and a full hold.
-            let up = at(1.25);
+            // Step up after a full hold, to the frame rate the link pays for.
+            // Restoring the chroma stream also needs 1.25x headroom; asking
+            // that of a frame-rate step would put the ceiling out of reach,
+            // since the controller's target, and so the measured rate, tops
+            // out at 0.1 bpp there.
+            let up = if sel.aux == current.aux {
+                sel
+            } else {
+                at(1.25)
+            };
             let held = self
                 .last_change
                 .is_none_or(|t| now.duration_since(t) >= self.hold_up);
@@ -1187,7 +1195,9 @@ mod tests {
 
     #[test]
     fn a_small_step_up_still_reaches_the_ceiling() {
-        let (link, now) = link_at(200e6);
+        // 24.4 Mbit/s is about what the controller's 1080p Dual420 ceiling
+        // delivers: no 1.25x headroom on top of it, yet it pays for 60 fps.
+        let (link, now) = link_at(24.4e6);
         let mut ladder = Ladder::new(30);
         ladder.rung = rung(true, 53);
         assert_eq!(
