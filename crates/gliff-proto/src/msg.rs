@@ -32,9 +32,13 @@ pub use crate::clipboard::{ClipboardFile, ClipboardItem, ClipboardMsg};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Optional feature advertised when the server honors
+/// [`ClientMsg::SetStreaming`] to pause and resume video capture/encoding.
+pub const FEATURE_STREAM_PAUSE: &str = "stream-pause";
+
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[];
+pub const FEATURES: &[&str] = &[FEATURE_STREAM_PAUSE];
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -298,6 +302,14 @@ pub enum ClientMsg {
     Pong {
         #[n(0)]
         t: u64,
+    },
+    /// Pause or resume video capture and encoding while keeping the session
+    /// (SSH, ping/pong, resize, and clipboard) alive. Sent only to servers
+    /// that advertise [`FEATURE_STREAM_PAUSE`].
+    #[n(17)]
+    SetStreaming {
+        #[n(0)]
+        paused: bool,
     },
 }
 
@@ -613,6 +625,8 @@ mod tests {
             ClientMsg::Keymap {
                 keymap: "xkb".into(),
             },
+            ClientMsg::SetStreaming { paused: true },
+            ClientMsg::SetStreaming { paused: false },
         ];
         for m in msgs {
             let bytes = minicbor::to_vec(&m).unwrap();

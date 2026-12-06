@@ -14,7 +14,7 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, FEATURE_STREAM_PAUSE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -309,6 +309,7 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    pub visible: bool,
 }
 
 impl Worker {
@@ -340,6 +341,7 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.visible,
                     )
                     .await
                 }
@@ -353,6 +355,7 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.visible,
                     )
                     .await
                 }
@@ -437,6 +440,7 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<R, W>(
     rd: R,
     wr: W,
@@ -445,6 +449,7 @@ async fn session<R, W>(
     status: StdSender<Status>,
     mut input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
+    initial_visible: bool,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -486,6 +491,7 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
+    let mut server_supports_pause = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -500,6 +506,7 @@ where
                     );
                 }
                 tracing::debug!(?features, "server features");
+                server_supports_pause = features.iter().any(|f| f == FEATURE_STREAM_PAUSE);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -588,6 +595,12 @@ where
     let (ui_gone_tx, mut ui_gone) = tokio::sync::oneshot::channel::<()>();
     // Display pixels per stream pixel the UI wants; the main loop applies it.
     let (zoom_tx, mut zoom_rx) = unbounded_channel::<u32>();
+    // Visibility changes (tab active + window not suspended) from the UI.
+    let (vis_tx, mut vis_rx) = unbounded_channel::<bool>();
+    let mut visible = initial_visible;
+    if server_supports_pause && !visible {
+        let _ = out_tx.send((ClientMsg::SetStreaming { paused: true }, Bytes::new()));
+    }
     {
         let out_tx = out_tx.clone();
         let clipboard = clipboard.clone();
@@ -609,6 +622,10 @@ where
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
+                            continue;
+                        }
+                        Some(ToWorker::SetVisible(v)) => {
+                            let _ = vis_tx.send(v);
                             continue;
                         }
                         Some(other) => {
@@ -655,6 +672,24 @@ where
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
             _ = &mut ui_gone => return Ok(()),
+            Some(v) = vis_rx.recv() => {
+                if v == visible {
+                    continue;
+                }
+                visible = v;
+                if !visible {
+                    undelivered = None;
+                }
+                if server_supports_pause {
+                    let _ = out_tx.send((
+                        ClientMsg::SetStreaming { paused: !visible },
+                        Bytes::new(),
+                    ));
+                } else if visible {
+                    let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                }
+                continue;
+            }
             Some(z) = zoom_rx.recv() => {
                 if !zoom.want(z) {
                     continue;
@@ -706,8 +741,9 @@ where
                 return Ok(());
             }
             _ = tokio::time::sleep_until(drain_at),
-                if undelivered.is_some()
-                    || matches!(&decoder, VideoDecoder::Cpu(d) if d.has_pending()) =>
+                if visible
+                    && (undelivered.is_some()
+                        || matches!(&decoder, VideoDecoder::Cpu(d) if d.has_pending())) =>
             {
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 let picture = match undelivered.take() {
@@ -769,6 +805,43 @@ where
                 bytes_since += (data_len + aux_len) as u64;
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 in_decoder.push_back(cfg.geometry());
+                if !visible {
+                    // Tab or window is hidden: keep the decoder DPB in sync for
+                    // older servers that do not pause, without spending CPU on
+                    // colour conversion or uploading textures to GTK.
+                    let discard_res = match &mut decoder {
+                        VideoDecoder::Gpu(d) => d
+                            .decode(&main, &aux)
+                            .map(|f| {
+                                drop(f);
+                                true
+                            })
+                            .map_err(anyhow::Error::from),
+                        VideoDecoder::Cpu(d) => {
+                            d.decode_discard(&main, &aux).map_err(anyhow::Error::from)
+                        }
+                    };
+                    let _ = out_tx.send((
+                        ClientMsg::FrameAck {
+                            frame_id,
+                            decoded_at_ms: now_ms(),
+                        },
+                        Bytes::new(),
+                    ));
+                    match discard_res {
+                        Ok(ready) => {
+                            if ready {
+                                in_decoder.pop_front();
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "hidden decode error; requesting keyframe");
+                            in_decoder.clear();
+                            let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                        }
+                    }
+                    continue;
+                }
                 let t0 = std::time::Instant::now();
                 let decoded = match &mut decoder {
                     VideoDecoder::Gpu(d) => {
@@ -1337,6 +1410,7 @@ mod session_tests {
                 status_tx,
                 input_rx,
                 keymap_rx,
+                true,
             ));
             let server = server(FakeServer {
                 rd: Framed::new(srd),
@@ -1565,6 +1639,56 @@ mod session_tests {
             assert_eq!(notices.len(), 1);
             let latest = notices[0].take().expect("the latest shape");
             assert_eq!((latest.width, latest.argb.len()), (24, 24 * 8 * 4));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn visibility_toggles_send_set_streaming_when_supported() {
+        with_session(|mut server| async move {
+            server.handshake(config((64, 64), (64, 64))).await;
+            server
+                .statuses_until(|s| matches!(s, Status::Connected { .. }))
+                .await;
+            server.input.send(ToWorker::SetVisible(false)).unwrap();
+            server
+                .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
+                .await;
+            server.input.send(ToWorker::SetVisible(true)).unwrap();
+            server
+                .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
+                .await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn visibility_resume_requests_keyframe_on_older_server() {
+        with_session(|mut server| async move {
+            let _hello: ClientMsg = server.rd.read_msg().await.unwrap();
+            let ack = ServerMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                session: gliff_proto::SessionInfo {
+                    headless: false,
+                    output: "DP-1".into(),
+                },
+                outputs: vec![],
+                features: vec![],
+            };
+            server.wr.write_msg(&ack).await.unwrap();
+            server
+                .wr
+                .write_msg(&config((64, 64), (64, 64)))
+                .await
+                .unwrap();
+            server
+                .statuses_until(|s| matches!(s, Status::Connected { .. }))
+                .await;
+            server.input.send(ToWorker::SetVisible(false)).unwrap();
+            server.input.send(ToWorker::SetVisible(true)).unwrap();
+            server
+                .expect(|m| matches!(m, ClientMsg::RequestKeyframe))
+                .await;
         })
         .unwrap();
     }
