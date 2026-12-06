@@ -22,8 +22,8 @@ use tokio::net::unix::pipe;
 use tokio::sync::OnceCell;
 
 use gliff_proto::clipboard::{
-    file_list_body, forwardable_mimes, is_file_mime, is_sensitive, local_mimes_for_offer,
-    parse_uri_list, resolve_mime, MAX_ITEM,
+    file_list_body, forwardable_mimes, is_file_mime, local_mimes_for_offer, parse_uri_list,
+    resolve_mime, MAX_ITEM,
 };
 use gliff_proto::{ClipboardFile, ClipboardItem, ClipboardMsg};
 use gliff_transport::clipboard::files::{
@@ -169,12 +169,6 @@ impl Bridge {
     fn on_selection(&self, mime_types: Vec<String>) {
         let gen = self.selection_gen.get() + 1;
         self.selection_gen.set(gen);
-        // A secret is offered as nothing, and nothing of it can be read.
-        let mime_types = if is_sensitive(&mime_types) {
-            Vec::new()
-        } else {
-            mime_types
-        };
         {
             let mut local = self.local.borrow_mut();
             local.serial = gen as u32;
@@ -306,50 +300,5 @@ async fn local_files_from_pipe(fd: OwnedFd) -> LocalFiles {
             LocalFiles::default()
         }
         Err(_) => LocalFiles::default(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gliff_proto::clipboard::PASSWORD_HINT_MIME;
-    use gliff_transport::clipboard::{outbound_channel, Side};
-
-    #[test]
-    fn password_hint_mime_matches_hypr_input() {
-        assert_eq!(PASSWORD_HINT_MIME, hypr_input::PASSWORD_HINT_MIME);
-    }
-
-    #[test]
-    fn sensitive_selection_is_offered_as_empty_and_not_readable() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            let (out_tx, mut out_rx) = outbound_channel();
-            let bridge = Bridge::new(
-                Transfers::new(out_tx, Side::Server),
-                Jobs::new(|_, _| {}),
-                None,
-            );
-            bridge.on_compositor_event(ClipboardEvent::Selection {
-                mime_types: vec!["text/plain;charset=utf-8".into(), PASSWORD_HINT_MIME.into()],
-            });
-            let (msg, _) = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                msg,
-                ClipboardMsg::Offer {
-                    serial: 1,
-                    mime_types: Vec::new(),
-                    files: Vec::new(),
-                }
-            );
-            assert!(bridge.local.borrow().mime_types.is_empty());
-        });
     }
 }

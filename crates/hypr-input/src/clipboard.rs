@@ -38,9 +38,9 @@ use hypr_wl::{LoopState, Outputs, Seat, Target};
 /// copy of the remote's item is not reported as new either.
 pub const OWN_SOURCE_MIME: &str = "application/x-hypr-input-source";
 
-/// Set by password managers on a secret; [`Clipboard::receive`] refuses any
-/// selection carrying it so a request racing a selection change cannot read it.
-pub const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
+/// Set by password managers on a secret; [`Clipboard::receive`] never reads a
+/// selection carrying it.
+const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
 
 #[derive(Debug)]
 pub enum ClipboardEvent {

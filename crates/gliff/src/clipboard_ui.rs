@@ -20,8 +20,8 @@ use tokio::sync::mpsc::{Sender, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
 use gliff_proto::clipboard::{
-    forwardable_mimes, is_file_mime, is_sensitive, local_mimes_for_offer, offers_files,
-    parse_uri_list, resolve_mime, CHUNK,
+    forwardable_mimes, is_file_mime, local_mimes_for_offer, offers_files, parse_uri_list,
+    resolve_mime, CHUNK,
 };
 use gliff_proto::ClipboardFile;
 use gliff_transport::clipboard::files::{list_files, LocalFiles};
@@ -38,6 +38,10 @@ fn clipboard() -> Option<gdk::Clipboard> {
         return None;
     }
     gdk::Display::default().map(|d| d.clipboard())
+}
+
+fn sensitive_selection(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| m == "x-kde-passwordManagerHint")
 }
 
 fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
@@ -144,7 +148,7 @@ impl LocalSelection {
             .collect();
         let cb = cb.clone();
         glib::MainContext::default().spawn_local(async move {
-            let sensitive = is_sensitive(&mimes);
+            let sensitive = sensitive_selection(&mimes);
             let files = if !sensitive && offers_files(&mimes) {
                 local_files(&cb, &mimes).await
             } else {
@@ -264,7 +268,7 @@ pub fn read_local(
             .iter()
             .map(|m| m.to_string())
             .collect();
-        if is_sensitive(&available) {
+        if sensitive_selection(&available) {
             let _ = reply
                 .send(Err(std::io::Error::other(
                     "clipboard selection is marked sensitive",

@@ -50,8 +50,6 @@ pub const TEXT_MIMES: &[&str] = &[
 pub const URI_LIST_MIME: &str = "text/uri-list";
 pub const GNOME_FILES_MIME: &str = "x-special/gnome-copied-files";
 pub const FILE_MIMES: &[&str] = &[URI_LIST_MIME, GNOME_FILES_MIME];
-/// Set by password managers on a secret; such a selection is never offered.
-pub const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
 
 /// X11 selection atoms that name no data; some apps still advertise them.
 const NON_DATA_TARGETS: &[&str] = &[
@@ -145,11 +143,6 @@ pub fn forwardable_mimes(offered: &[String]) -> Vec<String> {
         out.splice(0..0, TEXT_MIMES.iter().map(|m| m.to_string()));
     }
     out
-}
-
-/// Whether a selection offering `mimes` is marked as a secret.
-pub fn is_sensitive(mimes: &[String]) -> bool {
-    mimes.iter().any(|m| m == PASSWORD_HINT_MIME)
 }
 
 pub fn is_text_mime(mime: &str) -> bool {
@@ -469,12 +462,6 @@ mod tests {
         expected.extend(strs(&["image/png", "text/html"]));
         assert_eq!(got, expected);
         assert!(forwardable_mimes(&strs(&["TIMESTAMP", "text/uri-list"])).is_empty());
-    }
-
-    #[test]
-    fn a_password_manager_hint_marks_a_selection_sensitive() {
-        assert!(is_sensitive(&strs(&["text/plain", PASSWORD_HINT_MIME])));
-        assert!(!is_sensitive(&strs(&["text/plain"])));
     }
 
     #[test]
