@@ -471,15 +471,18 @@ impl Ladder {
 
         if up_to(&sel) {
             self.below_since = None;
-            // Step up after a full hold, to the frame rate the link pays for.
+            // Step up after a full hold, to the rung the link pays for.
             // Restoring the chroma stream also needs 1.25x headroom; asking
             // that of a frame-rate step would put the ceiling out of reach,
             // since the controller's target, and so the measured rate, tops
             // out at 0.1 bpp there.
-            let up = if sel.aux == current.aux {
+            let up = if !sel.aux || current.aux || at(1.25).aux {
                 sel
             } else {
-                at(1.25)
+                Rung {
+                    aux: false,
+                    ..Self::select(rate, pixels, false, can_drop_aux, max_fps, QUALITY_BPP)
+                }
             };
             let held = self
                 .last_change
@@ -496,6 +499,7 @@ impl Ladder {
                 // the link gets probed upward again.
                 if self
                     .last_step_up
+                    .take()
                     .is_some_and(|t| now.duration_since(t) <= 2 * self.hold_up)
                 {
                     self.hold_up = (2 * self.hold_up).min(MAX_HOLD_UP);
@@ -1190,6 +1194,20 @@ mod tests {
         assert_eq!(
             ladder.consider(later.max(now), &link, true, false, pixels, true, true, 240),
             None
+        );
+    }
+
+    #[test]
+    fn single420_steps_up_at_full_quality_when_dual420_lacks_headroom() {
+        // 12 Mbit/s pays for Dual420 at 30 fps, but not with the headroom
+        // restoring it needs: the step stays Single420, at the frame rate
+        // the link pays for rather than the headroom's.
+        let (link, now) = link_at(12e6);
+        let mut ladder = Ladder::new(30);
+        ladder.rung = rung(false, 40);
+        assert_eq!(
+            ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
+            Some(rung(false, 60))
         );
     }
 
