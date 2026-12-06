@@ -66,6 +66,15 @@ pub enum TransferError {
     Io(#[from] io::Error),
 }
 
+impl TransferError {
+    /// Whether the pasting application closed its end (for example a clipboard
+    /// watcher that timed out) rather than the transfer failing. That needs no
+    /// error notification.
+    pub fn is_abandoned(&self) -> bool {
+        matches!(self, TransferError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe)
+    }
+}
+
 /// Destination of a fetched item.
 pub trait ChunkSink {
     fn write(&mut self, chunk: Bytes) -> impl std::future::Future<Output = io::Result<()>>;
@@ -752,6 +761,52 @@ mod tests {
                 .await;
             assert!(matches!(r, Err(TransferError::Aborted)), "{r:?}");
             assert!(a.inner.borrow().incoming.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_paste_aborted_after_data_fails() {
+        run(async {
+            tokio::time::pause();
+            let (a, b, _ae, be) = pair();
+            let reports = Rc::new(RefCell::new(Vec::new()));
+            let r = reports.clone();
+            let jobs = progress::Jobs::new(move |_, p| r.borrow_mut().push(p.state));
+            let a2 = a.clone();
+            jobs.run("x".into(), None, |meter| async move {
+                let sink = meter.wrap(MemorySink::default());
+                a2.fetch(ClipboardItem::Mime("x".into()), 0, sink, None)
+                    .await
+                    .map(|_| ())
+            });
+            // The source hands over one chunk and then stays open.
+            let (tx, source) = mpsc::channel::<io::Result<Bytes>>(1);
+            tx.send(Ok(Bytes::from(vec![1u8; CHUNK]))).await.unwrap();
+            let id = loop {
+                if let Some(Event::Request { id, .. }) = be.borrow_mut().pop() {
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            };
+            b.serve(id, source);
+            while a
+                .inner
+                .borrow()
+                .incoming
+                .get(&id)
+                .is_none_or(|i| i.assembler.received == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+            // The offer is revoked mid-paste, so the paste is truncated.
+            b.abort_serving();
+            tokio::time::sleep(progress::QUIET / 2).await;
+            let got = reports.borrow();
+            assert!(
+                matches!(got.as_slice(), [progress::State::Failed(_)]),
+                "{got:?}"
+            );
+            drop(tx);
         });
     }
 

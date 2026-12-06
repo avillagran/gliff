@@ -38,7 +38,10 @@ pub const FEATURE_STREAM_PAUSE: &str = "stream-pause";
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_STREAM_PAUSE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_STREAM_PAUSE];
+
+/// The client sends `ClientMsg::Locks`.
+pub const FEATURE_LOCK_STATE: &str = "lock-state";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -303,10 +306,21 @@ pub enum ClientMsg {
         #[n(0)]
         t: u64,
     },
+    /// The client's Caps Lock and Num Lock, sent whenever its keyboard
+    /// starts going to this session: the remote's virtual keyboard starts
+    /// with no locks, and a lock toggled while the keyboard was elsewhere
+    /// never reached it. Only to a server that lists [`FEATURE_LOCK_STATE`].
+    #[n(17)]
+    Locks {
+        #[n(0)]
+        caps: bool,
+        #[n(1)]
+        num: bool,
+    },
     /// Pause or resume video capture and encoding while keeping the session
     /// (SSH, ping/pong, resize, and clipboard) alive. Sent only to servers
     /// that advertise [`FEATURE_STREAM_PAUSE`].
-    #[n(17)]
+    #[n(18)]
     SetStreaming {
         #[n(0)]
         paused: bool,
@@ -624,6 +638,10 @@ mod tests {
             },
             ClientMsg::Keymap {
                 keymap: "xkb".into(),
+            },
+            ClientMsg::Locks {
+                caps: false,
+                num: true,
             },
             ClientMsg::SetStreaming { paused: true },
             ClientMsg::SetStreaming { paused: false },
