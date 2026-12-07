@@ -32,6 +32,17 @@ use crate::clipboard::ToWorker;
 /// Longest `text/uri-list` we read to build an offer.
 const URI_LIST_MAX: usize = 1024 * 1024;
 
+/// Private MIME type advertised alongside every remote offer so another Gliff
+/// process on the same desktop recognizes that the OS clipboard already holds
+/// a Gliff remote offer and never echoes or synchronously reads it back
+/// (which deadlocks macOS `pasteboardd` across two Gliff instances).
+const REMOTE_OFFER_MARKER: &str = "application/x-gliff-remote";
+
+/// Cap how long a lazy remote clipboard fetch may stall an OS pasteboard
+/// promise callback (especially on macOS where `pasteboardd` blocks inside
+/// `provideDataForType:`).
+const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn clipboard() -> Option<gdk::Clipboard> {
     // Unit tests drive the offer routing without a display.
     if !gtk::is_initialized_main_thread() {
@@ -46,6 +57,7 @@ pub(crate) fn sensitive_selection(mimes: &[String]) -> bool {
 
 fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
     cb.content().is_some_and(|p| p.is::<RemoteProvider>())
+        || cb.formats().contain_mime_type(REMOTE_OFFER_MARKER)
 }
 
 type Senders = Rc<dyn Fn() -> Vec<UnboundedSender<ToWorker>>>;
@@ -381,7 +393,8 @@ mod imp {
     impl ContentProviderImpl for RemoteProvider {
         fn formats(&self) -> gdk::ContentFormats {
             let mimes = self.mime_types.borrow();
-            let refs: Vec<&str> = mimes.iter().map(String::as_str).collect();
+            let mut refs: Vec<&str> = mimes.iter().map(String::as_str).collect();
+            refs.push(REMOTE_OFFER_MARKER);
             gdk::ContentFormats::new(&refs)
         }
 
@@ -396,12 +409,15 @@ mod imp {
             let mime_type = mime_type.to_string();
             let stream = stream.clone();
             Box::pin(async move {
+                if mime_type == REMOTE_OFFER_MARKER {
+                    return Ok(());
+                }
                 let failed = |m: String| glib::Error::new(gio::IOErrorEnum::Failed, &m);
                 let tx = tx
                     .and_then(|w| w.upgrade())
                     .ok_or_else(|| failed("not connected".into()))?;
                 let (sink, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
-                let (result_tx, result_rx) = oneshot::channel();
+                let (result_tx, mut result_rx) = oneshot::channel();
                 tx.send(ToWorker::Fetch {
                     mime_type,
                     serial,
@@ -409,16 +425,50 @@ mod imp {
                     result: result_tx,
                 })
                 .map_err(|_| failed("worker gone".into()))?;
-                while let Some(chunk) = rx.recv().await {
-                    stream
-                        .write_all_future(chunk, io_priority)
-                        .await
-                        .map_err(|(_, e)| e)?;
+
+                let (timeout_tx, mut timeout_rx) = oneshot::channel::<()>();
+                glib::timeout_add_local_once(REMOTE_FETCH_TIMEOUT, move || {
+                    let _ = timeout_tx.send(());
+                });
+
+                loop {
+                    let next = std::future::poll_fn(|cx| {
+                        if let std::task::Poll::Ready(item) = rx.poll_recv(cx) {
+                            return std::task::Poll::Ready(Ok(item));
+                        }
+                        if Pin::new(&mut timeout_rx).poll(cx).is_ready() {
+                            return std::task::Poll::Ready(Err(()));
+                        }
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                    match next {
+                        Ok(Some(chunk)) => {
+                            stream
+                                .write_all_future(chunk, io_priority)
+                                .await
+                                .map_err(|(_, e)| e)?;
+                        }
+                        Ok(None) => break,
+                        Err(()) => return Err(failed("clipboard fetch timed out".into())),
+                    }
                 }
-                match result_rx.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(failed(e)),
-                    Err(_) => Err(failed("transfer dropped".into())),
+
+                let done = std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(res) = Pin::new(&mut result_rx).poll(cx) {
+                        return std::task::Poll::Ready(Ok(res));
+                    }
+                    if Pin::new(&mut timeout_rx).poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Err(()));
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+                match done {
+                    Ok(Ok(Ok(()))) => Ok(()),
+                    Ok(Ok(Err(e))) => Err(failed(e)),
+                    Ok(Err(_)) => Err(failed("transfer dropped".into())),
+                    Err(()) => Err(failed("clipboard fetch timed out".into())),
                 }
             })
         }
