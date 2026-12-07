@@ -1,6 +1,6 @@
-//! The client's network and decode worker: connect (TCP or ssh), run the
-//! protocol, decode the streams, and hand finished display frames to the GTK
-//! thread. Input commands flow the other way.
+//! The client's network and decode worker: connect (TCP, ssh, stdio, or RDP/RustDesk/VNC
+//! through `gliff_foreign`), run the protocol, decode the streams, and hand finished display
+//! frames to the GTK thread. Input commands flow the other way.
 //!
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
@@ -53,6 +53,7 @@ const MAX_CURSOR: u32 = 1024;
 /// never paints a frame with another configuration's view or scale (frames
 /// and statuses travel on separate channels).
 pub struct Picture {
+    pub rustdesk_display: Option<i32>,
     pub frame: Frame,
     /// Stream size in physical pixels.
     pub stream: (u32, u32),
@@ -66,6 +67,13 @@ pub struct Picture {
 /// is deliberately absent: it travels with each `Picture`, so the UI never
 /// maps clicks against a configuration whose frame is not on screen yet.
 pub enum Status {
+    RustDeskAudioPermission(bool),
+    RustDeskAudioError(String),
+    RustDeskDisplays {
+        displays: Vec<gliff_foreign::RemoteDisplay>,
+        active: i32,
+        switch_failed: bool,
+    },
     Connected {
         /// "server tier→client tier", e.g. "GPU→CPU".
         video: String,
@@ -109,10 +117,23 @@ pub enum Status {
     },
     Askpass(AskpassPrompt),
     AuthenticationCancelled,
+    /// SSH rejected the connection because the remote host key in `known_hosts` changed.
+    HostKeyChanged {
+        host: String,
+        details: String,
+    },
     Error(String),
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
     Incompatible(String),
+    /// ssh worked but the remote has no `gliff-server`, so retrying cannot
+    /// help until gliff is installed there.
+    ServerMissing,
+    /// An RDP or RustDesk machine refused the login: ask for it again.
+    AuthFailed(String),
+    /// An RDP machine showed a certificate no authority vouches for, for
+    /// the first time: its fingerprint, to keep.
+    NewCertificate(String),
     Closed,
 }
 
@@ -123,6 +144,21 @@ struct Incompatible(String);
 #[derive(Debug, thiserror::Error)]
 #[error("authentication cancelled")]
 struct AuthenticationCancelled;
+
+#[derive(Debug, thiserror::Error)]
+#[error("host key changed for {host}: {details}")]
+struct HostKeyChanged {
+    host: String,
+    details: String,
+}
+
+/// The remote shell could not find the server binary.
+#[derive(Debug, thiserror::Error)]
+#[error("gliff-server is not installed on the remote machine")]
+struct ServerMissing;
+
+/// The exit status a POSIX shell gives a command it cannot find.
+const COMMAND_NOT_FOUND: i32 = 127;
 
 /// A remote cursor image: `argb` holds `width` x `height` BGRA pixels.
 pub struct CursorShape {
@@ -306,6 +342,54 @@ impl Zoom {
 pub enum Endpoint {
     Tcp(String),
     Ssh(SshTarget),
+    /// The protocol on this process's stdin and stdout (`--stdio`), named
+    /// after the machine at the other end.
+    Stdio(String),
+    /// A machine that runs RDP or RustDesk, by the name it is listed under.
+    Foreign {
+        name: String,
+        target: gliff_foreign::Target,
+    },
+}
+
+impl Endpoint {
+    /// Whether the machine is kept in the config, to reopen: those reached
+    /// by name, not a dev `--connect` address or a `--stdio` peer.
+    pub fn is_listed(&self) -> bool {
+        matches!(self, Endpoint::Ssh(_) | Endpoint::Foreign { .. })
+    }
+}
+
+/// What a foreign session logs in with.
+#[derive(Clone, Debug)]
+pub struct Login {
+    pub credentials: gliff_foreign::Credentials,
+    pub known_certificate: Option<String>,
+    /// The window's size in pixels, for an RDP screen to match.
+    pub size: (u16, u16),
+}
+
+/// The protocol's half of stdout, kept by [`take_stdio`] until the one
+/// --stdio session takes it.
+#[cfg(unix)]
+static STDIO_OUT: Mutex<Option<std::os::fd::OwnedFd>> = Mutex::new(None);
+
+/// Keep stdout for the protocol and point fd 1 at stderr, so nothing that
+/// prints (GTK, a driver) can write into the stream.
+pub fn take_stdio() -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    anyhow::ensure!(
+        !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal(),
+        "--stdio carries the protocol on stdin and stdout, which are a terminal"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let out = std::io::stdout().as_fd().try_clone_to_owned()?;
+        rustix::stdio::dup2_stdout(std::io::stderr().as_fd())?;
+        *STDIO_OUT.lock().unwrap() = Some(out);
+    }
+    Ok(())
 }
 
 /// A decoded frame for the GTK thread: a dmabuf from the GPU tier, or plain
@@ -325,6 +409,8 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    /// For a foreign endpoint, what to log in with.
+    pub login: Option<Login>,
 }
 
 impl Worker {
@@ -342,6 +428,30 @@ impl Worker {
         };
         let local = tokio::task::LocalSet::new();
         let status = self.status.clone();
+        if let Endpoint::Foreign { target, .. } = &self.endpoint {
+            let Some(login) = self.login.clone() else {
+                let _ = status.send(Status::AuthFailed("no password given".into()));
+                return;
+            };
+            let target = target.clone();
+            let foreign_status = status.clone();
+            let ended = local.block_on(&rt, async move {
+                tokio::select! {
+                    biased;
+                    _ = shutdown => Ok(()),
+                    res = foreign_session(target, login, self.frames, foreign_status, self.input) => res,
+                }
+            });
+            let _ = status.send(match ended {
+                Ok(()) => Status::Closed,
+                Err(gliff_foreign::Error::Auth(why)) => Status::AuthFailed(why),
+                Err(e @ gliff_foreign::Error::CertificateChanged { .. }) => {
+                    Status::Incompatible(e.to_string())
+                }
+                Err(gliff_foreign::Error::Other(e)) => Status::Error(format!("{e:#}")),
+            });
+            return;
+        }
         local.block_on(&rt, async move {
             let result = tokio::select! {
                 biased;
@@ -353,9 +463,15 @@ impl Worker {
             let _ = status.send(match result {
                 Ok(()) => Status::Closed,
                 Err(e) if e.is::<AuthenticationCancelled>() => Status::AuthenticationCancelled,
-                Err(e) => match e.downcast::<Incompatible>() {
-                    Ok(Incompatible(message)) => Status::Incompatible(message),
-                    Err(e) => Status::Error(e.to_string()),
+                Err(e) if e.is::<ServerMissing>() => Status::ServerMissing,
+                Err(e) => match e.downcast::<HostKeyChanged>() {
+                    Ok(HostKeyChanged { host, details }) => {
+                        Status::HostKeyChanged { host, details }
+                    }
+                    Err(e) => match e.downcast::<Incompatible>() {
+                        Ok(Incompatible(message)) => Status::Incompatible(message),
+                        Err(e) => Status::Error(e.to_string()),
+                    },
                 },
             });
         });
@@ -363,6 +479,7 @@ impl Worker {
 
     async fn connect(mut self) -> anyhow::Result<()> {
         match self.endpoint {
+            Endpoint::Foreign { .. } => unreachable!("handled above"),
             Endpoint::Tcp(ref addr) => {
                 let stream = tokio::net::TcpStream::connect(addr).await?;
                 stream.set_nodelay(true)?;
@@ -375,18 +492,56 @@ impl Worker {
                     self.status,
                     self.input,
                     self.keymap,
+                    None,
+                )
+                .await
+            }
+            Endpoint::Stdio(_) => {
+                #[cfg(unix)]
+                let wr = {
+                    let out = STDIO_OUT
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .context("the --stdio stream was already used")?;
+                    tokio::fs::File::from_std(std::fs::File::from(out))
+                };
+                #[cfg(not(unix))]
+                let wr = tokio::io::stdout();
+                session(
+                    tokio::io::stdin(),
+                    wr,
+                    self.video,
+                    self.frames,
+                    self.status,
+                    self.input,
+                    self.keymap,
+                    None,
                 )
                 .await
             }
             Endpoint::Ssh(ref mut target) => {
                 let status = self.status.clone();
-                let broker = askpass::start_broker(target.host.clone(), move |prompt| {
-                    let _ = status.send(Status::Askpass(prompt));
-                })
+                let pending_save =
+                    std::sync::Arc::new(std::sync::Mutex::new(None::<askpass::PendingSave>));
+                let broker = askpass::start_broker(
+                    target.host.clone(),
+                    pending_save.clone(),
+                    move |prompt| {
+                        let _ = status.send(Status::Askpass(prompt));
+                    },
+                )
                 .await
                 .context("cannot start SSH authentication helper")?;
                 target.askpass = Some(broker.config());
-                let ssh = spawn_ssh(target)?;
+                let ssh_target_for_save = target.clone();
+                let mut ssh = spawn_ssh(target)?;
+                let stderr_tail = ssh.stderr_tail();
+                let on_connected: Option<Box<dyn FnOnce()>> = Some(Box::new(move || {
+                    if let Some(save) = pending_save.lock().ok().and_then(|mut g| g.take()) {
+                        askpass::persist_in_background(ssh_target_for_save, save);
+                    }
+                }));
                 let result = tokio::select! {
                     _ = broker.wait_for_cancel() => Err(AuthenticationCancelled.into()),
                     result = session(
@@ -397,6 +552,7 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        on_connected,
                     ) => result,
                 };
                 // SSH can exit as soon as the helper returns, before the
@@ -404,10 +560,284 @@ impl Worker {
                 if broker.cancelled() {
                     return Err(AuthenticationCancelled.into());
                 }
+                if result.is_err() {
+                    let exited =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), ssh.child.wait())
+                            .await;
+                    let tail = stderr_tail.lock().map(|g| g.join("\n")).unwrap_or_default();
+                    if tail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+                        || tail.contains("Host key verification failed")
+                    {
+                        return Err(HostKeyChanged {
+                            host: target.host.clone(),
+                            details: tail,
+                        }
+                        .into());
+                    }
+                    if let Ok(Ok(status)) = exited {
+                        if status.code() == Some(COMMAND_NOT_FOUND) {
+                            return Err(ServerMissing.into());
+                        }
+                    }
+                }
                 result
             }
         }
     }
+}
+
+/// Show and drive an RDP or RustDesk machine: its pictures arrive whole,
+/// in BGRX, and go to the window as CPU frames; the window's input goes to
+/// it as gliff messages.
+async fn foreign_session(
+    target: gliff_foreign::Target,
+    login: Login,
+    frames: SyncSender<Picture>,
+    status: StdSender<Status>,
+    mut input: UnboundedReceiver<ToWorker>,
+) -> Result<(), gliff_foreign::Error> {
+    use gliff_foreign::{Event, Purpose, RustDeskAudio, RustDeskCommand};
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::TrySendError;
+    use std::time::{Duration, Instant};
+
+    let zoom = Rc::new(Cell::new(1u32));
+    let (tx, mut rx) = unbounded_channel::<ClientMsg>();
+    let (commands, mut command_rx) = unbounded_channel();
+    let forward = {
+        let zoom = zoom.clone();
+        let commands = commands.clone();
+        async move {
+            while let Some(msg) = input.recv().await {
+                match msg {
+                    ToWorker::Send(m) => {
+                        let _ = tx.send(m);
+                    }
+                    ToWorker::Zoom(z) => zoom.set(z),
+                    ToWorker::SelectRustDeskDisplay(index) => {
+                        let _ = commands.send(RustDeskCommand::Display(index));
+                    }
+                    ToWorker::SetRustDeskAudio(enabled) => {
+                        let _ = commands.send(RustDeskCommand::Audio(enabled));
+                    }
+                    // The clipboard is not shared with these machines.
+                    _ => {}
+                }
+            }
+            // Dropping `tx` ends the session.
+        }
+    };
+    let pool = gliff_sw::PixelPool::default();
+    let cursor = LatestCursor::default();
+    let mut video = String::from("RDP");
+    let mut counted = (Instant::now(), 0u32);
+    let mut active_display = None;
+    let pending_picture = RefCell::new(None);
+    let playback = RefCell::new(None::<crate::rustdesk_audio::Playback>);
+    let frame_waiting = tokio::sync::Notify::new();
+    let send_picture = |picture| {
+        let deferred = match frames.try_send(picture) {
+            Err(TrySendError::Full(picture)) => Some(picture),
+            _ => None,
+        };
+        *pending_picture.borrow_mut() = deferred;
+        if pending_picture.borrow().is_some() {
+            frame_waiting.notify_one();
+        }
+    };
+    let mut events = |e: Event| match e {
+        Event::RustDeskAudio(event) => match event {
+            RustDeskAudio::Permission(allowed) => {
+                if !allowed {
+                    playback.take();
+                }
+                let _ = status.send(Status::RustDeskAudioPermission(allowed));
+            }
+            RustDeskAudio::Format {
+                sample_rate,
+                channels,
+            } => {
+                if playback.borrow().as_ref().map(|player| player.format)
+                    != Some((sample_rate, channels))
+                {
+                    playback.take();
+                    let failed = {
+                        let commands = commands.clone();
+                        let status = status.clone();
+                        move |why| {
+                            let _ = commands.send(RustDeskCommand::Audio(false));
+                            let _ = status.send(Status::RustDeskAudioError(why));
+                        }
+                    };
+                    match crate::rustdesk_audio::Playback::start(
+                        &target.host,
+                        sample_rate,
+                        channels,
+                        failed.clone(),
+                    ) {
+                        Ok(player) => *playback.borrow_mut() = Some(player),
+                        Err(error) => failed(error.to_string()),
+                    }
+                }
+            }
+            RustDeskAudio::Packet(bytes) => {
+                if let Some(player) = playback.borrow().as_ref() {
+                    player.packet(bytes);
+                }
+            }
+            RustDeskAudio::Stop => {
+                playback.take();
+            }
+        },
+        Event::RustDeskDisplays {
+            displays,
+            active,
+            switch_failed,
+        } => {
+            active_display = Some(active);
+            let _ = status.send(Status::RustDeskDisplays {
+                displays,
+                active,
+                switch_failed,
+            });
+        }
+        Event::Connected {
+            width,
+            height,
+            video: label,
+        } => {
+            video = label;
+            let _ = status.send(Status::Connected {
+                video: video.clone(),
+                view_width: width,
+                view_height: height,
+                fps_cap: 0,
+                headless: false,
+            });
+        }
+        Event::Resized { width, height } => {
+            let _ = status.send(Status::Connected {
+                video: video.clone(),
+                view_width: width,
+                view_height: height,
+                fps_cap: 0,
+                headless: false,
+            });
+        }
+        Event::Frame {
+            width,
+            height,
+            bgrx,
+        } => {
+            let frame = gliff_sw::BgraFrame {
+                width,
+                height,
+                pixels: bgrx,
+            }
+            .zoomed(clamp_zoom(zoom.get(), (width, height)), &pool);
+            // The first picture after a switch may be the only one the peer
+            // sends until its desktop changes. Keep it if the queue is full.
+            send_picture(Picture {
+                rustdesk_display: active_display,
+                frame: Frame::Bgra(frame),
+                stream: (width, height),
+                view: (width, height),
+                scale_milli: 1000,
+            });
+            counted.1 += 1;
+            let elapsed = counted.0.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let _ = status.send(Status::Stats {
+                    fps: counted.1 as f32 / elapsed.as_secs_f32(),
+                    mbit: 0.0,
+                    decode_ms: 0.0,
+                    video: video.clone(),
+                });
+                counted = (Instant::now(), 0);
+            }
+        }
+        Event::Cursor(c) => offer_cursor(
+            &cursor,
+            CursorShape {
+                width: c.width,
+                height: c.height,
+                hot_x: c.hot_x as i32,
+                hot_y: c.hot_y as i32,
+                argb: c.argb,
+            },
+            &status,
+        ),
+        // A shape with nothing visible: the window shows its own pointer.
+        Event::CursorHidden => offer_cursor(
+            &cursor,
+            CursorShape {
+                width: 1,
+                height: 1,
+                hot_x: 0,
+                hot_y: 0,
+                argb: vec![0; 4],
+            },
+            &status,
+        ),
+        Event::NewCertificate(fp) => {
+            let _ = status.send(Status::NewCertificate(fp));
+        }
+    };
+    let purpose = Purpose::View {
+        width: login.size.0,
+        height: login.size.1,
+    };
+    let run = async {
+        if target.kind == gliff_foreign::Kind::RustDesk {
+            gliff_foreign::view_rustdesk(
+                &target,
+                &login.credentials,
+                purpose,
+                &mut rx,
+                &mut command_rx,
+                &mut events,
+            )
+            .await
+        } else {
+            gliff_foreign::run(
+                &target,
+                &login.credentials,
+                purpose,
+                login.known_certificate.as_deref(),
+                &mut rx,
+                &mut events,
+            )
+            .await
+        }
+    };
+    let flush_frames = async {
+        loop {
+            frame_waiting.notified().await;
+            while pending_picture.borrow().is_some() {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                let picture = pending_picture.borrow_mut().take();
+                if let Some(picture) = picture {
+                    *pending_picture.borrow_mut() = match frames.try_send(picture) {
+                        Err(TrySendError::Full(picture)) => Some(picture),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    };
+    tokio::pin!(run, flush_frames);
+    let ended = tokio::select! {
+        ended = &mut run => ended,
+        () = forward => tokio::select! {
+            ended = &mut run => ended,
+            () = &mut flush_frames => unreachable!("frame delivery runs until the session ends"),
+        },
+        () = &mut flush_frames => unreachable!("frame delivery runs until the session ends"),
+    };
+    if let Some(player) = playback.take() {
+        player.finish().await;
+    }
+    ended
 }
 
 /// The decode pipeline: VA-API and Vulkan compute on the GPU, or OpenH264 on
@@ -482,6 +912,7 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<R, W>(
     rd: R,
     wr: W,
@@ -490,6 +921,7 @@ async fn session<R, W>(
     status: StdSender<Status>,
     mut input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
+    mut on_connected: Option<Box<dyn FnOnce()>>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -556,6 +988,9 @@ where
                 tracing::debug!(?features, "server features");
                 headless = session.headless;
                 got_ack = true;
+                if let Some(cb) = on_connected.take() {
+                    cb();
+                }
             }
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
             ServerMsg::StreamConfig {
@@ -736,6 +1171,7 @@ where
                                     let (stream, view, scale_milli) =
                                         last_gpu_geometry.unwrap_or(cfg.geometry());
                                     let picture = Picture {
+                                        rustdesk_display: None,
                                         frame: Frame::Dmabuf(frame),
                                         stream,
                                         view,
@@ -751,7 +1187,9 @@ where
                                     }
                                 }
                             }
-                            Err(e) => tracing::warn!(error = %e, "could not change the output zoom"),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not change the output zoom");
+                            }
                         }
                     }
                     continue;
@@ -777,6 +1215,7 @@ where
                                     .pop_front()
                                     .unwrap_or(cfg.geometry());
                                 Picture {
+                                    rustdesk_display: None,
                                     frame: Frame::Bgra(zoom.cpu_frame(f, &pool)),
                                     stream,
                                     view,
@@ -873,6 +1312,7 @@ where
                             last_gpu_geometry = Some((stream, pic_view, pic_scale));
                         }
                         let picture = Picture {
+                            rustdesk_display: None,
                             frame,
                             stream,
                             view: pic_view,
@@ -1430,6 +1870,7 @@ mod session_tests {
                 status_tx,
                 input_rx,
                 keymap_rx,
+                None,
             ));
             let server = server(FakeServer {
                 rd: Framed::new(srd),

@@ -62,6 +62,7 @@ jobs:
             mingw-w64-ucrt-x86_64-librsvg
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-libvpx
             mingw-w64-ucrt-x86_64-ntldd
             zip
       - name: Verify the UCRT64 toolchain
@@ -75,8 +76,8 @@ jobs:
           version=$(rustc -vV)
           printf '%s\n' "$version"
           grep -Fxq 'host: x86_64-pc-windows-gnu' <<< "$version"
-      - run: cargo clippy -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --all-targets --locked -- -D warnings
-      - run: cargo test -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --locked
+      - run: cargo clippy -p gliff -p gliff-proto -p gliff-transport -p gliff-sw -p gliff-foreign --all-targets --locked -- -D warnings
+      - run: cargo test -p gliff -p gliff-proto -p gliff-transport -p gliff-sw -p gliff-foreign --locked
       - run: cargo build --release -p gliff --locked
       - run: ./scripts/package-windows.sh target/release/gliff.exe dist
       - uses: actions/upload-artifact@v4
@@ -91,14 +92,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install GTK and packaging dependencies
         run: |
-          brew install gtk4 libadwaita librsvg adwaita-icon-theme hicolor-icon-theme pkgconf nasm dylibbundler
+          brew install gtk4 libadwaita librsvg adwaita-icon-theme hicolor-icon-theme libvpx pkgconf nasm dylibbundler
           prefix=$(brew --prefix)
           printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig:%s/share/pkgconfig\n' "$prefix" "$prefix" >> "$GITHUB_ENV"
+          printf 'RUSTFLAGS=-L %s/lib\n' "$prefix" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --all-targets --locked -- -D warnings
-      - run: cargo test -p gliff -p gliff-proto -p gliff-transport -p gliff-sw --locked
+      - run: cargo clippy -p gliff -p gliff-proto -p gliff-transport -p gliff-sw -p gliff-foreign --all-targets --locked -- -D warnings
+      - run: cargo test -p gliff -p gliff-proto -p gliff-transport -p gliff-sw -p gliff-foreign --locked
       - run: cargo build --release -p gliff --locked
       - name: Package Gliff.app
         id: package

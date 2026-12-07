@@ -14,23 +14,32 @@ thiserror.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 gtk4.workspace = true
 libadwaita.workspace = true
 gliff-proto.workspace = true
 gliff-transport.workspace = true
 gliff-sw.workspace = true
+gliff-foreign.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom = "0.3"
 toml = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["stdio"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gliff-vk.workspace = true
 hypr-capture.workspace = true
 drm-fourcc.workspace = true
+hypr-ipc.workspace = true
 hypr-input.workspace = true
+gliff-bridge.workspace = true
+hypr-edge.workspace = true
+xkbcommon.workspace = true
+dbus = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 concurrent-queue = "2"

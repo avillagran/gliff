@@ -1,10 +1,14 @@
 //! Spawn `gliff-server --stdio` over ssh and expose its stdio as a stream.
 
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+const STDERR_TAIL_LINES: usize = 16;
 
 /// How to reach the server host over ssh.
 #[derive(Debug, Clone)]
@@ -44,25 +48,57 @@ pub struct SshStream {
     pub child: Child,
     pub stdin: ChildStdin,
     pub stdout: ChildStdout,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
+}
+
+impl SshStream {
+    /// Handle to the last few lines written to ssh stderr (forwarded to our
+    /// own stderr as well), used to diagnose pre-auth failures such as a
+    /// changed host key.
+    pub fn stderr_tail(&self) -> Arc<Mutex<Vec<String>>> {
+        self.stderr_tail.clone()
+    }
 }
 
 /// Spawn ssh. Compression is off (video is already compressed), the socket
 /// asks for low-latency queuing, and unknown host keys are accepted unless
-/// ssh config says otherwise. stderr is inherited so server logs reach the
-/// client's terminal.
+/// ssh config says otherwise. stderr is forwarded to the client's stderr while
+/// keeping a short tail for error classification.
 pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
     let mut cmd = ssh_command(target);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
+    let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        // Convert tokio ChildStderr -> std pipe via async task so we don't need
+        // OS-specific fd conversions on Windows.
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader as AsyncBufReader};
+            let mut lines = AsyncBufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("{line}");
+                if !line.trim().is_empty() {
+                    if let Ok(mut guard) = tail.lock() {
+                        if guard.len() == STDERR_TAIL_LINES {
+                            guard.remove(0);
+                        }
+                        guard.push(line);
+                    }
+                }
+            }
+        });
+    }
     Ok(SshStream {
         child,
         stdin,
         stdout,
+        stderr_tail,
     })
 }
 
@@ -74,8 +110,17 @@ fn ssh_command(target: &SshTarget) -> Command {
         .arg("-o")
         .arg("Compression=no")
         .arg("-o")
-        .arg("IPQoS=lowdelay")
-        .args(&target.ssh_args);
+        .arg("IPQoS=lowdelay");
+    #[cfg(target_os = "macos")]
+    {
+        // Let GUI launches (Finder / Dock / Spotlight) reuse passphrases saved
+        // in macOS Keychain automatically without requiring a Terminal agent.
+        cmd.arg("-o")
+            .arg("UseKeychain=yes")
+            .arg("-o")
+            .arg("AddKeysToAgent=yes");
+    }
+    cmd.args(&target.ssh_args);
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
     // the user's ssh config leaves the default, since -o would override it.
@@ -96,6 +141,65 @@ fn ssh_command(target: &SshTarget) -> Command {
         }
     }
     cmd
+}
+
+/// Remove stale `known_hosts` entries for `host` (resolving its effective
+/// `HostName` and `Port` via `ssh -G` so aliases and non-22 ports are handled).
+pub fn clear_known_host(host: &str, ssh_args: &[String]) -> std::io::Result<()> {
+    let mut targets = Vec::<String>::new();
+    let mut g = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        g.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(out) = g
+        .arg("-G")
+        .args(ssh_args)
+        .arg("--")
+        .arg(host)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        let mut hostname: Option<String> = None;
+        let mut port: Option<String> = None;
+        for line in BufReader::new(out.stdout.as_slice())
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(v) = line.strip_prefix("hostname ") {
+                hostname = Some(v.trim().to_owned());
+            } else if let Some(v) = line.strip_prefix("port ") {
+                port = Some(v.trim().to_owned());
+            }
+        }
+        if let Some(hn) = hostname {
+            if let Some(p) = port.as_deref().filter(|p| *p != "22") {
+                targets.push(format!("[{hn}]:{p}"));
+            }
+            targets.push(hn);
+        }
+    }
+    let raw_host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host).trim();
+    if !raw_host.is_empty() && !targets.iter().any(|t| t == raw_host) {
+        targets.push(raw_host.to_owned());
+    }
+    for entry in targets {
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd
+            .args(["-R", &entry])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    Ok(())
 }
 
 /// Whether ssh's effective StrictHostKeyChecking for this host is the default
