@@ -29,6 +29,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
 gliff-proto = { path = "crates/gliff-proto" }

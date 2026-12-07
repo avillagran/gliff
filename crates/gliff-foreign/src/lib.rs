@@ -417,14 +417,15 @@ pub(crate) async fn reach(target: &Target) -> Result<TcpStream, Error> {
             // probe the link and bound unacknowledged writes instead of
             // treating an idle desktop as a disconnect.
             let socket = socket2::SockRef::from(&stream);
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(4))
+                .with_interval(Duration::from_secs(2));
+            #[cfg(not(windows))]
+            let keepalive = keepalive.with_retries(3);
             socket
-                .set_tcp_keepalive(
-                    &socket2::TcpKeepalive::new()
-                        .with_time(Duration::from_secs(4))
-                        .with_interval(Duration::from_secs(2))
-                        .with_retries(3),
-                )
+                .set_tcp_keepalive(&keepalive)
                 .map_err(|e| Error::other(format!("configure TCP keepalive for {address}: {e}")))?;
+            #[cfg(target_os = "linux")]
             socket
                 .set_tcp_user_timeout(Some(Duration::from_secs(10)))
                 .map_err(|e| Error::other(format!("configure TCP timeout for {address}: {e}")))?;
@@ -504,12 +505,16 @@ mod tests {
         let (_peer, _) = listener.accept().await.unwrap();
         let socket = socket2::SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
-        assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(4));
-        assert_eq!(
-            socket.tcp_keepalive_interval().unwrap(),
-            Duration::from_secs(2)
-        );
-        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+        #[cfg(unix)]
+        {
+            assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(4));
+            assert_eq!(
+                socket.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(2)
+            );
+            assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+        }
+        #[cfg(target_os = "linux")]
         assert_eq!(
             socket.tcp_user_timeout().unwrap(),
             Some(Duration::from_secs(10))
