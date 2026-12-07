@@ -367,6 +367,7 @@ mod tests {
         outcome(&String::from_utf8_lossy(&output.stdout), "")
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_server_replaces_only_what_gliff_installed() {
         let home = std::env::temp_dir().join(format!("gliff-adopt-{}", std::process::id()));
@@ -428,6 +429,7 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn another_architecture_needs_a_server_of_its_own() {
         let why = local_server("no-such-arch").unwrap_err();
