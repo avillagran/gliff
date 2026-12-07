@@ -212,8 +212,7 @@ mod shortcuts {
 
     fn is_system_shortcut(keycode: u32, flags: u64) -> bool {
         let cmd = (flags & K_CG_FLAG_COMMAND) != 0;
-        let ctrl_arrow =
-            (flags & K_CG_FLAG_CONTROL) != 0 && matches!(keycode, 0x7b | 0x7c | 0x7d | 0x7e);
+        let ctrl_arrow = (flags & K_CG_FLAG_CONTROL) != 0 && (0x7b..=0x7e).contains(&keycode);
         cmd || ctrl_arrow
     }
 
