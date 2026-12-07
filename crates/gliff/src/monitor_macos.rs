@@ -261,8 +261,6 @@ impl Controller {
             Some(&format!("Where is {name}?")),
             Some("Pick which edge of this Mac your pointer crosses to control that machine."),
         );
-        dialog.set_heading_use_markup(false);
-        dialog.set_body_use_markup(false);
 
         let grid = gtk::Grid::builder()
             .row_spacing(6)
@@ -315,18 +313,17 @@ impl Controller {
         dialog.set_close_response("cancel");
 
         let this = self.clone();
-        dialog.connect_response(None, move |_, resp| {
-            if resp != "ok" {
+        glib::spawn_future_local(async move {
+            if dialog.choose_future(Some(&ui.window)).await != "ok" || this.closing.get() {
                 return;
             }
-            let mut next = initial.clone();
+            let mut next = initial;
             next.side = chosen_side.borrow().clone();
             this.save(&name, &next);
             if start_after || this.drives(&name) {
-                this.start_control(name.clone(), &next);
+                this.start_control(name, &next);
             }
         });
-        dialog.present(Some(&ui.window));
     }
 
     fn start_control(self: &Rc<Self>, name: String, settings: &Settings) {
