@@ -242,6 +242,7 @@ extern "C" {
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRun();
@@ -257,8 +258,11 @@ extern "C" {
 fn check_accessibility(prompt: bool) -> bool {
     // SAFETY: Standard ApplicationServices Accessibility TCC check.
     unsafe {
+        if AXIsProcessTrusted() {
+            return true;
+        }
         if !prompt {
-            return AXIsProcessTrusted();
+            return false;
         }
         let keys = [kAXTrustedCheckOptionPrompt];
         let vals = [kCFBooleanTrue];
@@ -483,16 +487,22 @@ unsafe extern "C" fn event_tap_callback(
             let (loc, dx, dy) = unsafe {
                 (
                     CGEventGetLocation(event),
-                    CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X),
-                    CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y),
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f64,
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f64,
                 )
             };
             let b = state.bounds;
             let hit = match state.shared.side {
-                Side::Left => dx < 0.0 && (loc.x + dx) <= b.min_x + 1.0,
-                Side::Right => dx > 0.0 && (loc.x + dx) >= b.max_x - 1.0,
-                Side::Above => dy < 0.0 && (loc.y + dy) <= b.min_y + 1.0,
-                Side::Below => dy > 0.0 && (loc.y + dy) >= b.max_y - 1.0,
+                Side::Left => loc.x <= b.min_x + 1.0 || (dx < 0.0 && (loc.x + dx) <= b.min_x + 1.0),
+                Side::Right => {
+                    loc.x >= b.max_x - 2.0 || (dx > 0.0 && (loc.x + dx) >= b.max_x - 1.0)
+                }
+                Side::Above => {
+                    loc.y <= b.min_y + 1.0 || (dy < 0.0 && (loc.y + dy) <= b.min_y + 1.0)
+                }
+                Side::Below => {
+                    loc.y >= b.max_y - 2.0 || (dy > 0.0 && (loc.y + dy) >= b.max_y - 1.0)
+                }
             };
             if hit {
                 state.enter_remote(loc, rw, rh);
@@ -513,8 +523,8 @@ unsafe extern "C" fn event_tap_callback(
             // SAFETY: Valid `CGEventRef` delivered to our event tap callback.
             let (dx, dy) = unsafe {
                 (
-                    CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X),
-                    CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y),
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f64,
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f64,
                 )
             };
             state.rx += dx;
@@ -783,6 +793,7 @@ impl EventTapGuard {
                     state.release_to_local();
                     gliff_cursor_show();
                     CGEventTapEnable(tap, false);
+                    CFMachPortInvalidate(tap);
                     CFRelease(source);
                     CFRelease(tap);
                     *rl_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;

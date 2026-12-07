@@ -1,6 +1,4 @@
 use gtk4::gdk::Key;
-#[cfg(target_os = "macos")]
-use libadwaita as adw;
 
 use super::{gdk_key_to_evdev, KEY_LEFTMETA, KEY_RIGHTMETA};
 
@@ -132,23 +130,312 @@ pub fn macos_keycode_to_evdev(keycode: u32, key: Key) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-pub struct ShortcutInhibitor;
+mod shortcuts {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::ffi::c_void;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    use gtk4::gdk::Key;
+    use gtk4::glib;
+    use libadwaita::{self as adw, prelude::*};
+
+    use super::macos_keycode_to_evdev;
+
+    type CFMachPortRef = *mut c_void;
+    type CFRunLoopRef = *mut c_void;
+    type CFRunLoopSourceRef = *mut c_void;
+    type CGEventTapProxy = *mut c_void;
+    type CGEventRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CGEventTapCallBack =
+        unsafe extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef;
+
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+
+    const K_CG_EVENT_NULL: u32 = 0;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_KEY_UP: u32 = 11;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const K_CG_FLAG_CONTROL: u64 = 0x0004_0000;
+    const K_CG_FLAG_COMMAND: u64 = 0x0010_0000;
+
+    extern "C" {
+        static kCFRunLoopCommonModes: CFStringRef;
+        fn AXIsProcessTrusted() -> bool;
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> CFMachPortRef;
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventSetType(event: CGEventRef, ev_type: u32);
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: CFMachPortRef,
+            order: isize,
+        ) -> CFRunLoopSourceRef;
+        fn CFMachPortInvalidate(port: CFMachPortRef);
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRun();
+        fn CFRunLoopStop(rl: CFRunLoopRef);
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct Shared {
+        inhibited: AtomicBool,
+        focused: AtomicBool,
+        woken: AtomicBool,
+        pending: Mutex<Vec<(u32, bool)>>,
+    }
+
+    struct TapState {
+        shared: Arc<Shared>,
+        tap_port: CFMachPortRef,
+        swallowed: BTreeSet<u32>,
+    }
+
+    fn is_system_shortcut(keycode: u32, flags: u64) -> bool {
+        let cmd = (flags & K_CG_FLAG_COMMAND) != 0;
+        let ctrl_arrow =
+            (flags & K_CG_FLAG_CONTROL) != 0 && matches!(keycode, 0x7b | 0x7c | 0x7d | 0x7e);
+        cmd || ctrl_arrow
+    }
+
+    unsafe extern "C" fn shortcut_tap_callback(
+        _proxy: CGEventTapProxy,
+        ev_type: u32,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef {
+        if user_info.is_null() {
+            return event;
+        }
+        // SAFETY: `user_info` points to `TapState` owned by the tap thread for
+        // the lifetime of `CFRunLoopRun`.
+        let state = unsafe { &mut *(user_info as *mut TapState) };
+
+        if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || ev_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            state.swallowed.clear();
+            if !state.tap_port.is_null() {
+                // SAFETY: Re-enables our own live mach port tap.
+                unsafe { CGEventTapEnable(state.tap_port, true) };
+            }
+            return event;
+        }
+
+        let active = state.shared.inhibited.load(Ordering::Acquire)
+            && state.shared.focused.load(Ordering::Acquire);
+
+        // SAFETY: Valid `CGEventRef` delivered to our event tap callback.
+        let (keycode, flags) = unsafe {
+            (
+                CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u32,
+                CGEventGetFlags(event),
+            )
+        };
+
+        let intercept = match ev_type {
+            K_CG_EVENT_KEY_DOWN => {
+                if active && is_system_shortcut(keycode, flags) {
+                    state.swallowed.insert(keycode);
+                    true
+                } else {
+                    false
+                }
+            }
+            K_CG_EVENT_KEY_UP => {
+                if state.swallowed.remove(&keycode) {
+                    true
+                } else {
+                    active && is_system_shortcut(keycode, flags)
+                }
+            }
+            _ => false,
+        };
+
+        if !intercept {
+            return event;
+        }
+
+        if let Some(evdev) = macos_keycode_to_evdev(keycode, Key::VoidSymbol) {
+            let pressed = ev_type == K_CG_EVENT_KEY_DOWN;
+            state
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((evdev, pressed));
+            state.shared.woken.store(true, Ordering::Release);
+        }
+
+        // SAFETY: Valid `CGEventRef`; nullifying type ensures macOS does not
+        // run Spotlight (Cmd+Space), App Switcher (Cmd+Tab), Cmd+Q, etc.
+        unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
+        std::ptr::null_mut()
+    }
+
+    struct TapThread {
+        run_loop: Arc<Mutex<Option<usize>>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl TapThread {
+        fn start(shared: Arc<Shared>) -> Option<Self> {
+            // SAFETY: Silent Accessibility check (never prompts on viewer startup).
+            if !unsafe { AXIsProcessTrusted() } {
+                return None;
+            }
+            let run_loop = Arc::new(Mutex::new(None::<usize>));
+            let rl_slot = run_loop.clone();
+            let join = std::thread::Builder::new()
+                .name("gliff-macos-shortcuts".into())
+                .spawn(move || {
+                    let mask: u64 = (1 << K_CG_EVENT_KEY_DOWN) | (1 << K_CG_EVENT_KEY_UP);
+                    let mut state = Box::new(TapState {
+                        shared,
+                        tap_port: std::ptr::null_mut(),
+                        swallowed: BTreeSet::new(),
+                    });
+                    let state_ptr = (&mut *state as *mut TapState) as *mut c_void;
+                    // SAFETY: Valid callback, bitmask, and pinned `TapState`
+                    // alive for the entire duration of `CFRunLoopRun`.
+                    let tap = unsafe {
+                        CGEventTapCreate(
+                            K_CG_SESSION_EVENT_TAP,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_DEFAULT,
+                            mask,
+                            shortcut_tap_callback,
+                            state_ptr,
+                        )
+                    };
+                    if tap.is_null() {
+                        return;
+                    }
+                    state.tap_port = tap;
+                    // SAFETY: Valid mach port and current thread's CFRunLoop.
+                    unsafe {
+                        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+                        let rl = CFRunLoopGetCurrent();
+                        CFRetain(rl);
+                        *rl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rl as usize);
+                        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                        CGEventTapEnable(tap, true);
+                        CFRunLoopRun();
+                        CGEventTapEnable(tap, false);
+                        CFMachPortInvalidate(tap);
+                        CFRelease(source);
+                        CFRelease(tap);
+                        *rl_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        CFRelease(rl);
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                run_loop,
+                join: Some(join),
+            })
+        }
+    }
+
+    impl Drop for TapThread {
+        fn drop(&mut self) {
+            if let Some(rl_addr) = *self.run_loop.lock().unwrap_or_else(|e| e.into_inner()) {
+                // SAFETY: Valid retained CFRunLoopRef from the tap thread.
+                unsafe { CFRunLoopStop(rl_addr as CFRunLoopRef) };
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    pub struct ShortcutInhibitor {
+        shared: Arc<Shared>,
+        tap: RefCell<Option<TapThread>>,
+    }
+
+    impl ShortcutInhibitor {
+        pub fn new(
+            window: &adw::ApplicationWindow,
+            send: impl Fn(u32, bool, Option<u32>) + 'static,
+        ) -> Self {
+            let send = Rc::new(send);
+            let shared = Arc::new(Shared {
+                inhibited: AtomicBool::new(false),
+                focused: AtomicBool::new(window.is_active()),
+                woken: AtomicBool::new(false),
+                pending: Mutex::new(Vec::new()),
+            });
+
+            let shared_for_drain = shared.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(8), move || {
+                if shared_for_drain.woken.swap(false, Ordering::AcqRel) {
+                    let batch = std::mem::take(
+                        &mut *shared_for_drain
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                    for (code, pressed) in batch {
+                        send(code, pressed, None);
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+
+            let focus_shared = shared.clone();
+            window.connect_is_active_notify(move |w| {
+                focus_shared.focused.store(w.is_active(), Ordering::Release);
+            });
+
+            Self {
+                shared,
+                tap: RefCell::new(None),
+            }
+        }
+
+        pub fn inhibit(&self, window: &adw::ApplicationWindow) {
+            self.shared
+                .focused
+                .store(window.is_active(), Ordering::Release);
+            self.shared.inhibited.store(true, Ordering::Release);
+            if self.tap.borrow().is_none() {
+                *self.tap.borrow_mut() = TapThread::start(self.shared.clone());
+            }
+        }
+
+        pub fn restore(&self, _window: &adw::ApplicationWindow) {
+            self.shared.inhibited.store(false, Ordering::Release);
+            self.shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
-impl ShortcutInhibitor {
-    pub fn new(
-        _window: &adw::ApplicationWindow,
-        _send: impl Fn(u32, bool, Option<u32>) + 'static,
-    ) -> Self {
-        Self
-    }
-
-    pub fn inhibit(&self, _window: &adw::ApplicationWindow) {
-        tracing::debug!("macOS system shortcuts remain local");
-    }
-
-    pub fn restore(&self, _window: &adw::ApplicationWindow) {}
-}
+pub use shortcuts::ShortcutInhibitor;
 
 #[cfg(test)]
 mod tests {
