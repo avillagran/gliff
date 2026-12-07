@@ -13,6 +13,7 @@ use libadwaita as adw;
 use serde::{Deserialize, Serialize};
 
 use crate::control_macos::{self, Report, Side};
+use crate::tray_macos::Tray;
 use crate::{App, Config};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +66,8 @@ pub struct Controller {
     ui: Weak<App>,
     control_button: gtk::Button,
     settings_button: gtk::Button,
+    hide_button: gtk::Button,
+    tray: RefCell<Option<Tray>>,
     chosen: RefCell<Option<String>>,
     driven: RefCell<BTreeMap<String, Driven>>,
     next_id: Cell<u64>,
@@ -92,10 +95,19 @@ impl Controller {
             ui: Rc::downgrade(ui),
             control_button: control_button.clone(),
             settings_button: settings.clone(),
+            hide_button: hide_button.clone(),
+            tray: RefCell::new(None),
             chosen: RefCell::new(None),
             driven: RefCell::new(BTreeMap::new()),
             next_id: Cell::new(0),
             closing: Cell::new(false),
+        });
+
+        let weak = Rc::downgrade(&this);
+        hide_button.connect_clicked(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.hide_window();
+            }
         });
 
         let weak = Rc::downgrade(&this);
@@ -131,6 +143,7 @@ impl Controller {
         ui.window.connect_close_request(move |_| {
             if let Some(c) = weak.upgrade() {
                 c.closing.set(true);
+                c.tray.borrow_mut().take();
                 c.driven.borrow_mut().clear();
             }
             glib::Propagation::Proceed
@@ -192,7 +205,68 @@ impl Controller {
         }
     }
 
+    fn background(&self) -> Vec<String> {
+        self.driven
+            .borrow()
+            .keys()
+            .map(|n| format!("controlling {n}"))
+            .collect()
+    }
+
+    fn hide_window(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let what = self.background();
+        if what.is_empty() || self.tray.borrow().is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let tooltip = format!("Gliff is {}. Click to show it.", what.join(", "));
+        match Tray::show(tooltip, tx) {
+            Ok(tray) => *self.tray.borrow_mut() = Some(tray),
+            Err(e) => {
+                self.note(&format!("Cannot hide the window in the menu bar ({e})."));
+                return;
+            }
+        }
+        ui.window.set_visible(false);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            let Some(c) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if c.tray.borrow().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                    c.show_window();
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn show_window(&self) {
+        let tray = self.tray.borrow_mut().take();
+        if tray.is_none() {
+            return;
+        }
+        drop(tray);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.window.set_visible(true);
+            ui.window.present();
+        }
+    }
+
     pub fn update_control_button(&self) {
+        let background = !self.background().is_empty();
+        self.hide_button.set_visible(background);
+        if !background {
+            self.show_window();
+        }
         let selected = self.selected();
         let driving = selected.as_deref().is_some_and(|n| self.drives(n));
         self.control_button.set_icon_name(if driving {

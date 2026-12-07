@@ -42,6 +42,8 @@ mod sound;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(target_os = "macos")]
+mod tray_macos;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
