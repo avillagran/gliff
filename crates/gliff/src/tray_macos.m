@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 
 typedef void (*GliffTrayClickFn)(void *ctx);
@@ -94,6 +95,33 @@ bool gliff_tray_show(const char *tooltip_utf8, GliffTrayClickFn on_click, void *
         }
         return true;
     }
+}
+
+void gliff_enable_background_cursor(void) {
+    typedef int CGSConnectionID;
+    typedef CGSConnectionID (*CGSMainConnectionIDFn)(void);
+    typedef int (*CGSSetConnectionPropertyFn)(
+        CGSConnectionID cid,
+        CGSConnectionID target_cid,
+        CFStringRef key,
+        CFTypeRef value
+    );
+
+    static CGSMainConnectionIDFn main_cid = NULL;
+    static CGSSetConnectionPropertyFn set_prop = NULL;
+    static dispatch_once_t once_token;
+    dispatch_once(&once_token, ^{
+        main_cid = (CGSMainConnectionIDFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+        if (main_cid == NULL) {
+            main_cid = (CGSMainConnectionIDFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+        }
+        set_prop = (CGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+    });
+    if (main_cid == NULL || set_prop == NULL) {
+        return;
+    }
+    CGSConnectionID cid = main_cid();
+    set_prop(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
 }
 
 void gliff_tray_hide(void) {

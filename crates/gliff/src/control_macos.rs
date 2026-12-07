@@ -249,6 +249,8 @@ extern "C" {
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+
+    fn gliff_enable_background_cursor();
 }
 
 fn check_accessibility(prompt: bool) -> bool {
@@ -407,9 +409,17 @@ impl TapState {
             }
         }
         self.shared.remote_active.store(true, Ordering::Release);
-        // SAFETY: Freeze local cursor at the edge and hide it while controlling remote.
+        let center = CGPoint {
+            x: (b.min_x + b.max_x) * 0.5,
+            y: (b.min_y + b.max_y) * 0.5,
+        };
+        // SAFETY: Enable background cursor hiding (so macOS honors hiding and
+        // detaching even when Gliff is unfocused or minimized in the tray),
+        // freeze local cursor away from the display edge, and hide it.
         unsafe {
+            gliff_enable_background_cursor();
             CGAssociateMouseAndMouseCursorPosition(false);
+            CGWarpMouseCursorPosition(center);
             CGDisplayHideCursor(CGMainDisplayID());
         }
         let _ = self.shared.out_tx.send(ClientMsg::PointerMotion {
@@ -669,6 +679,9 @@ impl EventTapGuard {
                 "Grant Accessibility permission to Gliff in System Settings -> Privacy & Security -> Accessibility, then click Control again"
             );
         }
+        // SAFETY: Configures CoreGraphics connection so background cursor hide
+        // works even while Gliff is unfocused or hidden in the menu bar tray.
+        unsafe { gliff_enable_background_cursor() };
         let run_loop = Arc::new(Mutex::new(None::<usize>));
         let rl_slot = run_loop.clone();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<anyhow::Result<()>>(1);
