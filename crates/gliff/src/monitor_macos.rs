@@ -13,7 +13,7 @@ use libadwaita as adw;
 use serde::{Deserialize, Serialize};
 
 use crate::control_macos::{self, Report, Side};
-use crate::tray_macos::Tray;
+use crate::tray_macos::{Tray, TrayAction};
 use crate::{App, Config};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -221,9 +221,9 @@ impl Controller {
         if what.is_empty() || self.tray.borrow().is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let tooltip = format!("Gliff is {}. Click to show it.", what.join(", "));
-        match Tray::show(tooltip, tx) {
+        let (tx, rx) = mpsc::channel::<TrayAction>();
+        let status = format!("Gliff — {}", what.join(", "));
+        match Tray::show(status, tx) {
             Ok(tray) => *self.tray.borrow_mut() = Some(tray),
             Err(e) => {
                 self.note(&format!("Cannot hide the window in the menu bar ({e})."));
@@ -239,11 +239,31 @@ impl Controller {
             if c.tray.borrow().is_none() {
                 return glib::ControlFlow::Break;
             }
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
-                    c.show_window();
-                    glib::ControlFlow::Break
+            loop {
+                match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Ok(TrayAction::ShowWindow) | Err(mpsc::TryRecvError::Disconnected) => {
+                        c.show_window();
+                        return glib::ControlFlow::Break;
+                    }
+                    Ok(TrayAction::NewWindow) => {
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .args(["-n", "-b", "com.omacom.gliff"])
+                            .spawn();
+                    }
+                    Ok(TrayAction::StopControl) => {
+                        c.stop();
+                        c.show_window();
+                        return glib::ControlFlow::Break;
+                    }
+                    Ok(TrayAction::Quit) => {
+                        c.stop();
+                        c.show_window();
+                        if let Some(ui) = c.ui.upgrade() {
+                            ui.window.close();
+                        }
+                        return glib::ControlFlow::Break;
+                    }
                 }
             }
         });

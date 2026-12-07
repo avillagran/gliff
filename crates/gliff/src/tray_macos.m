@@ -4,18 +4,33 @@
 #include <dlfcn.h>
 #include <stdbool.h>
 
-typedef void (*GliffTrayClickFn)(void *ctx);
+typedef void (*GliffTrayActionFn)(int32_t action, void *ctx);
+
+enum {
+    GLIFF_TRAY_SHOW_WINDOW = 1,
+    GLIFF_TRAY_NEW_WINDOW = 2,
+    GLIFF_TRAY_STOP_CONTROL = 3,
+    GLIFF_TRAY_QUIT = 4,
+};
+
+static NSString *const kGliffShowWindowNotification = @"com.omacom.gliff.showWindow";
 
 @interface GliffTrayTarget : NSObject
-@property (nonatomic, assign) GliffTrayClickFn callback;
+@property (nonatomic, assign) GliffTrayActionFn callback;
 @property (nonatomic, assign) void *ctx;
 @end
 
 @implementation GliffTrayTarget
-- (void)onStatusItemClick:(id)sender {
-    (void)sender;
+- (void)onMenuItem:(NSMenuItem *)sender {
     if (self.callback != NULL) {
-        self.callback(self.ctx);
+        self.callback((int32_t)sender.tag, self.ctx);
+    }
+}
+
+- (void)onShowWindowNotification:(NSNotification *)note {
+    (void)note;
+    if (self.callback != NULL) {
+        self.callback(GLIFF_TRAY_SHOW_WINDOW, self.ctx);
     }
 }
 @end
@@ -31,24 +46,21 @@ static NSImage *gliff_make_tray_icon(void) {
         [[NSColor blackColor] setStroke];
         [[NSColor blackColor] setFill];
 
-        // Monochrome display + active control dot template icon (adapts to Light/Dark menu bar).
-        NSBezierPath *frame = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(2.0, 5.5, 14.0, 10.0)
-                                                              xRadius:2.0
-                                                              yRadius:2.0];
+        // Crisp pointer-arrow inside rounded frame so the minimized client tray
+        // icon is visually distinct from GliffOSX's server icon.
+        NSBezierPath *frame = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(2.0, 2.5, 14.0, 13.0)
+                                                              xRadius:2.5
+                                                              yRadius:2.5];
         [frame setLineWidth:1.5];
         [frame stroke];
 
-        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(7.5, 9.0, 3.0, 3.0)];
-        [dot fill];
-
-        NSBezierPath *stand = [NSBezierPath bezierPath];
-        [stand setLineWidth:1.5];
-        [stand setLineCapStyle:NSLineCapStyleRound];
-        [stand moveToPoint:NSMakePoint(9.0, 5.5)];
-        [stand lineToPoint:NSMakePoint(9.0, 3.0)];
-        [stand moveToPoint:NSMakePoint(6.0, 3.0)];
-        [stand lineToPoint:NSMakePoint(12.0, 3.0)];
-        [stand stroke];
+        NSBezierPath *arrow = [NSBezierPath bezierPath];
+        [arrow moveToPoint:NSMakePoint(6.5, 13.0)];
+        [arrow lineToPoint:NSMakePoint(6.5, 5.5)];
+        [arrow lineToPoint:NSMakePoint(9.0, 7.8)];
+        [arrow lineToPoint:NSMakePoint(12.2, 7.8)];
+        [arrow closePath];
+        [arrow fill];
 
         return YES;
     }];
@@ -56,12 +68,15 @@ static NSImage *gliff_make_tray_icon(void) {
     return img;
 }
 
-bool gliff_tray_show(const char *tooltip_utf8, GliffTrayClickFn on_click, void *ctx) {
+bool gliff_tray_show(const char *status_utf8, GliffTrayActionFn on_action, void *ctx) {
     @autoreleasepool {
+        if (g_tray_target != nil) {
+            [[NSDistributedNotificationCenter defaultCenter] removeObserver:g_tray_target];
+            g_tray_target = nil;
+        }
         if (g_status_item != nil) {
             [[NSStatusBar systemStatusBar] removeStatusItem:g_status_item];
             g_status_item = nil;
-            g_tray_target = nil;
         }
 
         NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -70,23 +85,71 @@ bool gliff_tray_show(const char *tooltip_utf8, GliffTrayClickFn on_click, void *
         }
 
         GliffTrayTarget *target = [[GliffTrayTarget alloc] init];
-        target.callback = on_click;
+        target.callback = on_action;
         target.ctx = ctx;
+
+        NSString *statusTitle = @"Gliff — Running in background";
+        if (status_utf8 != NULL) {
+            NSString *parsed = [NSString stringWithUTF8String:status_utf8];
+            if (parsed != nil && parsed.length > 0) {
+                statusTitle = parsed;
+            }
+        }
 
         NSStatusBarButton *button = item.button;
         if (button != nil) {
             button.image = gliff_make_tray_icon();
             button.imagePosition = NSImageOnly;
-            if (tooltip_utf8 != NULL) {
-                NSString *tip = [NSString stringWithUTF8String:tooltip_utf8];
-                if (tip != nil) {
-                    button.toolTip = tip;
-                }
-            }
-            button.target = target;
-            button.action = @selector(onStatusItemClick:);
-            [button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
+            button.toolTip = statusTitle;
         }
+
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Gliff"];
+        [menu setAutoenablesItems:NO];
+
+        NSMenuItem *headerItem = [[NSMenuItem alloc] initWithTitle:statusTitle action:nil keyEquivalent:@""];
+        headerItem.enabled = NO;
+        [menu addItem:headerItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Show Window"
+                                                          action:@selector(onMenuItem:)
+                                                   keyEquivalent:@""];
+        showItem.target = target;
+        showItem.tag = GLIFF_TRAY_SHOW_WINDOW;
+        [menu addItem:showItem];
+
+        NSMenuItem *newWinItem = [[NSMenuItem alloc] initWithTitle:@"New Window"
+                                                            action:@selector(onMenuItem:)
+                                                     keyEquivalent:@""];
+        newWinItem.target = target;
+        newWinItem.tag = GLIFF_TRAY_NEW_WINDOW;
+        [menu addItem:newWinItem];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *stopItem = [[NSMenuItem alloc] initWithTitle:@"Stop Control & Show Window"
+                                                          action:@selector(onMenuItem:)
+                                                   keyEquivalent:@""];
+        stopItem.target = target;
+        stopItem.tag = GLIFF_TRAY_STOP_CONTROL;
+        [menu addItem:stopItem];
+
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Gliff"
+                                                          action:@selector(onMenuItem:)
+                                                   keyEquivalent:@""];
+        quitItem.target = target;
+        quitItem.tag = GLIFF_TRAY_QUIT;
+        [menu addItem:quitItem];
+
+        item.menu = menu;
+
+        // Also listen for GliffOSX's "Show Gliff Window" distributed notification
+        // so recovering the hidden window works from either menu bar icon.
+        [[NSDistributedNotificationCenter defaultCenter]
+            addObserver:target
+               selector:@selector(onShowWindowNotification:)
+                   name:kGliffShowWindowNotification
+                 object:nil];
 
         g_status_item = item;
         g_tray_target = target;
@@ -156,11 +219,14 @@ void gliff_cursor_show(void) {
 
 void gliff_tray_hide(void) {
     @autoreleasepool {
+        if (g_tray_target != nil) {
+            [[NSDistributedNotificationCenter defaultCenter] removeObserver:g_tray_target];
+            g_tray_target = nil;
+        }
         if (g_status_item != nil) {
             [[NSStatusBar systemStatusBar] removeStatusItem:g_status_item];
             g_status_item = nil;
         }
-        g_tray_target = nil;
         if (NSApp != nil) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             if (@available(macOS 14.0, *)) {
