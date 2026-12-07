@@ -201,6 +201,7 @@ struct App {
 
 #[derive(Default)]
 struct WindowState {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     screen_in_use: Cell<bool>,
     // Several windows can show the same machine. Only one plays its sound.
     rustdesk_audio: RefCell<Option<Listening>>,
@@ -1504,6 +1505,7 @@ fn open_rustdesk_display_window(ui: &Rc<App>, source: &Session, display: i32) {
     build_ui(&app, &ui.cli, Some((session, display)), ui.windows.clone());
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pause_detached_view(ui: &Rc<App>, session: &Session) {
     show_nothing(ui);
     session.generation.set(session.generation.get() + 1);

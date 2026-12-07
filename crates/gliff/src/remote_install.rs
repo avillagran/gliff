@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 //! Offer to install gliff on a machine that does not have it.
 //!
 //! The work happens on the remote, over the same ssh the session uses: a
@@ -117,6 +119,7 @@ pub async fn install(host: &str, ssh_args: &[String]) -> Outcome {
 
 /// Copy this computer's gliff-server to `host`, where the script checks that
 /// it runs before it replaces the old one.
+#[cfg(target_os = "linux")]
 pub async fn update_server(host: &str) -> Outcome {
     let arch = match machine_arch(host).await {
         Ok(arch) => arch,
@@ -399,6 +402,7 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_package_first_on_path_hides_the_installed_server() {
         let home = std::env::temp_dir().join(format!("gliff-shadow-{}", std::process::id()));

@@ -42,6 +42,7 @@ impl State {
         self.requested = Some(index);
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn name(&self, index: i32) -> Option<&str> {
         self.displays
             .iter()
