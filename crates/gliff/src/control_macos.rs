@@ -156,9 +156,11 @@ type CFDictionaryRef = *const c_void;
 type CGEventTapCallBack =
     unsafe extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef;
 
-const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+
+const K_CG_EVENT_NULL: u32 = 0;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -212,17 +214,13 @@ extern "C" {
         value_callbacks: *const c_void,
     ) -> CFDictionaryRef;
 
-    fn CGMainDisplayID() -> u32;
     fn CGGetActiveDisplayList(
         max_displays: u32,
         active_displays: *mut u32,
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
-    fn CGDisplayHideCursor(display: u32) -> i32;
-    fn CGDisplayShowCursor(display: u32) -> i32;
 
     fn CGEventTapCreate(
         tap: u32,
@@ -233,6 +231,7 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventSetType(event: CGEventRef, ev_type: u32);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
@@ -251,6 +250,8 @@ extern "C" {
     fn CFRelease(cf: *const c_void);
 
     fn gliff_enable_background_cursor();
+    fn gliff_cursor_hide();
+    fn gliff_cursor_show();
 }
 
 fn check_accessibility(prompt: bool) -> bool {
@@ -329,6 +330,7 @@ struct TapState {
     shared: Arc<TapShared>,
     tap_port: CFMachPortRef,
     bounds: DesktopBounds,
+    hold_pt: CGPoint,
     rx: f64,
     ry: f64,
     rw: f64,
@@ -372,11 +374,11 @@ impl TapState {
                 y: b.max_y - RELEASE_INSET,
             },
         };
-        // SAFETY: Restores normal cursor association, warps inside edge, shows cursor.
+        // SAFETY: Warps cursor cleanly inside the crossing edge and restores
+        // visibility on the AppKit main queue.
         unsafe {
             CGWarpMouseCursorPosition(pt);
-            CGAssociateMouseAndMouseCursorPosition(true);
-            CGDisplayShowCursor(CGMainDisplayID());
+            gliff_cursor_show();
         }
         self.last_returned = Some(Instant::now());
     }
@@ -384,6 +386,10 @@ impl TapState {
     fn enter_remote(&mut self, loc: CGPoint, rw: f64, rh: f64) {
         self.bounds = local_desktop_bounds();
         let b = self.bounds;
+        self.hold_pt = CGPoint {
+            x: (b.min_x + b.max_x) * 0.5,
+            y: (b.min_y + b.max_y) * 0.5,
+        };
         self.rw = rw.max(1.0);
         self.rh = rh.max(1.0);
         match self.shared.side {
@@ -409,18 +415,12 @@ impl TapState {
             }
         }
         self.shared.remote_active.store(true, Ordering::Release);
-        let center = CGPoint {
-            x: (b.min_x + b.max_x) * 0.5,
-            y: (b.min_y + b.max_y) * 0.5,
-        };
-        // SAFETY: Enable background cursor hiding (so macOS honors hiding and
-        // detaching even when Gliff is unfocused or minimized in the tray),
-        // freeze local cursor away from the display edge, and hide it.
+        // SAFETY: Hide cursor on the AppKit main queue (with SetsCursorInBackground)
+        // and warp the hidden cursor to the center of the desktop so macOS never
+        // clamps mouse deltas against a display border even when unfocused.
         unsafe {
-            gliff_enable_background_cursor();
-            CGAssociateMouseAndMouseCursorPosition(false);
-            CGWarpMouseCursorPosition(center);
-            CGDisplayHideCursor(CGMainDisplayID());
+            gliff_cursor_hide();
+            CGWarpMouseCursorPosition(self.hold_pt);
         }
         let _ = self.shared.out_tx.send(ClientMsg::PointerMotion {
             x: self.rx,
@@ -442,11 +442,17 @@ unsafe extern "C" fn event_tap_callback(
     // entire lifetime of `CFRunLoopRun`.
     let state = unsafe { &mut *(user_info as *mut TapState) };
 
-    if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || ev_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-    {
+    if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
         if !state.tap_port.is_null() {
-            // SAFETY: Re-enables our own live mach port tap.
+            // SAFETY: Re-enables our own live mach port tap after a transient timeout.
+            unsafe { CGEventTapEnable(state.tap_port, true) };
+        }
+        return event;
+    }
+    if ev_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
+        state.release_to_local();
+        if !state.tap_port.is_null() {
+            // SAFETY: Re-enables our own live mach port tap once secure input ends.
             unsafe { CGEventTapEnable(state.tap_port, true) };
         }
         return event;
@@ -473,17 +479,25 @@ unsafe extern "C" fn event_tap_callback(
             if state.last_returned.is_some_and(|t| t.elapsed() < SETTLE) {
                 return event;
             }
-            // SAFETY: Valid `CGEventRef`.
-            let loc = unsafe { CGEventGetLocation(event) };
+            // SAFETY: Valid `CGEventRef` delivered to our event tap callback.
+            let (loc, dx, dy) = unsafe {
+                (
+                    CGEventGetLocation(event),
+                    CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X),
+                    CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y),
+                )
+            };
             let b = state.bounds;
             let hit = match state.shared.side {
-                Side::Left => loc.x <= b.min_x + 1.0,
-                Side::Right => loc.x >= b.max_x - 2.0,
-                Side::Above => loc.y <= b.min_y + 1.0,
-                Side::Below => loc.y >= b.max_y - 2.0,
+                Side::Left => dx < 0.0 && (loc.x + dx) <= b.min_x + 1.0,
+                Side::Right => dx > 0.0 && (loc.x + dx) >= b.max_x - 1.0,
+                Side::Above => dy < 0.0 && (loc.y + dy) <= b.min_y + 1.0,
+                Side::Below => dy > 0.0 && (loc.y + dy) >= b.max_y - 1.0,
             };
             if hit {
                 state.enter_remote(loc, rw, rh);
+                // SAFETY: Valid `CGEventRef`; nullifying type ensures WindowServer drops it.
+                unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
                 return std::ptr::null_mut();
             }
         }
@@ -514,6 +528,8 @@ unsafe extern "C" fn event_tap_callback(
             };
             if returned {
                 state.release_to_local();
+                // SAFETY: Valid `CGEventRef`; nullifying type ensures WindowServer drops it.
+                unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
                 return std::ptr::null_mut();
             }
 
@@ -523,6 +539,10 @@ unsafe extern "C" fn event_tap_callback(
                 x: state.rx,
                 y: state.ry,
             });
+            // SAFETY: Keep the hidden cursor pinned at the center of the desktop
+            // without CGAssociateMouseAndMouseCursorPosition(false), which breaks
+            // when unfocused on modern macOS.
+            unsafe { CGWarpMouseCursorPosition(state.hold_pt) };
         }
         K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_LEFT_MOUSE_UP => {
             let _ = state.shared.out_tx.send(ClientMsg::PointerButton {
@@ -610,6 +630,8 @@ unsafe extern "C" fn event_tap_callback(
             // Built-in Shift+Esc release hotkey returns control immediately.
             if pressed && keycode == 0x35 && (flags & K_CG_FLAG_SHIFT) != 0 {
                 state.release_to_local();
+                // SAFETY: Valid `CGEventRef`; nullifying type ensures WindowServer drops it.
+                unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
                 return std::ptr::null_mut();
             }
 
@@ -664,6 +686,8 @@ unsafe extern "C" fn event_tap_callback(
         _ => {}
     }
 
+    // SAFETY: Valid `CGEventRef`; nullifying type ensures WindowServer drops it.
+    unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
     std::ptr::null_mut()
 }
 
@@ -704,10 +728,15 @@ impl EventTapGuard {
                     | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
                     | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
 
+                let bounds = local_desktop_bounds();
                 let mut state = Box::new(TapState {
                     shared,
                     tap_port: std::ptr::null_mut(),
-                    bounds: local_desktop_bounds(),
+                    bounds,
+                    hold_pt: CGPoint {
+                        x: (bounds.min_x + bounds.max_x) * 0.5,
+                        y: (bounds.min_y + bounds.max_y) * 0.5,
+                    },
                     rx: 0.0,
                     ry: 0.0,
                     rw: 1.0,
@@ -722,7 +751,7 @@ impl EventTapGuard {
                 // alive for the full duration of `CFRunLoopRun`.
                 let tap = unsafe {
                     CGEventTapCreate(
-                        K_CG_HID_EVENT_TAP,
+                        K_CG_SESSION_EVENT_TAP,
                         K_CG_HEAD_INSERT_EVENT_TAP,
                         K_CG_EVENT_TAP_OPTION_DEFAULT,
                         mask,
@@ -752,8 +781,7 @@ impl EventTapGuard {
 
                     // Always restore cursor state before tearing down.
                     state.release_to_local();
-                    CGAssociateMouseAndMouseCursorPosition(true);
-                    CGDisplayShowCursor(CGMainDisplayID());
+                    gliff_cursor_show();
                     CGEventTapEnable(tap, false);
                     CFRelease(source);
                     CFRelease(tap);

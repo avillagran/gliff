@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -98,8 +99,8 @@ bool gliff_tray_show(const char *tooltip_utf8, GliffTrayClickFn on_click, void *
 }
 
 void gliff_enable_background_cursor(void) {
-    typedef int CGSConnectionID;
-    typedef CGSConnectionID (*CGSMainConnectionIDFn)(void);
+    typedef uint32_t CGSConnectionID;
+    typedef CGSConnectionID (*CGSDefaultConnectionFn)(void);
     typedef int (*CGSSetConnectionPropertyFn)(
         CGSConnectionID cid,
         CGSConnectionID target_cid,
@@ -107,21 +108,40 @@ void gliff_enable_background_cursor(void) {
         CFTypeRef value
     );
 
-    static CGSMainConnectionIDFn main_cid = NULL;
+    static CGSDefaultConnectionFn default_conn = NULL;
     static CGSSetConnectionPropertyFn set_prop = NULL;
+    static CGEventSourceRef session_source = NULL;
     static dispatch_once_t once_token;
     dispatch_once(&once_token, ^{
-        main_cid = (CGSMainConnectionIDFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
-        if (main_cid == NULL) {
-            main_cid = (CGSMainConnectionIDFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+        default_conn = (CGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+        if (default_conn == NULL) {
+            default_conn = (CGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
         }
         set_prop = (CGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+        session_source = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+        if (session_source != NULL) {
+            // Match lan-mouse: lower post-warp suppression from 0.25s to 0.05s
+            // so CGWarpMouseCursorPosition never stalls pointer flow.
+            CGEventSourceSetLocalEventsSuppressionInterval(session_source, 0.05);
+        }
     });
-    if (main_cid == NULL || set_prop == NULL) {
-        return;
+    if (default_conn != NULL && set_prop != NULL) {
+        CGSConnectionID cid = default_conn();
+        set_prop(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
     }
-    CGSConnectionID cid = main_cid();
-    set_prop(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+}
+
+void gliff_cursor_hide(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gliff_enable_background_cursor();
+        CGDisplayHideCursor(CGMainDisplayID());
+    });
+}
+
+void gliff_cursor_show(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGDisplayShowCursor(CGMainDisplayID());
+    });
 }
 
 void gliff_tray_hide(void) {
