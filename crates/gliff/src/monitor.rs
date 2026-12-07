@@ -1,13 +1,16 @@
-//! Header screen/edge-control controller (Hyprland on Linux; hidden stub on
-//! macOS and Windows where Gliff acts as viewer/receiver).
+//! Header screen/edge-control controller:
+//! - Linux: Hyprland use-as-screen + edge-control + sound + tray (`monitor_linux`)
+//! - macOS: CoreGraphics `CGEventTap` edge-control + side settings (`monitor_macos`)
+//! - Other platforms: hidden stub
 
 #[cfg(target_os = "linux")]
 pub use crate::monitor_linux::{Controller, Settings};
-
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub use crate::monitor_macos::{Controller, Settings};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use stub::{Controller, Settings};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod stub {
     use std::rc::Rc;
 

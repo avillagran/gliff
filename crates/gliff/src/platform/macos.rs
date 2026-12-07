@@ -6,7 +6,7 @@ use super::{gdk_key_to_evdev, KEY_LEFTMETA, KEY_RIGHTMETA};
 
 /// Cocoa keyboard events carry Carbon virtual key codes.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(super) fn macos_keycode_to_evdev(keycode: u32, key: Key) -> Option<u32> {
+pub(crate) fn macos_keycode_to_evdev(keycode: u32, key: Key) -> Option<u32> {
     Some(match keycode {
         0x00 => 30,            // A
         0x01 => 31,            // S

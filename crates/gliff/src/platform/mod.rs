@@ -9,7 +9,7 @@ use gtk4::gdk::Key;
 #[cfg(target_os = "linux")]
 pub use linux::ShortcutInhibitor;
 #[cfg(target_os = "macos")]
-pub use macos::ShortcutInhibitor;
+pub use macos::{macos_keycode_to_evdev, ShortcutInhibitor};
 #[cfg(windows)]
 pub use windows::ShortcutInhibitor;
 

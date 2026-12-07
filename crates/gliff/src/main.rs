@@ -15,6 +15,8 @@ mod clipboard;
 mod clipboard_ui;
 #[cfg(target_os = "linux")]
 mod control;
+#[cfg(target_os = "macos")]
+mod control_macos;
 #[cfg(target_os = "linux")]
 mod display;
 mod foreign_ui;
@@ -22,6 +24,8 @@ mod keymap;
 mod monitor;
 #[cfg(target_os = "linux")]
 mod monitor_linux;
+#[cfg(target_os = "macos")]
+mod monitor_macos;
 mod net;
 mod paintable;
 mod platform;

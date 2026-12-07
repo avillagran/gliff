@@ -5,7 +5,14 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=../../pkgbuild/gliff.ico");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        return;
+    }
+    if target_os != "windows" {
         return;
     }
 
