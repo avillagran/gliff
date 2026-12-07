@@ -120,9 +120,14 @@ void gliff_enable_background_cursor(void) {
         set_prop = (CGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
         session_source = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
         if (session_source != NULL) {
-            // Match lan-mouse: lower post-warp suppression from 0.25s to 0.05s
-            // so CGWarpMouseCursorPosition never stalls pointer flow.
-            CGEventSourceSetLocalEventsSuppressionInterval(session_source, 0.05);
+            // Match Input Leap / Synergy: eliminate post-warp 250ms/50ms stall
+            // and keep local hardware events flowing during warp suppression.
+            CGEventSourceSetLocalEventsSuppressionInterval(session_source, 0.0001);
+            CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+                session_source,
+                kCGEventFilterMaskPermitAllEvents,
+                kCGEventSuppressionStateSuppressionInterval
+            );
         }
     });
     if (default_conn != NULL && set_prop != NULL) {
@@ -135,12 +140,17 @@ void gliff_cursor_hide(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         gliff_enable_background_cursor();
         CGDisplayHideCursor(CGMainDisplayID());
+        // Forces WindowServer to apply cursor visibility immediately even in background
+        // (same workaround used by Synergy / Input Leap / Deskflow).
+        CGAssociateMouseAndMouseCursorPosition(true);
     });
 }
 
 void gliff_cursor_show(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        gliff_enable_background_cursor();
         CGDisplayShowCursor(CGMainDisplayID());
+        CGAssociateMouseAndMouseCursorPosition(true);
     });
 }
 

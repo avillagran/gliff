@@ -342,6 +342,7 @@ struct TapState {
     last_flags: u64,
     held_keys: BTreeSet<u32>,
     last_returned: Option<Instant>,
+    entered_at: Option<Instant>,
 }
 
 impl TapState {
@@ -419,6 +420,7 @@ impl TapState {
             }
         }
         self.shared.remote_active.store(true, Ordering::Release);
+        self.entered_at = Some(Instant::now());
         // SAFETY: Hide cursor on the AppKit main queue (with SetsCursorInBackground)
         // and warp the hidden cursor to the center of the desktop so macOS never
         // clamps mouse deltas against a display border even when unfocused.
@@ -521,38 +523,56 @@ unsafe extern "C" fn event_tap_callback(
         | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
         | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
             // SAFETY: Valid `CGEventRef` delivered to our event tap callback.
-            let (dx, dy) = unsafe {
+            let (loc, dx, dy) = unsafe {
                 (
+                    CGEventGetLocation(event),
                     CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as f64,
                     CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as f64,
                 )
             };
-            state.rx += dx;
-            state.ry += dy;
 
-            let returned = match state.shared.side {
-                Side::Right => state.rx < 0.0,
-                Side::Left => state.rx > state.rw,
-                Side::Below => state.ry < 0.0,
-                Side::Above => state.ry > state.rh,
-            };
-            if returned {
-                state.release_to_local();
-                // SAFETY: Valid `CGEventRef`; nullifying type ensures WindowServer drops it.
-                unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
-                return std::ptr::null_mut();
+            // Filter bogus warp deltas (e.g. edge -> center jump after enter_remote,
+            // same guard as Input Leap / Synergy's bogusZoneSize check).
+            let b = state.bounds;
+            let max_dx = ((b.max_x - b.min_x) * 0.35).max(250.0);
+            let max_dy = ((b.max_y - b.min_y) * 0.35).max(250.0);
+            let fresh_enter = state
+                .entered_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(50));
+            let bogus = dx.abs() > max_dx
+                || dy.abs() > max_dy
+                || (fresh_enter && (dx.abs() > 100.0 || dy.abs() > 100.0));
+
+            if !bogus {
+                state.rx += dx;
+                state.ry += dy;
+
+                let returned = match state.shared.side {
+                    Side::Right => state.rx < 0.0,
+                    Side::Left => state.rx > state.rw,
+                    Side::Below => state.ry < 0.0,
+                    Side::Above => state.ry > state.rh,
+                };
+                if returned {
+                    state.release_to_local();
+                    // SAFETY: Valid `CGEventRef`; nullifying type ensures WindowServer drops it.
+                    unsafe { CGEventSetType(event, K_CG_EVENT_NULL) };
+                    return std::ptr::null_mut();
+                }
+
+                state.rx = state.rx.clamp(0.0, state.rw);
+                state.ry = state.ry.clamp(0.0, state.rh);
+                let _ = state.shared.out_tx.send(ClientMsg::PointerMotion {
+                    x: state.rx,
+                    y: state.ry,
+                });
             }
 
-            state.rx = state.rx.clamp(0.0, state.rw);
-            state.ry = state.ry.clamp(0.0, state.rh);
-            let _ = state.shared.out_tx.send(ClientMsg::PointerMotion {
-                x: state.rx,
-                y: state.ry,
-            });
-            // SAFETY: Keep the hidden cursor pinned at the center of the desktop
-            // without CGAssociateMouseAndMouseCursorPosition(false), which breaks
-            // when unfocused on modern macOS.
-            unsafe { CGWarpMouseCursorPosition(state.hold_pt) };
+            // Re-center only if WindowServer moved the local cursor away from hold_pt.
+            if (loc.x - state.hold_pt.x).abs() > 2.0 || (loc.y - state.hold_pt.y).abs() > 2.0 {
+                // SAFETY: Pins the hidden cursor at the center of the desktop.
+                unsafe { CGWarpMouseCursorPosition(state.hold_pt) };
+            }
         }
         K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_LEFT_MOUSE_UP => {
             let _ = state.shared.out_tx.send(ClientMsg::PointerButton {
@@ -754,6 +774,7 @@ impl EventTapGuard {
                     last_flags: 0,
                     held_keys: BTreeSet::new(),
                     last_returned: None,
+                    entered_at: None,
                 });
                 let state_ptr = (&mut *state as *mut TapState) as *mut c_void;
 
