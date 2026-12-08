@@ -454,7 +454,7 @@ async fn save_key_passphrase(key_path: &Path, passphrase: String) -> anyhow::Res
     Ok(())
 }
 
-fn ensure_local_public_key() -> anyhow::Result<String> {
+pub(crate) fn ensure_local_public_key() -> anyhow::Result<String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -470,6 +470,11 @@ fn ensure_local_public_key() -> anyhow::Result<String> {
         }
     }
     std::fs::create_dir_all(&ssh_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let key_path = ssh_dir.join("id_ed25519");
     let status = std::process::Command::new("ssh-keygen")
         .args(["-t", "ed25519", "-N", "", "-f"])

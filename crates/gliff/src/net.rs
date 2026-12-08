@@ -534,6 +534,13 @@ impl Worker {
                 .await
                 .context("cannot start SSH authentication helper")?;
                 target.askpass = Some(broker.config());
+                // Embedded `gliff-win` / `gliff-osx` servers (port 2222) use
+                // public-key auth only (with a 1-click approval alert on the
+                // remote desktop). Make sure brand-new users have an SSH key to
+                // offer instead of failing immediately with Permission denied.
+                if gliff_transport::split_host_port(&target.host).1 == Some(2222) {
+                    let _ = askpass::ensure_local_public_key();
+                }
                 let ssh_target_for_save = target.clone();
                 let mut ssh = spawn_ssh(target)?;
                 let stderr_tail = ssh.stderr_tail();
