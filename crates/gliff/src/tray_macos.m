@@ -37,6 +37,30 @@ static NSString *const kGliffShowWindowNotification = @"com.omacom.gliff.showWin
 
 static NSStatusItem *g_status_item = nil;
 static GliffTrayTarget *g_tray_target = nil;
+static id<NSObject> g_tray_activity = nil;
+
+void *gliff_begin_latency_critical_activity(void) {
+    @autoreleasepool {
+        NSActivityOptions opts =
+            NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+        id<NSObject> token = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:opts
+                              reason:@"Active Gliff remote control session"];
+        return token ? (void *)CFBridgingRetain(token) : NULL;
+    }
+}
+
+void gliff_end_latency_critical_activity(void *token) {
+    if (token == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        id<NSObject> obj = CFBridgingRelease(token);
+        if (obj != nil) {
+            [[NSProcessInfo processInfo] endActivity:obj];
+        }
+    }
+}
 
 static NSImage *gliff_make_tray_icon(void) {
     NSImage *img = [NSImage imageWithSize:NSMakeSize(18.0, 18.0)
@@ -157,6 +181,13 @@ bool gliff_tray_show(const char *status_utf8, GliffTrayActionFn on_action, void 
         if (NSApp != nil) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         }
+        if (g_tray_activity == nil) {
+            NSActivityOptions opts =
+                NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+            g_tray_activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:opts
+                                  reason:@"Gliff background tray remote control"];
+        }
         return true;
     }
 }
@@ -226,6 +257,10 @@ void gliff_tray_hide(void) {
         if (g_status_item != nil) {
             [[NSStatusBar systemStatusBar] removeStatusItem:g_status_item];
             g_status_item = nil;
+        }
+        if (g_tray_activity != nil) {
+            [[NSProcessInfo processInfo] endActivity:g_tray_activity];
+            g_tray_activity = nil;
         }
         if (NSApp != nil) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];

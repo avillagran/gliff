@@ -253,6 +253,8 @@ extern "C" {
     fn gliff_enable_background_cursor();
     fn gliff_cursor_hide();
     fn gliff_cursor_show();
+    fn gliff_begin_latency_critical_activity() -> *mut c_void;
+    fn gliff_end_latency_critical_activity(token: *mut c_void);
 }
 
 fn check_accessibility(prompt: bool) -> bool {
@@ -343,6 +345,7 @@ struct TapState {
     held_keys: BTreeSet<u32>,
     last_returned: Option<Instant>,
     entered_at: Option<Instant>,
+    warped_at: Option<Instant>,
 }
 
 impl TapState {
@@ -539,9 +542,12 @@ unsafe extern "C" fn event_tap_callback(
             let fresh_enter = state
                 .entered_at
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(50));
+            let fresh_warp = state
+                .warped_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(25));
             let bogus = dx.abs() > max_dx
                 || dy.abs() > max_dy
-                || (fresh_enter && (dx.abs() > 100.0 || dy.abs() > 100.0));
+                || ((fresh_enter || fresh_warp) && (dx.abs() > 100.0 || dy.abs() > 100.0));
 
             if !bogus {
                 state.rx += dx;
@@ -568,10 +574,20 @@ unsafe extern "C" fn event_tap_callback(
                 });
             }
 
-            // Re-center only if WindowServer moved the local cursor away from hold_pt.
-            if (loc.x - state.hold_pt.x).abs() > 2.0 || (loc.y - state.hold_pt.y).abs() > 2.0 {
+            // Re-center only if WindowServer let the hidden cursor drift near a
+            // display border (or far from hold_pt), avoiding a WindowServer warp
+            // IPC on every mouse motion event.
+            let margin = 80.0;
+            let near_border = loc.x < b.min_x + margin
+                || loc.x > b.max_x - margin
+                || loc.y < b.min_y + margin
+                || loc.y > b.max_y - margin;
+            let far_from_hold =
+                (loc.x - state.hold_pt.x).abs() > 200.0 || (loc.y - state.hold_pt.y).abs() > 200.0;
+            if near_border || far_from_hold {
                 // SAFETY: Pins the hidden cursor at the center of the desktop.
                 unsafe { CGWarpMouseCursorPosition(state.hold_pt) };
+                state.warped_at = Some(Instant::now());
             }
         }
         K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_LEFT_MOUSE_UP => {
@@ -723,6 +739,7 @@ unsafe extern "C" fn event_tap_callback(
 
 struct EventTapGuard {
     run_loop: Arc<Mutex<Option<usize>>>,
+    activity_token: usize,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -734,8 +751,12 @@ impl EventTapGuard {
             );
         }
         // SAFETY: Configures CoreGraphics connection so background cursor hide
-        // works even while Gliff is unfocused or hidden in the menu bar tray.
-        unsafe { gliff_enable_background_cursor() };
+        // works even while Gliff is unfocused or hidden in the menu bar tray,
+        // and disables macOS App Nap while edge control is running.
+        let activity_token = unsafe {
+            gliff_enable_background_cursor();
+            gliff_begin_latency_critical_activity() as usize
+        };
         let run_loop = Arc::new(Mutex::new(None::<usize>));
         let rl_slot = run_loop.clone();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<anyhow::Result<()>>(1);
@@ -775,6 +796,7 @@ impl EventTapGuard {
                     held_keys: BTreeSet::new(),
                     last_returned: None,
                     entered_at: None,
+                    warped_at: None,
                 });
                 let state_ptr = (&mut *state as *mut TapState) as *mut c_void;
 
@@ -823,10 +845,17 @@ impl EventTapGuard {
             })
             .context("spawn macOS edge tap thread")?;
 
-        ready_rx.recv().context("macOS edge tap exited early")??;
+        if let Err(err) = ready_rx.recv().context("macOS edge tap exited early").and_then(|r| r) {
+            if activity_token != 0 {
+                // SAFETY: Releases the NSProcessInfo activity token acquired above.
+                unsafe { gliff_end_latency_critical_activity(activity_token as *mut c_void) };
+            }
+            return Err(err);
+        }
 
         Ok(Self {
             run_loop,
+            activity_token,
             join: Some(join),
         })
     }
@@ -840,6 +869,11 @@ impl Drop for EventTapGuard {
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+        if self.activity_token != 0 {
+            // SAFETY: Releases the NSProcessInfo activity token acquired in `start`.
+            unsafe { gliff_end_latency_critical_activity(self.activity_token as *mut c_void) };
+            self.activity_token = 0;
         }
     }
 }
@@ -1003,8 +1037,28 @@ async fn connect_once(
                     _ => {}
                 }
             }
-            Some(cmd) = out_rx.recv() => {
-                writer.write_msg(&cmd).await?;
+            Some(mut cmd) = out_rx.recv() => {
+                // Coalesce consecutive queued PointerMotion updates so high-rate
+                // mice and transient Wi-Fi hiccups snap directly to the latest
+                // cursor position without replaying stale frames, while keeping
+                // strict ordering relative to clicks, scroll, and key events.
+                if matches!(cmd, ClientMsg::PointerMotion { .. }) {
+                    let mut trailing = None;
+                    while let Ok(next) = out_rx.try_recv() {
+                        if matches!(next, ClientMsg::PointerMotion { .. }) {
+                            cmd = next;
+                        } else {
+                            trailing = Some(next);
+                            break;
+                        }
+                    }
+                    writer.write_msg(&cmd).await?;
+                    if let Some(next) = trailing {
+                        writer.write_msg(&next).await?;
+                    }
+                } else {
+                    writer.write_msg(&cmd).await?;
+                }
             }
             _ = keepalive.tick() => {
                 if last_heard.elapsed() > SILENCE {
