@@ -2083,8 +2083,10 @@ fn ask_login(ui: Rc<App>, s: Rc<Session>, refused: Option<String>) {
     });
 }
 
-/// After an ssh machine failed to let ssh in, look for RDP and RustDesk on
-/// it, once, and offer to use what answers.
+/// After an ssh machine failed to let ssh in, first check if a Gliff embedded
+/// SSH server (`gliff-win` / `gliff-osx`) is listening on port 2222 and switch
+/// automatically; otherwise look for RDP and RustDesk and offer to use what
+/// answers.
 fn probe_foreign(ui: Rc<App>, s: Rc<Session>) {
     let Endpoint::Ssh(target) = &s.endpoint else {
         return;
@@ -2100,8 +2102,50 @@ fn probe_foreign(ui: Rc<App>, s: Rc<Session>) {
     {
         return;
     }
-    let host = target.host.clone();
+    let orig_target = target.clone();
+    let host = orig_target.host.clone();
     glib::spawn_future_local(async move {
+        // Fast auto-switch to port 2222 when `gliff-win` or `gliff-osx` answers there.
+        if gliff_transport::split_host_port(&host).1.is_none() {
+            let probe_host = host.clone();
+            let is_gliff_2222 = gtk::gio::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .is_some_and(|rt| {
+                        rt.block_on(gliff_transport::probe_gliff_ssh_port(&probe_host, 2222))
+                    })
+            })
+            .await
+            .unwrap_or(false);
+
+            if is_gliff_2222 {
+                // It connected meanwhile, or the tab was closed.
+                if s.connected.get()
+                    || find_session(&ui, &s.name).is_none_or(|o| !Rc::ptr_eq(&o, &s))
+                {
+                    return;
+                }
+                let new_name = gliff_transport::with_ssh_port(&host, 2222);
+                tracing::info!(machine = %s.name, target = %new_name, "found Gliff SSH server on port 2222; switching automatically");
+                let mut next_target = orig_target;
+                next_target.host = new_name.clone();
+                update_config(&ui, |c| c.rename(&s.name, &new_name));
+                stop_session(&ui, &s.name);
+                match find_session(&ui, &new_name) {
+                    Some(open) => show_session(&ui, &open),
+                    None => open_session(&ui, Endpoint::Ssh(next_target)),
+                }
+                show_address_bar(&ui, false);
+                show_hint(
+                    &ui,
+                    &format!("Found Gliff server on port 2222 — connecting to {new_name}"),
+                );
+                return;
+            }
+        }
+
         let Some(kind) = foreign_ui::probe(&host).await else {
             return;
         };

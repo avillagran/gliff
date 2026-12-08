@@ -140,6 +140,57 @@ pub fn split_host_port(spec: &str) -> (String, Option<u16>) {
     (trimmed.to_owned(), None)
 }
 
+/// Append `:port` to an SSH host specification (wrapping bare IPv6 literals in
+/// `[...]`) so callers can switch a host without an explicit port to e.g. `:2222`.
+pub fn with_ssh_port(spec: &str, port: u16) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || split_host_port(trimmed).1.is_some() {
+        return trimmed.to_owned();
+    }
+    let (user_prefix, host_part) = match trimmed.rsplit_once('@') {
+        Some((u, h)) => (format!("{u}@"), h),
+        None => (String::new(), trimmed),
+    };
+    if host_part.contains(':') && !host_part.starts_with('[') {
+        format!("{user_prefix}[{host_part}]:{port}")
+    } else {
+        format!("{user_prefix}{host_part}:{port}")
+    }
+}
+
+/// Probe `ssh_host` on `port` (e.g. `2222`) and return `true` if a Gliff
+/// embedded SSH server (`gliff-win` or `gliff-osx`, banner `SSH-2.0-gliff...`)
+/// answers within a short timeout.
+pub async fn probe_gliff_ssh_port(ssh_host: &str, port: u16) -> bool {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    let (clean, existing_port) = split_host_port(ssh_host);
+    if existing_port.is_some() || clean.is_empty() || clean.contains("://") {
+        return false;
+    }
+    let bare = clean
+        .rsplit_once('@')
+        .map_or(clean.as_str(), |(_, h)| h)
+        .trim_matches(|c| c == '[' || c == ']');
+    if bare.is_empty() || bare.starts_with('-') {
+        return false;
+    }
+    let Ok(Ok(mut stream)) = timeout(
+        Duration::from_millis(750),
+        tokio::net::TcpStream::connect((bare, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(Ok(n)) = timeout(Duration::from_millis(500), stream.read(&mut buf)).await else {
+        return false;
+    };
+    buf[..n].starts_with(b"SSH-2.0-gliff")
+}
+
 fn ssh_command(target: &SshTarget) -> Command {
     let (host, port) = split_host_port(&target.host);
     let mut cmd = Command::new("ssh");
@@ -374,5 +425,47 @@ mod tests {
         assert_eq!(args[p_idx + 1], "2222");
         let host_idx = args.iter().position(|a| *a == "Kuyen@192.168.1.75").unwrap();
         assert_eq!(args[host_idx - 1], "--");
+    }
+
+    #[test]
+    fn formats_host_with_port() {
+        assert_eq!(with_ssh_port("192.168.1.75", 2222), "192.168.1.75:2222");
+        assert_eq!(
+            with_ssh_port("2@192.168.1.75", 2222),
+            "2@192.168.1.75:2222"
+        );
+        assert_eq!(with_ssh_port("fe80::1", 2222), "[fe80::1]:2222");
+        assert_eq!(
+            with_ssh_port("user@fe80::1", 2222),
+            "user@[fe80::1]:2222"
+        );
+        assert_eq!(
+            with_ssh_port("192.168.1.75:2222", 2222),
+            "192.168.1.75:2222"
+        );
+    }
+
+    #[tokio::test]
+    async fn probes_gliff_ssh_banner_and_rejects_other_servers() {
+        use tokio::io::AsyncWriteExt;
+
+        let gliff_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gliff_port = gliff_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = gliff_listener.accept().await {
+                let _ = s.write_all(b"SSH-2.0-gliff_win\r\n").await;
+            }
+        });
+        assert!(probe_gliff_ssh_port("127.0.0.1", gliff_port).await);
+
+        let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = other_listener.accept().await {
+                let _ = s.write_all(b"SSH-2.0-OpenSSH_9.9\r\n").await;
+            }
+        });
+        assert!(!probe_gliff_ssh_port("127.0.0.1", other_port).await);
+        assert!(!probe_gliff_ssh_port("127.0.0.1:2222", gliff_port).await);
     }
 }
