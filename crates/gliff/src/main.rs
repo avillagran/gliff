@@ -556,7 +556,8 @@ fn build_ui(
         })
         .build();
     let entry = gtk::Entry::builder()
-        .placeholder_text("user@host")
+        .placeholder_text("user@host or ip:2222")
+        .tooltip_text("Linux: user@host · Windows / macOS (gliff-win / gliff-osx): ip:2222")
         .width_chars(32)
         .build();
     let connect_btn = gtk::Button::builder()

@@ -102,7 +102,46 @@ pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
     })
 }
 
+/// Split an optional trailing `:port` from an SSH host specification so users
+/// can type `192.168.1.75:2222`, `user@192.168.1.75:2222`, or `[::1]:2222`
+/// directly in Gliff without editing `~/.ssh/config`.
+///
+/// Bare IPv6 literals (`fe80::1`) and `ssh://` URIs are left untouched.
+pub fn split_host_port(spec: &str) -> (String, Option<u16>) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return (trimmed.to_owned(), None);
+    }
+    let (user_prefix, host_part) = match trimmed.rsplit_once('@') {
+        Some((u, h)) => (format!("{u}@"), h),
+        None => (String::new(), trimmed),
+    };
+    if let Some(rest) = host_part.strip_prefix('[') {
+        if let Some((ipv6, port_str)) = rest.split_once("]:") {
+            if !ipv6.is_empty() {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    if port > 0 {
+                        return (format!("{user_prefix}{ipv6}"), Some(port));
+                    }
+                }
+            }
+        }
+        return (trimmed.to_owned(), None);
+    }
+    if let Some((host, port_str)) = host_part.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                if port > 0 {
+                    return (format!("{user_prefix}{host}"), Some(port));
+                }
+            }
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
 fn ssh_command(target: &SshTarget) -> Command {
+    let (host, port) = split_host_port(&target.host);
     let mut cmd = Command::new("ssh");
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -120,6 +159,9 @@ fn ssh_command(target: &SshTarget) -> Command {
             .arg("-o")
             .arg("AddKeysToAgent=yes");
     }
+    if let Some(port) = port {
+        cmd.arg("-p").arg(port.to_string());
+    }
     cmd.args(&target.ssh_args);
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
@@ -128,7 +170,7 @@ fn ssh_command(target: &SshTarget) -> Command {
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
     }
     cmd.arg("--")
-        .arg(&target.host)
+        .arg(&host)
         .arg(&target.server_bin)
         .arg("--stdio")
         .args(&target.server_args);
@@ -146,6 +188,7 @@ fn ssh_command(target: &SshTarget) -> Command {
 /// Remove stale `known_hosts` entries for `host` (resolving its effective
 /// `HostName` and `Port` via `ssh -G` so aliases and non-22 ports are handled).
 pub fn clear_known_host(host: &str, ssh_args: &[String]) -> std::io::Result<()> {
+    let (clean_host, explicit_port) = split_host_port(host);
     let mut targets = Vec::<String>::new();
     let mut g = std::process::Command::new("ssh");
     #[cfg(windows)]
@@ -153,11 +196,14 @@ pub fn clear_known_host(host: &str, ssh_args: &[String]) -> std::io::Result<()> 
         use std::os::windows::process::CommandExt;
         g.creation_flags(CREATE_NO_WINDOW);
     }
+    g.arg("-G");
+    if let Some(port) = explicit_port {
+        g.arg("-p").arg(port.to_string());
+    }
     if let Ok(out) = g
-        .arg("-G")
         .args(ssh_args)
         .arg("--")
-        .arg(host)
+        .arg(&clean_host)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -181,9 +227,21 @@ pub fn clear_known_host(host: &str, ssh_args: &[String]) -> std::io::Result<()> 
             targets.push(hn);
         }
     }
-    let raw_host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host).trim();
-    if !raw_host.is_empty() && !targets.iter().any(|t| t == raw_host) {
-        targets.push(raw_host.to_owned());
+    let raw_host = clean_host
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(&clean_host)
+        .trim();
+    if !raw_host.is_empty() {
+        if let Some(p) = explicit_port.filter(|p| *p != 22) {
+            let bracketed = format!("[{raw_host}]:{p}");
+            if !targets.iter().any(|t| t == &bracketed) {
+                targets.push(bracketed);
+            }
+        }
+        if !targets.iter().any(|t| t == raw_host) {
+            targets.push(raw_host.to_owned());
+        }
     }
     for entry in targets {
         let mut cmd = std::process::Command::new("ssh-keygen");
@@ -205,17 +263,21 @@ pub fn clear_known_host(host: &str, ssh_args: &[String]) -> std::io::Result<()> 
 /// Whether ssh's effective StrictHostKeyChecking for this host is the default
 /// `ask`, i.e. neither ssh config nor ssh_args set it.
 fn host_key_checking_is_default(target: &SshTarget) -> bool {
+    let (host, port) = split_host_port(&target.host);
     let mut cmd = std::process::Command::new("ssh");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.arg("-G");
+    if let Some(port) = port {
+        cmd.arg("-p").arg(port.to_string());
+    }
     let Ok(out) = cmd
-        .arg("-G")
         .args(&target.ssh_args)
         .arg("--")
-        .arg(&target.host)
+        .arg(&host)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -274,5 +336,43 @@ mod tests {
             .collect();
         let host = args.iter().position(|a| *a == target.host).unwrap();
         assert_eq!(args[host - 1], "--");
+    }
+
+    #[test]
+    fn splits_host_and_port_for_inline_ssh_ports() {
+        assert_eq!(
+            split_host_port("192.168.1.75:2222"),
+            ("192.168.1.75".into(), Some(2222))
+        );
+        assert_eq!(
+            split_host_port("Kuyen@192.168.1.75:2222"),
+            ("Kuyen@192.168.1.75".into(), Some(2222))
+        );
+        assert_eq!(
+            split_host_port("2@192.168.1.75:2222"),
+            ("2@192.168.1.75".into(), Some(2222))
+        );
+        assert_eq!(
+            split_host_port("user@[::1]:2222"),
+            ("user@::1".into(), Some(2222))
+        );
+        assert_eq!(split_host_port("fe80::1"), ("fe80::1".into(), None));
+        assert_eq!(
+            split_host_port("ssh://user@192.168.1.75:2222"),
+            ("ssh://user@192.168.1.75:2222".into(), None)
+        );
+        assert_eq!(split_host_port("winpc"), ("winpc".into(), None));
+
+        let target = SshTarget::new("Kuyen@192.168.1.75:2222");
+        let cmd = ssh_command(&target);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        let p_idx = args.iter().position(|a| *a == "-p").unwrap();
+        assert_eq!(args[p_idx + 1], "2222");
+        let host_idx = args.iter().position(|a| *a == "Kuyen@192.168.1.75").unwrap();
+        assert_eq!(args[host_idx - 1], "--");
     }
 }

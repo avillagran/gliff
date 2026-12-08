@@ -54,6 +54,7 @@ impl Protocol {
 
     fn placeholder(self) -> &'static str {
         match self {
+            Protocol::Ssh => "user@host or ip:2222",
             Protocol::Foreign(Kind::RustDesk) => "host",
             _ => "user@host",
         }

@@ -579,6 +579,22 @@ impl Worker {
                             return Err(ServerMissing.into());
                         }
                     }
+                    if tail.contains("port 22:")
+                        && (tail.contains("Connection refused")
+                            || tail.contains("Operation timed out")
+                            || tail.contains("Connection timed out"))
+                        && gliff_transport::split_host_port(&target.host).1.is_none()
+                    {
+                        let first_line = tail
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("SSH connection failed on port 22");
+                        return Err(anyhow::anyhow!(
+                            "{first_line}\nTip: Connecting to Windows or macOS (gliff-win / gliff-osx)? Try {}:2222",
+                            target.host
+                        ));
+                    }
                 }
                 result
             }
