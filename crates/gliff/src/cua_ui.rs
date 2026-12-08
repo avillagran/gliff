@@ -1,0 +1,451 @@
+//! The header's computer-use (CUA) popover for the shown ssh machine: the
+//! host's status, and buttons to install the driver, copy the MCP client
+//! config, and pull the kill switch.
+//!
+//! Every query is an ssh exec run with `gio::Subprocess` (the argv and the
+//! port probe are prepared on gio's blocking pool), so the window never
+//! waits on the network.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
+use std::rc::Rc;
+
+use gliff_cua::{CuaCommand, CuaInstallResult, CuaStatus, CuaStopResult};
+use gliff_transport::{ssh_exec_argv, SshTarget};
+use gtk::gio;
+use gtk::glib;
+use gtk::prelude::*;
+use gtk4 as gtk;
+
+use crate::cua;
+
+const TOOLTIP: &str = "CUA Agent Control";
+const TOOLTIP_UNAVAILABLE: &str = "CUA Agent Control (for machines reached over ssh)";
+/// The rows of [`cua::status_rows`], in order.
+const ROWS: [&str; 5] = ["Host", "Computer use", "Driver", "Mode", "Agents"];
+/// A popover query gives up on an unreachable host after this many seconds.
+const CONNECT_TIMEOUT: &str = "ConnectTimeout=5";
+
+/// The ssh machine the popover talks to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub host: String,
+    pub server_bin: String,
+    pub ssh_args: Vec<String>,
+}
+
+impl From<&SshTarget> for Remote {
+    fn from(t: &SshTarget) -> Self {
+        Self {
+            host: t.host.clone(),
+            server_bin: t.server_bin.clone(),
+            ssh_args: t.ssh_args.clone(),
+        }
+    }
+}
+
+/// The header button and its popover.
+pub struct CuaControl {
+    button: gtk::MenuButton,
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    popover: gtk::Popover,
+    remote: RefCell<Option<Remote>>,
+    /// Bumped when the machine changes, so a late answer about the previous
+    /// one is dropped.
+    generation: Cell<u64>,
+    /// A status query is running.
+    querying: Cell<bool>,
+    /// An install or stop is running.
+    busy: Cell<bool>,
+    status: RefCell<Option<CuaStatus>>,
+    values: Vec<gtk::Label>,
+    guidance: gtk::Label,
+    message: gtk::Label,
+    install: gtk::Button,
+    copy: gtk::Button,
+    stop: gtk::Button,
+    refresh: gtk::Button,
+}
+
+impl CuaControl {
+    pub fn new() -> Self {
+        let title = gtk::Label::builder()
+            .label("Computer use")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        let grid = gtk::Grid::builder()
+            .column_spacing(12)
+            .row_spacing(4)
+            .build();
+        let values: Vec<gtk::Label> = ROWS
+            .iter()
+            .zip(0..)
+            .map(|(key, row)| {
+                let key = gtk::Label::builder()
+                    .label(*key)
+                    .xalign(0.0)
+                    .valign(gtk::Align::Start)
+                    .css_classes(["dim-label"])
+                    .build();
+                let value = gtk::Label::builder()
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .max_width_chars(32)
+                    .build();
+                grid.attach(&key, 0, row, 1, 1);
+                grid.attach(&value, 1, row, 1, 1);
+                value
+            })
+            .collect();
+        let note = |classes: &[&str]| {
+            gtk::Label::builder()
+                .xalign(0.0)
+                .wrap(true)
+                .max_width_chars(40)
+                .visible(false)
+                .css_classes(classes.to_vec())
+                .build()
+        };
+        let guidance = note(&["dim-label"]);
+        let message = note(&[]);
+        let install = gtk::Button::builder()
+            .label("Install CUA Driver")
+            .css_classes(["suggested-action"])
+            .visible(false)
+            .build();
+        let copy = gtk::Button::builder()
+            .label("Copy MCP Config")
+            .tooltip_text("Copy the MCP server entry that runs `gliff mcp` for this machine")
+            .build();
+        let stop = gtk::Button::builder()
+            .label("Stop CUA Agents")
+            .css_classes(["destructive-action"])
+            .tooltip_text("Kill switch: cut every agent session and stop the driver")
+            .visible(false)
+            .build();
+        let refresh = gtk::Button::builder().label("Refresh").build();
+
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(6)
+            .margin_end(6)
+            .build();
+        let buttons = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .build();
+        for b in [&install, &copy, &stop, &refresh] {
+            buttons.append(b);
+        }
+        content.append(&title);
+        content.append(&grid);
+        content.append(&guidance);
+        content.append(&message);
+        content.append(&buttons);
+        let popover = gtk::Popover::builder().child(&content).build();
+        let button = gtk::MenuButton::builder()
+            .icon_name("computer-symbolic")
+            .tooltip_text(TOOLTIP_UNAVAILABLE)
+            .popover(&popover)
+            .sensitive(false)
+            .build();
+
+        let inner = Rc::new(Inner {
+            popover,
+            remote: RefCell::new(None),
+            generation: Cell::new(0),
+            querying: Cell::new(false),
+            busy: Cell::new(false),
+            status: RefCell::new(None),
+            values,
+            guidance,
+            message,
+            install,
+            copy,
+            stop,
+            refresh,
+        });
+        connect(&inner);
+        show(&inner);
+        Self { button, inner }
+    }
+
+    pub fn widget(&self) -> &gtk::MenuButton {
+        &self.button
+    }
+
+    /// Follow the shown tab: an ssh machine, or `None` for anything else.
+    pub fn set_remote(&self, remote: Option<Remote>) {
+        let available = remote.is_some();
+        self.button.set_sensitive(available);
+        self.button.set_tooltip_text(Some(if available {
+            TOOLTIP
+        } else {
+            TOOLTIP_UNAVAILABLE
+        }));
+        let inner = &self.inner;
+        if *inner.remote.borrow() == remote {
+            return;
+        }
+        inner.generation.set(inner.generation.get() + 1);
+        inner.querying.set(false);
+        inner.busy.set(false);
+        *inner.remote.borrow_mut() = remote;
+        *inner.status.borrow_mut() = None;
+        set_message(inner, None);
+        show(inner);
+        if !available {
+            inner.popover.popdown();
+        } else if inner.popover.is_visible() {
+            refresh(inner);
+        }
+    }
+}
+
+fn connect(inner: &Rc<Inner>) {
+    let weak = Rc::downgrade(inner);
+    inner.popover.connect_show(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            refresh(&inner);
+        }
+    });
+    let weak = Rc::downgrade(inner);
+    inner.refresh.connect_clicked(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            refresh(&inner);
+        }
+    });
+    let weak = Rc::downgrade(inner);
+    inner.install.connect_clicked(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            act(&inner, CuaCommand::Install { version: None });
+        }
+    });
+    let weak = Rc::downgrade(inner);
+    inner.stop.connect_clicked(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            act(&inner, CuaCommand::Stop);
+        }
+    });
+    let weak = Rc::downgrade(inner);
+    inner.copy.connect_clicked(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            copy_config(&inner);
+        }
+    });
+}
+
+/// Ask the host for its status.
+fn refresh(inner: &Rc<Inner>) {
+    let Some(remote) = inner.remote.borrow().clone() else {
+        return;
+    };
+    if inner.querying.replace(true) {
+        return;
+    }
+    let generation = inner.generation.get();
+    show(inner);
+    let inner = inner.clone();
+    glib::spawn_future_local(async move {
+        let result = run(&remote, CuaCommand::Status)
+            .await
+            .and_then(|a| cua::interpret::<CuaStatus>(&remote.host, &a));
+        if inner.generation.get() != generation {
+            return;
+        }
+        inner.querying.set(false);
+        match result {
+            Ok(status) => *inner.status.borrow_mut() = Some(status),
+            Err(e) => {
+                *inner.status.borrow_mut() = None;
+                set_message(&inner, Some(&e));
+            }
+        }
+        show(&inner);
+    });
+}
+
+/// Run an install or the kill switch, then refresh the status.
+fn act(inner: &Rc<Inner>, cmd: CuaCommand) {
+    let Some(remote) = inner.remote.borrow().clone() else {
+        return;
+    };
+    if inner.busy.replace(true) {
+        return;
+    }
+    let generation = inner.generation.get();
+    set_message(
+        inner,
+        Some(match cmd {
+            CuaCommand::Install { .. } => "Installing cua-driver…",
+            _ => "Stopping computer use…",
+        }),
+    );
+    show(inner);
+    let inner = inner.clone();
+    glib::spawn_future_local(async move {
+        let answer = run(&remote, cmd.clone()).await;
+        if inner.generation.get() != generation {
+            return;
+        }
+        inner.busy.set(false);
+        let text = answer.and_then(|a| match cmd {
+            CuaCommand::Install { .. } => cua::interpret::<CuaInstallResult>(&remote.host, &a)
+                .map(|r| format!("Installed cua-driver {}.", r.version)),
+            _ => cua::interpret::<CuaStopResult>(&remote.host, &a).map(|r| cua::stop_message(&r)),
+        });
+        set_message(&inner, Some(&text.unwrap_or_else(|e| e)));
+        refresh(&inner);
+    });
+}
+
+fn copy_config(inner: &Inner) {
+    let Some(remote) = inner.remote.borrow().clone() else {
+        return;
+    };
+    let entry = cua::mcp_server_entry(&remote.host, &remote.server_bin);
+    inner.popover.clipboard().set_text(&entry);
+    set_message(
+        inner,
+        Some(&format!(
+            "Copied. Add it to your MCP client's mcpServers as \"{}\", or run `gliff mcp --config {}` for more forms.",
+            cua::mcp_server_name(&remote.host),
+            remote.host
+        )),
+    );
+}
+
+fn set_message(inner: &Inner, text: Option<&str>) {
+    inner.message.set_label(text.unwrap_or_default());
+    inner.message.set_visible(text.is_some());
+}
+
+/// Update every row and button from the state.
+fn show(inner: &Inner) {
+    let remote = inner.remote.borrow();
+    let status = inner.status.borrow();
+    let host = remote.as_ref().map_or("", |r| r.host.as_str());
+    let filler = if inner.querying.get() {
+        "Checking…"
+    } else {
+        "—"
+    };
+    let rows = match status.as_ref() {
+        Some(status) => cua::status_rows(host, status)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect(),
+        None => std::iter::once(host.to_owned())
+            .chain(std::iter::repeat_n(filler.to_owned(), ROWS.len() - 1))
+            .collect::<Vec<_>>(),
+    };
+    for (label, value) in inner.values.iter().zip(rows) {
+        label.set_label(&value);
+    }
+
+    let disabled = status.as_ref().filter(|s| !s.enabled);
+    inner.guidance.set_visible(disabled.is_some());
+    if let Some(s) = disabled {
+        inner.guidance.set_label(&cua::enable_hint(&s.os));
+    }
+    let idle = !inner.busy.get();
+    inner
+        .install
+        .set_visible(status.as_ref().is_some_and(|s| s.enabled && !s.installed));
+    inner.install.set_sensitive(idle);
+    inner.stop.set_visible(
+        status
+            .as_ref()
+            .is_some_and(|s| s.enabled || s.running || s.active_clients > 0),
+    );
+    inner.stop.set_sensitive(idle);
+    inner.copy.set_sensitive(remote.is_some());
+    inner
+        .refresh
+        .set_sensitive(remote.is_some() && !inner.querying.get());
+}
+
+/// Run one exec command on the remote and collect its answer.
+async fn run(remote: &Remote, cmd: CuaCommand) -> Result<cua::Answer, String> {
+    let (host, server_bin) = (remote.host.clone(), remote.server_bin.clone());
+    let mut ssh_args = remote.ssh_args.clone();
+    // Appended, so a timeout in the machine's own options wins.
+    ssh_args.extend(["-o".to_owned(), CONNECT_TIMEOUT.to_owned()]);
+    let argv: Vec<OsString> = gio::spawn_blocking(move || {
+        ssh_exec_argv(&cua::exec_target(&host, &server_bin, &cmd, ssh_args))
+    })
+    .await
+    .map_err(|_| "preparing the ssh command failed".to_owned())?;
+    let argv: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
+    // A piped stdin that is closed at once: ssh must not read the
+    // terminal gliff was started from.
+    let flags = gio::SubprocessFlags::STDIN_PIPE
+        | gio::SubprocessFlags::STDOUT_PIPE
+        | gio::SubprocessFlags::STDERR_PIPE;
+    let process =
+        gio::Subprocess::newv(&argv, flags).map_err(|e| format!("cannot run ssh: {e}"))?;
+    let (stdout, stderr) = process
+        .communicate_utf8_future(None)
+        .await
+        .map_err(|e| format!("ssh failed: {e}"))?;
+    let code = if process.has_exited() {
+        process.exit_status()
+    } else {
+        -1
+    };
+    Ok(cua::Answer {
+        code,
+        stdout: stdout.map(String::from).unwrap_or_default(),
+        stderr: stderr.map(String::from).unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_match_the_status_rows() {
+        let status = CuaStatus {
+            enabled: true,
+            installed: true,
+            driver_path: None,
+            driver_version: None,
+            running: false,
+            permission_mode: Default::default(),
+            active_clients: 0,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            socket_path: String::new(),
+            notes: vec![],
+        };
+        let keys: Vec<&str> = cua::status_rows("h", &status)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ROWS);
+    }
+
+    #[test]
+    fn a_remote_follows_its_ssh_target() {
+        let mut t = SshTarget::new("me@box");
+        t.server_bin = "~/.local/bin/gliff-server".into();
+        t.ssh_args = vec!["-J".into(), "jump".into()];
+        assert_eq!(
+            Remote::from(&t),
+            Remote {
+                host: "me@box".into(),
+                server_bin: "~/.local/bin/gliff-server".into(),
+                ssh_args: vec!["-J".into(), "jump".into()],
+            }
+        );
+    }
+}
