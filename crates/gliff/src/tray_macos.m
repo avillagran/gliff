@@ -2,7 +2,12 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <net/if.h>
 #include <stdbool.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 typedef void (*GliffTrayActionFn)(int32_t action, void *ctx);
 
@@ -11,6 +16,7 @@ enum {
     GLIFF_TRAY_NEW_WINDOW = 2,
     GLIFF_TRAY_STOP_CONTROL = 3,
     GLIFF_TRAY_QUIT = 4,
+    GLIFF_TRAY_TOGGLE_AWDL = 5,
 };
 
 static NSString *const kGliffShowWindowNotification = @"com.omacom.gliff.showWindow";
@@ -37,7 +43,24 @@ static NSString *const kGliffShowWindowNotification = @"com.omacom.gliff.showWin
 
 static NSStatusItem *g_status_item = nil;
 static GliffTrayTarget *g_tray_target = nil;
+static NSMenuItem *g_awdl_menu_item = nil;
 static id<NSObject> g_tray_activity = nil;
+
+bool gliff_awdl0_is_up(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "awdl0", IFNAMSIZ - 1);
+    bool up = false;
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
+        up = (ifr.ifr_flags & IFF_UP) != 0;
+    }
+    close(fd);
+    return up;
+}
 
 void *gliff_begin_latency_critical_activity(void) {
     @autoreleasepool {
@@ -92,7 +115,12 @@ static NSImage *gliff_make_tray_icon(void) {
     return img;
 }
 
-bool gliff_tray_show(const char *status_utf8, GliffTrayActionFn on_action, void *ctx) {
+bool gliff_tray_show(
+    const char *status_utf8,
+    bool low_latency_wifi,
+    GliffTrayActionFn on_action,
+    void *ctx
+) {
     @autoreleasepool {
         if (g_tray_target != nil) {
             [[NSDistributedNotificationCenter defaultCenter] removeObserver:g_tray_target];
@@ -148,6 +176,17 @@ bool gliff_tray_show(const char *status_utf8, GliffTrayActionFn on_action, void 
         newWinItem.target = target;
         newWinItem.tag = GLIFF_TRAY_NEW_WINDOW;
         [menu addItem:newWinItem];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *awdlItem = [[NSMenuItem alloc] initWithTitle:@"Low-Latency Wi-Fi (Pause AWDL)"
+                                                          action:@selector(onMenuItem:)
+                                                   keyEquivalent:@""];
+        awdlItem.target = target;
+        awdlItem.tag = GLIFF_TRAY_TOGGLE_AWDL;
+        awdlItem.state = low_latency_wifi ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:awdlItem];
+        g_awdl_menu_item = awdlItem;
 
         [menu addItem:[NSMenuItem separatorItem]];
 
@@ -248,8 +287,17 @@ void gliff_cursor_show(void) {
     });
 }
 
+void gliff_tray_set_low_latency_wifi(bool enabled) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_awdl_menu_item != nil) {
+            g_awdl_menu_item.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    });
+}
+
 void gliff_tray_hide(void) {
     @autoreleasepool {
+        g_awdl_menu_item = nil;
         if (g_tray_target != nil) {
             [[NSDistributedNotificationCenter defaultCenter] removeObserver:g_tray_target];
             g_tray_target = nil;

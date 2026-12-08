@@ -31,6 +31,14 @@ pub struct Config {
     /// one is refused, as ssh refuses a changed host key.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub certificates: std::collections::BTreeMap<String, String>,
+    /// On macOS, pause `awdl0` (AirDrop/Handoff off-channel Wi-Fi scans) while
+    /// Gliff is open to eliminate periodic latency spikes. Restored on quit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low_latency_wifi: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Config {

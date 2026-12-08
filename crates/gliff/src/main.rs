@@ -11,6 +11,8 @@
 )]
 
 mod askpass;
+#[cfg(target_os = "macos")]
+mod awdl_macos;
 mod clipboard;
 mod clipboard_ui;
 #[cfg(target_os = "linux")]
@@ -806,14 +808,17 @@ fn build_ui(
         install_address_bar(&ui, &connect_btn);
     }
     if !ui.cli.stdio {
-        *ui.monitor.borrow_mut() = Some(monitor::Controller::install(
+        let controller = monitor::Controller::install(
             &ui,
             &monitor_btn,
             &monitor_settings_btn,
             &control_btn,
             &hide_btn,
             &sound_btn,
-        ));
+        );
+        #[cfg(target_os = "macos")]
+        controller.install_low_latency_wifi(&header);
+        *ui.monitor.borrow_mut() = Some(controller);
     }
     refresh_tabs(&ui);
 

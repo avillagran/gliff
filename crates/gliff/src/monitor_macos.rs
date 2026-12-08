@@ -12,6 +12,7 @@ use gtk4::{self as gtk, glib};
 use libadwaita as adw;
 use serde::{Deserialize, Serialize};
 
+use crate::awdl_macos::{AwdlGuard, EnableError};
 use crate::control_macos::{self, Report, Side};
 use crate::tray_macos::{Tray, TrayAction};
 use crate::{App, Config};
@@ -67,6 +68,10 @@ pub struct Controller {
     control_button: gtk::Button,
     settings_button: gtk::Button,
     hide_button: gtk::Button,
+    wifi_button: RefCell<Option<gtk::ToggleButton>>,
+    awdl: RefCell<Option<AwdlGuard>>,
+    wifi_busy: Cell<bool>,
+    wifi_syncing: Cell<bool>,
     tray: RefCell<Option<Tray>>,
     chosen: RefCell<Option<String>>,
     driven: RefCell<BTreeMap<String, Driven>>,
@@ -96,6 +101,10 @@ impl Controller {
             control_button: control_button.clone(),
             settings_button: settings.clone(),
             hide_button: hide_button.clone(),
+            wifi_button: RefCell::new(None),
+            awdl: RefCell::new(None),
+            wifi_busy: Cell::new(false),
+            wifi_syncing: Cell::new(false),
             tray: RefCell::new(None),
             chosen: RefCell::new(None),
             driven: RefCell::new(BTreeMap::new()),
@@ -113,10 +122,8 @@ impl Controller {
         let weak = Rc::downgrade(&this);
         settings.connect_clicked(move |_| {
             if let Some(c) = weak.upgrade() {
-                match c.selected() {
-                    Some(name) => c.configure(name, false),
-                    None => c.note("Select a machine's tab first."),
-                }
+                let selected = c.selected();
+                c.configure(selected, false);
             }
         });
 
@@ -135,7 +142,7 @@ impl Controller {
             }
             match c.saved(&name).filter(Settings::valid) {
                 Some(settings) => c.start_control(name, &settings),
-                None => c.configure(name, true),
+                None => c.configure(Some(name), true),
             }
         });
 
@@ -145,12 +152,160 @@ impl Controller {
                 c.closing.set(true);
                 c.tray.borrow_mut().take();
                 c.driven.borrow_mut().clear();
+                c.awdl.borrow_mut().take();
             }
             glib::Propagation::Proceed
         });
 
+        if let Some(app) = ui.window.application() {
+            let weak = Rc::downgrade(&this);
+            app.connect_shutdown(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.closing.set(true);
+                    c.tray.borrow_mut().take();
+                    c.driven.borrow_mut().clear();
+                    c.awdl.borrow_mut().take();
+                }
+            });
+        }
+
         this.update_control_button();
         this
+    }
+
+    pub fn install_low_latency_wifi(self: &Rc<Self>, header: &adw::HeaderBar) {
+        let btn = gtk::ToggleButton::builder()
+            .icon_name("network-wireless-symbolic")
+            .build();
+        header.pack_end(&btn);
+        *self.wifi_button.borrow_mut() = Some(btn.clone());
+
+        if let Some(ui) = self.ui.upgrade() {
+            if Config::load(&ui.config_path).low_latency_wifi {
+                if let Some(guard) = AwdlGuard::try_start_silent() {
+                    *self.awdl.borrow_mut() = Some(guard);
+                }
+            }
+        }
+        self.sync_wifi_ui();
+
+        let weak = Rc::downgrade(self);
+        btn.connect_toggled(move |b| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
+            if c.wifi_syncing.get() {
+                return;
+            }
+            c.set_low_latency_wifi(b.is_active());
+        });
+    }
+
+    fn low_latency_wifi_active(&self) -> bool {
+        self.awdl.borrow().is_some()
+    }
+
+    fn sync_wifi_ui(&self) {
+        let active = self.low_latency_wifi_active();
+        let busy = self.wifi_busy.get();
+        if let Some(btn) = self.wifi_button.borrow().as_ref() {
+            self.wifi_syncing.set(true);
+            btn.set_active(active);
+            btn.set_sensitive(!busy);
+            if active {
+                btn.add_css_class("suggested-action");
+                btn.set_tooltip_text(Some(
+                    "Low-Latency Wi-Fi active (macOS AWDL/AirDrop paused) — restores automatically when Gliff closes",
+                ));
+            } else {
+                btn.remove_css_class("suggested-action");
+                btn.set_tooltip_text(Some(
+                    "Low-Latency Wi-Fi (macOS): pause AirDrop/AWDL Wi-Fi scans while Gliff is open to stop mouse stutter",
+                ));
+            }
+            self.wifi_syncing.set(false);
+        }
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            tray.set_low_latency_wifi(active);
+        }
+    }
+
+    fn save_low_latency_wifi(&self, enabled: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            crate::update_config(&ui, |c| {
+                c.low_latency_wifi = enabled;
+            });
+        }
+    }
+
+    fn set_low_latency_wifi(self: &Rc<Self>, want: bool) {
+        if self.wifi_busy.get() {
+            self.sync_wifi_ui();
+            return;
+        }
+        if !want {
+            if let Some(guard) = self.awdl.borrow_mut().take() {
+                guard.stop_and_restore();
+            }
+            self.save_low_latency_wifi(false);
+            self.sync_wifi_ui();
+            self.note("Low-Latency Wi-Fi off — AirDrop/AWDL restored.");
+            return;
+        }
+        if self.awdl.borrow().is_some() {
+            self.save_low_latency_wifi(true);
+            self.sync_wifi_ui();
+            return;
+        }
+
+        self.wifi_busy.set(true);
+        self.sync_wifi_ui();
+        let (tx, rx) = mpsc::sync_channel::<Result<AwdlGuard, EnableError>>(1);
+        let _ = std::thread::Builder::new()
+            .name("gliff-awdl-enable".into())
+            .spawn(move || {
+                let _ = tx.send(AwdlGuard::enable_interactive());
+            });
+
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(80), move || {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    this.wifi_busy.set(false);
+                    this.sync_wifi_ui();
+                    glib::ControlFlow::Break
+                }
+                Ok(res) => {
+                    this.wifi_busy.set(false);
+                    if this.closing.get() {
+                        drop(res);
+                        return glib::ControlFlow::Break;
+                    }
+                    match res {
+                        Ok(guard) => {
+                            *this.awdl.borrow_mut() = Some(guard);
+                            this.save_low_latency_wifi(true);
+                            this.sync_wifi_ui();
+                            this.note(
+                                "Low-Latency Wi-Fi active — AirDrop/AWDL paused until Gliff closes.",
+                            );
+                        }
+                        Err(EnableError::Cancelled) => {
+                            this.sync_wifi_ui();
+                        }
+                        Err(EnableError::Failed(err)) => {
+                            this.sync_wifi_ui();
+                            this.note(&format!("Could not enable Low-Latency Wi-Fi: {err}"));
+                        }
+                    }
+                    glib::ControlFlow::Break
+                }
+            }
+        });
     }
 
     fn selected(&self) -> Option<String> {
@@ -223,7 +378,7 @@ impl Controller {
         }
         let (tx, rx) = mpsc::channel::<TrayAction>();
         let status = format!("Gliff — {}", what.join(", "));
-        match Tray::show(status, tx) {
+        match Tray::show(status, self.low_latency_wifi_active(), tx) {
             Ok(tray) => *self.tray.borrow_mut() = Some(tray),
             Err(e) => {
                 self.note(&format!("Cannot hide the window in the menu bar ({e})."));
@@ -256,8 +411,12 @@ impl Controller {
                         c.show_window();
                         return glib::ControlFlow::Break;
                     }
+                    Ok(TrayAction::ToggleLowLatencyWifi) => {
+                        c.set_low_latency_wifi(!c.low_latency_wifi_active());
+                    }
                     Ok(TrayAction::Quit) => {
                         c.stop();
+                        c.awdl.borrow_mut().take();
                         c.show_window();
                         if let Some(ui) = c.ui.upgrade() {
                             ui.window.close();
@@ -304,7 +463,7 @@ impl Controller {
                 "Control this machine's keyboard and mouse across the screen edge",
             ));
         }
-        self.settings_button.set_sensitive(selected.is_some());
+        self.settings_button.set_sensitive(true);
     }
 
     pub fn cancel_check(&self, _name: &str) {}
@@ -346,57 +505,115 @@ impl Controller {
         }
     }
 
-    fn configure(self: &Rc<Self>, name: String, start_after: bool) {
+    fn configure(self: &Rc<Self>, name: Option<String>, start_after: bool) {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let initial = self.saved(&name).unwrap_or_default();
-        let dialog = adw::AlertDialog::new(
-            Some(&format!("Where is {name}?")),
-            Some("Pick which edge of this Mac your pointer crosses to control that machine."),
-        );
+        let initial = name
+            .as_deref()
+            .and_then(|n| self.saved(n))
+            .unwrap_or_default();
+        let (heading, body) = match &name {
+            Some(n) => (
+                format!("Where is {n}?"),
+                "Pick which edge of this Mac your pointer crosses to control that machine.",
+            ),
+            None => (
+                "macOS Settings".to_owned(),
+                "Configure macOS network latency options for Gliff.",
+            ),
+        };
+        let dialog = adw::AlertDialog::new(Some(&heading), Some(body));
 
-        let grid = gtk::Grid::builder()
-            .row_spacing(6)
-            .column_spacing(6)
-            .halign(gtk::Align::Center)
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
             .margin_top(6)
             .build();
-        let center = gtk::Label::builder()
-            .label("This Mac")
-            .css_classes(["dim-label"])
-            .margin_start(8)
-            .margin_end(8)
-            .build();
-        grid.attach(&center, 1, 1, 1, 1);
 
         let chosen_side = Rc::new(RefCell::new(if Side::parse(&initial.side).is_some() {
             initial.side.clone()
         } else {
             "right".to_owned()
         }));
-        let mut group: Option<gtk::ToggleButton> = None;
-        for (value, label, col, row) in SIDES {
-            let btn = gtk::ToggleButton::with_label(label);
-            if let Some(first) = &group {
-                btn.set_group(Some(first));
-            } else {
-                group = Some(btn.clone());
-            }
-            if *chosen_side.borrow() == value {
-                btn.set_active(true);
-            }
-            let chosen_c = chosen_side.clone();
-            btn.connect_toggled(move |b| {
-                if b.is_active() {
-                    *chosen_c.borrow_mut() = value.to_owned();
+
+        if name.is_some() {
+            let grid = gtk::Grid::builder()
+                .row_spacing(6)
+                .column_spacing(6)
+                .halign(gtk::Align::Center)
+                .build();
+            let center = gtk::Label::builder()
+                .label("This Mac")
+                .css_classes(["dim-label"])
+                .margin_start(8)
+                .margin_end(8)
+                .build();
+            grid.attach(&center, 1, 1, 1, 1);
+
+            let mut group: Option<gtk::ToggleButton> = None;
+            for (value, label, col, row) in SIDES {
+                let btn = gtk::ToggleButton::with_label(label);
+                if let Some(first) = &group {
+                    btn.set_group(Some(first));
+                } else {
+                    group = Some(btn.clone());
                 }
-            });
-            grid.attach(&btn, col, row, 1, 1);
+                if *chosen_side.borrow() == value {
+                    btn.set_active(true);
+                }
+                let chosen_c = chosen_side.clone();
+                btn.connect_toggled(move |b| {
+                    if b.is_active() {
+                        *chosen_c.borrow_mut() = value.to_owned();
+                    }
+                });
+                grid.attach(&btn, col, row, 1, 1);
+            }
+            content.append(&grid);
+            content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         }
 
-        dialog.set_extra_child(Some(&grid));
-        let action_label = if start_after {
+        let wifi_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .valign(gtk::Align::Center)
+            .build();
+        let wifi_labels = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .build();
+        let wifi_title = gtk::Label::builder()
+            .label("Low-Latency Wi-Fi (Pause AWDL)")
+            .halign(gtk::Align::Start)
+            .build();
+        let wifi_subtitle = gtk::Label::builder()
+            .label("Recommended on Wi-Fi: pauses macOS AirDrop/Handoff scans to stop mouse stutter. Restores automatically on quit.")
+            .halign(gtk::Align::Start)
+            .wrap(true)
+            .max_width_chars(36)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        wifi_labels.append(&wifi_title);
+        wifi_labels.append(&wifi_subtitle);
+
+        let initial_wifi = self.low_latency_wifi_active();
+        let chosen_wifi = Rc::new(Cell::new(initial_wifi));
+        let wifi_switch = gtk::Switch::builder()
+            .active(initial_wifi)
+            .valign(gtk::Align::Center)
+            .build();
+        let chosen_wifi_c = chosen_wifi.clone();
+        wifi_switch.connect_active_notify(move |sw| {
+            chosen_wifi_c.set(sw.is_active());
+        });
+        wifi_row.append(&wifi_labels);
+        wifi_row.append(&wifi_switch);
+        content.append(&wifi_row);
+
+        dialog.set_extra_child(Some(&content));
+        let action_label = if start_after && name.is_some() {
             "Start Controlling"
         } else {
             "Save"
@@ -411,11 +628,17 @@ impl Controller {
             if dialog.choose_future(Some(&ui.window)).await != "ok" || this.closing.get() {
                 return;
             }
-            let mut next = initial;
-            next.side = chosen_side.borrow().clone();
-            this.save(&name, &next);
-            if start_after || this.drives(&name) {
-                this.start_control(name, &next);
+            if let Some(name) = name {
+                let mut next = initial;
+                next.side = chosen_side.borrow().clone();
+                this.save(&name, &next);
+                if start_after || this.drives(&name) {
+                    this.start_control(name, &next);
+                }
+            }
+            let want_wifi = chosen_wifi.get();
+            if want_wifi != this.low_latency_wifi_active() {
+                this.set_low_latency_wifi(want_wifi);
             }
         });
     }
