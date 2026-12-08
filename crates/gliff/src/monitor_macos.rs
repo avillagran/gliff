@@ -671,7 +671,8 @@ impl Controller {
         self.next_id.set(id);
         let (tx, rx) = mpsc::channel::<Report>();
         let server_bin = ui.cli.server_bin.clone();
-        let handle = match control_macos::Handle::spawn(side, name.clone(), server_bin, tx) {
+        let keymap = ui.keymap.clone();
+        let handle = match control_macos::Handle::spawn(side, name.clone(), server_bin, keymap, tx) {
             Ok(h) => h,
             Err(e) => {
                 self.note(&format!("Could not start edge control: {e}"));

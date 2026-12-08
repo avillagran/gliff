@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -321,5 +322,159 @@ void gliff_tray_hide(void) {
                 #pragma clang diagnostic pop
             }
         }
+    }
+}
+
+typedef void (*GliffLayoutChangedFn)(void *ctx);
+
+static void gliff_translate_uc_level(
+    const UCKeyboardLayout *layout,
+    uint16_t keycode,
+    uint32_t mod_state,
+    uint8_t kbd_type,
+    uint32_t *out_cp,
+    uint8_t *out_dead
+) {
+    *out_cp = 0;
+    *out_dead = 0;
+    UInt32 dead_state = 0;
+    UniChar chars[8];
+    UniCharCount len = 0;
+    OSStatus st = UCKeyTranslate(
+        layout,
+        keycode,
+        kUCKeyActionDown,
+        mod_state,
+        kbd_type,
+        0,
+        &dead_state,
+        8,
+        &len,
+        chars
+    );
+    if (st != noErr) {
+        return;
+    }
+    if (dead_state != 0) {
+        *out_dead = 1;
+        UniChar flush[8];
+        UniCharCount flush_len = 0;
+        if (UCKeyTranslate(
+                layout,
+                0x31,
+                kUCKeyActionDown,
+                0,
+                kbd_type,
+                kUCKeyTranslateNoDeadKeysMask,
+                &dead_state,
+                8,
+                &flush_len,
+                flush) == noErr &&
+            flush_len > 0) {
+            *out_cp = (uint32_t)flush[0];
+        }
+        return;
+    }
+    if (len == 0) {
+        return;
+    }
+    uint32_t cp = (uint32_t)chars[0];
+    if (cp >= 0xD800 && cp <= 0xDBFF && len >= 2) {
+        uint32_t lo = (uint32_t)chars[1];
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+        }
+    }
+    *out_cp = cp;
+}
+
+bool gliff_macos_snapshot_layout(
+    const uint16_t *keycodes,
+    size_t count,
+    uint32_t *out_cp,
+    uint8_t *out_dead
+) {
+    if (keycodes == NULL || out_cp == NULL || out_dead == NULL || count == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        TISInputSourceRef src = TISCopyCurrentKeyboardLayoutInputSource();
+        if (src == NULL) {
+            src = TISCopyCurrentKeyboardInputSource();
+        }
+        if (src == NULL) {
+            return false;
+        }
+        CFDataRef data = (CFDataRef)TISGetInputSourceProperty(
+            src,
+            kTISPropertyUnicodeKeyLayoutData
+        );
+        if (data == NULL) {
+            CFRelease(src);
+            return false;
+        }
+        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
+        if (layout == NULL) {
+            CFRelease(src);
+            return false;
+        }
+        uint8_t kbd_type = (uint8_t)LMGetKbdType();
+        const uint32_t mod_levels[4] = {
+            0,
+            (uint32_t)(shiftKey >> 8),
+            (uint32_t)(optionKey >> 8),
+            (uint32_t)((shiftKey | optionKey) >> 8),
+        };
+        for (size_t i = 0; i < count; i++) {
+            for (size_t lvl = 0; lvl < 4; lvl++) {
+                gliff_translate_uc_level(
+                    layout,
+                    keycodes[i],
+                    mod_levels[lvl],
+                    kbd_type,
+                    &out_cp[i * 4 + lvl],
+                    &out_dead[i * 4 + lvl]
+                );
+            }
+        }
+        CFRelease(src);
+        return true;
+    }
+}
+
+@interface GliffLayoutObserver : NSObject
+@property (nonatomic, assign) GliffLayoutChangedFn callback;
+@property (nonatomic, assign) void *ctx;
+@end
+
+@implementation GliffLayoutObserver
+- (void)onLayoutChanged:(NSNotification *)note {
+    (void)note;
+    if (self.callback != NULL) {
+        self.callback(self.ctx);
+    }
+}
+@end
+
+static GliffLayoutObserver *g_layout_observer = nil;
+
+void gliff_macos_watch_layout_changes(GliffLayoutChangedFn cb, void *ctx) {
+    @autoreleasepool {
+        if (g_layout_observer != nil) {
+            [[NSDistributedNotificationCenter defaultCenter] removeObserver:g_layout_observer];
+            g_layout_observer = nil;
+        }
+        if (cb == NULL) {
+            return;
+        }
+        GliffLayoutObserver *obs = [[GliffLayoutObserver alloc] init];
+        obs.callback = cb;
+        obs.ctx = ctx;
+        [[NSDistributedNotificationCenter defaultCenter]
+            addObserver:obs
+               selector:@selector(onLayoutChanged:)
+                   name:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged
+                 object:nil];
+        g_layout_observer = obs;
     }
 }

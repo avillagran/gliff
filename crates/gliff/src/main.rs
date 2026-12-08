@@ -23,6 +23,7 @@ mod control_macos;
 mod display;
 mod foreign_ui;
 mod keymap;
+mod keymap_xkb;
 mod monitor;
 #[cfg(target_os = "linux")]
 mod monitor_linux;

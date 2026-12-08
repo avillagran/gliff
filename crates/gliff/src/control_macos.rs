@@ -90,6 +90,7 @@ impl Handle {
         side: Side,
         host: String,
         server_bin: String,
+        keymap: crate::keymap::Keymap,
         report: std_mpsc::Sender<Report>,
     ) -> std::io::Result<Self> {
         let (stop, stopped) = oneshot::channel::<()>();
@@ -97,7 +98,7 @@ impl Handle {
             .name("gliff-control-macos".into())
             .spawn(move || {
                 let tell = report.clone();
-                let res = run_control_loop(side, host, server_bin, stopped, move |r| {
+                let res = run_control_loop(side, host, server_bin, keymap, stopped, move |r| {
                     let _ = tell.send(r);
                 });
                 let _ = report.send(Report::Ended {
@@ -886,6 +887,7 @@ fn run_control_loop(
     side: Side,
     host: String,
     server_bin: String,
+    mut keymap: crate::keymap::Keymap,
     mut stopped: oneshot::Receiver<()>,
     report: impl Fn(Report) + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -910,7 +912,7 @@ fn run_control_loop(
             let res = tokio::select! {
                 biased;
                 _ = &mut stopped => return Ok(()),
-                res = connect_once(side, &host, &server_bin, &shared, &mut out_rx, &report) => res,
+                res = connect_once(side, &host, &server_bin, &mut keymap, &shared, &mut out_rx, &report) => res,
             };
 
             *shared
@@ -937,6 +939,7 @@ async fn connect_once(
     side: Side,
     host: &str,
     server_bin: &str,
+    keymap: &mut crate::keymap::Keymap,
     shared: &Arc<TapShared>,
     out_rx: &mut UnboundedReceiver<ClientMsg>,
     report: &impl Fn(Report),
@@ -974,10 +977,11 @@ async fn connect_once(
     let mut reader = Framed::new(stdout);
     let mut writer = Framed::new(stdin);
 
+    let initial_keymap = keymap.borrow_and_update().clone();
     writer
         .write_msg(&ClientMsg::Hello {
             version: PROTOCOL_VERSION,
-            keymap: String::new(),
+            keymap: initial_keymap,
             caps: ClientCaps {
                 codecs: vec![Codec::H264],
                 max_width: 0,
@@ -1025,9 +1029,19 @@ async fn connect_once(
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     let mut last_heard = Instant::now();
     let mut ping_seq: u64 = 1;
+    let mut follow_keymap = true;
 
     loop {
         tokio::select! {
+            changed = keymap.changed(), if follow_keymap => match changed {
+                Ok(()) => {
+                    let text = keymap.borrow_and_update().clone();
+                    if !text.is_empty() {
+                        writer.write_msg(&ClientMsg::Keymap { keymap: text }).await?;
+                    }
+                }
+                Err(_) => follow_keymap = false,
+            },
             msg = reader.read_msg::<ServerMsg>() => {
                 let msg = msg?;
                 last_heard = Instant::now();
