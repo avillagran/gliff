@@ -19,6 +19,8 @@ mod clipboard_ui;
 mod control;
 #[cfg(target_os = "macos")]
 mod control_macos;
+mod cua;
+mod cua_ui;
 #[cfg(target_os = "linux")]
 mod display;
 mod foreign_ui;
@@ -83,9 +85,16 @@ const APP_NAME: &str = "gliff";
 #[command(
     name = APP_NAME,
     version,
-    about = "Remote-desktop a Hyprland session over ssh"
+    about = "Remote-desktop a Hyprland session over ssh",
+    // `gliff <host>` must keep working for any host, so the window's options
+    // and `gliff mcp` never mix, and there is no `help` subcommand to shadow
+    // a host of that name.
+    args_conflicts_with_subcommands = true,
+    disable_help_subcommand = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// `user@host` to ssh to and spawn gliff-server. Without it the window
     /// opens with a tab for each machine connected to before, or with the
     /// address bar focused when there are none.
@@ -119,6 +128,10 @@ struct Cli {
     /// this window, instead of mirroring the remote's focused screen.
     #[arg(long, conflicts_with = "output")]
     headless: bool,
+    /// Keep the local pointer visible on a headless screen. It moves with no
+    /// delay, and the remote pointer drawn into the picture trails it.
+    #[arg(long)]
+    show_local_pointer: bool,
     /// Mirror the named remote output (e.g. `DP-1`) instead of the focused one.
     #[arg(long)]
     output: Option<String>,
@@ -145,6 +158,14 @@ struct Cli {
     control: Vec<control::Control>,
 }
 
+#[derive(clap::Subcommand, Clone, Debug, PartialEq, Eq)]
+enum Command {
+    /// Computer use: serve a host's cua-driver to an MCP client (Claude
+    /// Code, Codex, Cursor, T3 Code) over ssh, or manage it with a flag.
+    /// A host literally named `mcp` connects with `gliff -- mcp`.
+    Mcp(cua::McpArgs),
+}
+
 /// Everything the UI shares with its callbacks.
 struct App {
     window: adw::ApplicationWindow,
@@ -166,8 +187,16 @@ struct App {
     hint: gtk::Label,
     /// Bumped by every hint, so a newer one is not hidden by an older timer.
     hint_generation: Cell<u64>,
+    /// How to release captured shortcuts, or none without a release hotkey.
+    capture_hint: Option<String>,
     /// The capture hint shows once per window, not on every pointer entry.
     capture_hinted: Cell<bool>,
+    /// The picture has the keyboard. Kept by its focus controller, since the
+    /// window reports the new focus only after the enter handlers ran.
+    video_focused: Cell<bool>,
+    /// System shortcuts are inhibited, or asked to be. GTK notifies
+    /// shortcuts-inhibited on every restore, so only a capture is restored.
+    capturing: Cell<bool>,
     /// A tab per machine, to the left of the address bar.
     tabs: gtk::Box,
     /// Expands into the address bar; hidden while the address bar shows.
@@ -206,6 +235,8 @@ struct App {
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
+    /// The header's computer-use popover, for the shown ssh machine.
+    cua: cua_ui::CuaControl,
 }
 
 #[derive(Default)]
@@ -347,6 +378,14 @@ fn main() -> glib::ExitCode {
         std::process::exit(code);
     }
     let cli = Cli::parse();
+    if let Some(Command::Mcp(args)) = &cli.command {
+        // An MCP client reads JSON-RPC on stdout: logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .init();
+        std::process::exit(cua::run(args));
+    }
     #[cfg(target_os = "linux")]
     if !cli.control.is_empty() {
         // With no window, the log is how it says what it is doing.
@@ -636,8 +675,10 @@ fn build_ui(
         .tooltip_text("Hide this window in the bar while it works in the background")
         .visible(false)
         .build();
+    let cua = cua_ui::CuaControl::new();
     // A --stdio window is itself the other machine's screen.
     if !cli.stdio {
+        header.pack_end(cua.widget());
         header.pack_end(&monitor_btn);
         header.pack_end(&rustdesk_audio_button);
         if detached_display.is_none() {
@@ -730,7 +771,13 @@ fn build_ui(
         status: status.clone(),
         hint,
         hint_generation: Cell::new(0),
+        capture_hint: match &hotkey {
+            ReleaseHotkey::None => None,
+            hk => Some(format!("Shortcuts captured — {} to release", hk.describe())),
+        },
         capture_hinted: Cell::new(false),
+        video_focused: Cell::new(false),
+        capturing: Cell::new(false),
         tabs,
         add_btn,
         add_revealer,
@@ -784,6 +831,7 @@ fn build_ui(
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
+        cua,
     });
 
     install_input_handlers(&ui, &video, &window, hotkey, last_tap);
@@ -1594,11 +1642,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
             dismiss_authentication(previous, true);
             set_rustdesk_audio(ui, previous, false);
         }
-        if can_capture_shortcuts(ui) {
-            ui.shortcuts.inhibit(&ui.window);
-        } else {
-            ui.shortcuts.restore(&ui.window);
-        }
+        send_locks(ui, s);
         move_local_offer(
             previous.as_ref(),
             ui.cli.no_clipboard,
@@ -1614,6 +1658,10 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
         None => title,
     };
     ui.window.set_title(Some(&title));
+    ui.cua.set_remote(match &s.endpoint {
+        Endpoint::Ssh(t) => Some(cua_ui::Remote::from(t)),
+        Endpoint::Tcp(_) | Endpoint::Stdio(_) | Endpoint::Foreign { .. } => None,
+    });
     show_status(ui, &s.status.borrow());
     ui.stats.set_text(&s.stats.borrow());
     match &*s.last_frame.borrow() {
@@ -1630,6 +1678,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if let Some(authentication) = s.authentication.borrow().as_ref() {
         authentication.present(ui);
     }
+    sync_capture(ui);
 }
 
 /// Show no session: a black screen, as on a fresh window.
@@ -1642,12 +1691,14 @@ fn show_nothing(ui: &Rc<App>) {
     }
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
     ui.window.set_title(Some("Gliff"));
+    ui.cua.set_remote(None);
     show_status(ui, "Not connected");
     ui.stats.set_text("");
     ui.frame.clear();
     ui.video.set_cursor(None);
     rustdesk_displays::refresh(ui);
     refresh_tabs(ui);
+    sync_capture(ui);
 }
 
 /// End a machine's session. When it was the one shown, the window moves to
@@ -1772,6 +1823,7 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     }
     if s.connected.replace(false) {
         refresh_tabs(ui);
+        sync_capture(ui);
     }
     s.last_frame.borrow_mut().take();
     s.stream_size.set((0, 0));
@@ -2034,7 +2086,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
         &reconnect_status(s.last_error.borrow().as_deref(), n),
     );
     if n > MAX_RETRIES {
-        s.gave_up.set(true);
+        give_up(&ui, &s);
         return;
     }
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
@@ -2299,6 +2351,15 @@ fn offer_install(ui: Rc<App>, s: Rc<Session>, generation: u64) {
     });
 }
 
+/// Stop reconnecting on our own. A fullscreen window would otherwise keep the
+/// whole screen on a dead stream; a short drop that reconnects leaves it be.
+fn give_up(ui: &App, s: &Rc<Session>) {
+    s.gave_up.set(true);
+    if is_active(ui, s) {
+        ui.window.unfullscreen();
+    }
+}
+
 /// Keep the latest failure visible while a new connection attempt runs.
 fn connecting_status(error: Option<&str>) -> String {
     match error {
@@ -2490,6 +2551,8 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     s.gave_up.set(false);
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
+                        send_locks(&ui, &s);
+                        sync_capture(&ui);
                     }
                     if !s.rustdesk_displays.borrow().switching() {
                         set_status(&ui, &s, "");
@@ -2507,7 +2570,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                             ui.shortcuts.inhibit(&ui.window);
                         }
                         request_resize(&ui);
-                        if headless && s.cursor.borrow().is_none() {
+                        if headless && !ui.cli.show_local_pointer && s.cursor.borrow().is_none() {
                             let cursor = hidden_cursor();
                             ui.video.set_cursor(Some(&cursor));
                             *s.cursor.borrow_mut() = Some(cursor);
@@ -2557,8 +2620,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     mime_types,
                     files,
                 } => {
-                    if !ui.cli.no_clipboard && is_active(&ui, &s) {
-                        if let Some(tx) = s.input_tx.borrow().as_ref() {
+                    if let Some(tx) = s.input_tx.borrow().as_ref() {
+                        let _ = tx.send(clipboard::ToWorker::SawServerOffer(serial));
+                        if !ui.cli.no_clipboard && is_active(&ui, &s) {
                             clipboard_ui::set_remote_offer(tx, serial, mime_types, files);
                         }
                     }
@@ -2641,7 +2705,22 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     tracing::error!(machine = %s.name, error = %message, "incompatible server");
                     set_status(&ui, &s, &message);
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
+                    if matches!(s.endpoint, Endpoint::Stdio(_)) {
+                        fail_stdio(&ui, &message);
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                Status::EndedByHost(message) => {
+                    s.last_error.borrow_mut().take();
+                    tracing::info!(machine = %s.name, %message, "session ended by the host");
+                    set_status(
+                        &ui,
+                        &s,
+                        "Disconnected by the host. Click the tab to reconnect.",
+                    );
+                    show_disconnected(&ui, &s);
+                    give_up(&ui, &s);
                     if matches!(s.endpoint, Endpoint::Stdio(_)) {
                         fail_stdio(&ui, &message);
                     }
@@ -2684,9 +2763,11 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
 /// An image with no visible shape (fully transparent, or one flat colour as
 /// Hyprland sends when it has no cursor image to share) falls back to the
 /// default pointer — except on a headless session, whose frames already
-/// carry the compositor-drawn cursor and would show two pointers.
+/// carry the compositor-drawn cursor and would show two pointers, unless
+/// `--show-local-pointer` asks for both.
 fn set_remote_cursor(ui: &App, s: &Rc<Session>, image: CursorImage) {
-    let cursor = remote_cursor(image).or_else(|| s.headless.get().then(hidden_cursor));
+    let hide = s.headless.get() && !ui.cli.show_local_pointer;
+    let cursor = remote_cursor(image).or_else(|| hide.then(hidden_cursor));
     if is_active(ui, s) {
         ui.video.set_cursor(cursor.as_ref());
     }
@@ -2785,6 +2866,23 @@ fn send(ui: &App, msg: ClientMsg) {
     if let Some(s) = active(ui) {
         send_to(&s, msg);
     }
+}
+
+/// Hand the session the local Caps Lock and Num Lock, as the keyboard starts
+/// going to it. Not on every lock change: the lock key itself is forwarded
+/// and toggles both ends.
+fn send_locks(ui: &App, s: &Session) {
+    let display = gtk::prelude::WidgetExt::display(&ui.window);
+    let Some(kb) = display.default_seat().and_then(|seat| seat.keyboard()) else {
+        return;
+    };
+    send_to(
+        s,
+        ClientMsg::Locks {
+            caps: kb.is_caps_locked(),
+            num: kb.is_num_locked(),
+        },
+    );
 }
 
 fn send_to(s: &Session, msg: ClientMsg) {
@@ -3020,6 +3118,28 @@ fn address_bar_in_use(window: &adw::ApplicationWindow, entry: &gtk::Entry) -> bo
     entry.is_mapped()
         && gtk::prelude::GtkWindowExt::focus(window)
             .is_some_and(|f| f == *entry || f.is_ancestor(entry))
+}
+
+/// Route system shortcuts to the remote while the picture has the keyboard
+/// and the shown session is connected. With nothing connected there is
+/// nowhere to send them, and capturing only makes the window look hung.
+fn sync_capture(ui: &Rc<App>) {
+    let capture = ui.video_focused.get() && active(ui).is_some_and(|s| s.connected.get());
+    if ui.capturing.replace(capture) == capture {
+        return;
+    }
+    if !capture {
+        tracing::debug!("restoring system shortcuts");
+        ui.shortcuts.restore(&ui.window);
+        return;
+    }
+    tracing::debug!("inhibiting system shortcuts");
+    ui.shortcuts.inhibit(&ui.window);
+    if let Some(hint) = &ui.capture_hint {
+        if !ui.capture_hinted.replace(true) {
+            show_hint(ui, hint);
+        }
+    }
 }
 
 /// Drop video focus so the focus handler gives shortcuts back to the local system.
@@ -3303,34 +3423,42 @@ fn install_input_handlers(
     }
     video.add_controller(scroll);
 
-    // While the video has focus, route system shortcuts (Super, Alt-Tab, ...)
-    // to the remote session instead of the local compositor.
+    // While the video has focus and the shown session is connected, route
+    // system shortcuts (Super, Alt-Tab, ...) to it instead of the local
+    // compositor; see sync_capture.
+    // The compositor answers asynchronously, and may refuse.
+    window.connect_realize(|window| {
+        if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
+            toplevel.connect_shortcuts_inhibited_notify(|t| {
+                tracing::info!(
+                    inhibited = t.is_shortcuts_inhibited(),
+                    "compositor shortcut inhibit"
+                );
+            });
+        }
+    });
+    let focus = gtk::EventControllerFocus::new();
     {
-        let window = window.clone();
         let ui = ui.clone();
-        let hint = match &hotkey {
-            ReleaseHotkey::None => None,
-            hk => Some(format!("Shortcuts captured — {} to release", hk.describe())),
-        };
-        video.connect_has_focus_notify(move |video| {
-            if !video.has_focus() {
-                tracing::debug!("video unfocused; restoring system shortcuts");
-                ui.shortcuts.restore(&window);
-                release_pressed_keys(&ui);
-                return;
-            }
-            if !can_capture_shortcuts(&ui) {
-                return;
-            }
-            tracing::debug!("video focused; inhibiting system shortcuts");
-            ui.shortcuts.inhibit(&window);
-            if let Some(hint) = &hint {
-                if !ui.capture_hinted.replace(true) {
-                    show_hint(&ui, hint);
-                }
+        focus.connect_enter(move |_| {
+            tracing::debug!("video focused");
+            ui.video_focused.set(true);
+            sync_capture(&ui);
+            if let Some(s) = active(&ui) {
+                send_locks(&ui, &s);
             }
         });
     }
+    {
+        let ui = ui.clone();
+        focus.connect_leave(move |_| {
+            tracing::debug!("video unfocused");
+            ui.video_focused.set(false);
+            release_pressed_keys(&ui);
+            sync_capture(&ui);
+        });
+    }
+    video.add_controller(focus);
     #[cfg(windows)]
     {
         let ui_weak = Rc::downgrade(ui);
@@ -3340,15 +3468,17 @@ fn install_input_handlers(
             };
             if !window.is_active() {
                 ui.shortcuts.restore(window);
+                ui.capturing.set(false);
                 release_pressed_keys(&ui);
-            } else if can_capture_shortcuts(&ui) {
-                ui.shortcuts.inhibit(window);
+            } else {
+                sync_capture(&ui);
             }
         });
         let ui = Rc::downgrade(ui);
         window.connect_unrealize(move |_| {
             if let Some(ui) = ui.upgrade() {
                 ui.shortcuts.shutdown();
+                ui.capturing.set(false);
                 release_pressed_keys(&ui);
             }
         });
@@ -4110,5 +4240,171 @@ mod trackpad_tests {
         let codes: Vec<u32> = (1..=11).map(super::evdev_button).collect();
         assert_eq!(&codes[..3], [0x110, 0x112, 0x111]);
         assert_eq!(&codes[7..], [0x113, 0x114, 0x115, 0x116]);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{Cli, Command};
+    use crate::cua::{McpArgs, DEFAULT_SERVER_BIN};
+    use clap::{CommandFactory, Parser};
+    use gliff_cua::CuaCommand;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("gliff").chain(args.iter().copied()))
+    }
+
+    fn mcp(args: &[&str]) -> McpArgs {
+        let mut full = vec!["mcp"];
+        full.extend_from_slice(args);
+        match parse(&full).unwrap().command {
+            Some(Command::Mcp(m)) => m,
+            None => panic!("{args:?} is not gliff mcp"),
+        }
+    }
+
+    fn mcp_defaults(host: &str) -> McpArgs {
+        McpArgs {
+            host: host.into(),
+            status: false,
+            install: false,
+            cua_version: None,
+            stop: false,
+            config: false,
+            json: false,
+            server_bin: DEFAULT_SERVER_BIN.into(),
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_bare_gliff_opens_the_window() {
+        let cli = parse(&[]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.host.is_none());
+        assert!(cli.connect.is_empty());
+        assert_eq!(cli.server_bin, "gliff-server");
+        assert_eq!(cli.release_hotkey, "shift+escape");
+    }
+
+    #[test]
+    fn every_window_invocation_still_parses() {
+        let cli = parse(&["user@host"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.host.as_deref(), Some("user@host"));
+
+        let cli = parse(&["--headless", "user@host"]).unwrap();
+        assert!(cli.headless);
+        assert_eq!(cli.host.as_deref(), Some("user@host"));
+
+        let cli = parse(&["user@host", "--headless", "--show-local-pointer"]).unwrap();
+        assert!(cli.headless && cli.show_local_pointer);
+
+        let cli = parse(&["--output", "DP-1", "user@host"]).unwrap();
+        assert_eq!(cli.output.as_deref(), Some("DP-1"));
+
+        let cli = parse(&["--connect", "127.0.0.1:9000", "--connect", "[::1]:9001"]).unwrap();
+        assert_eq!(cli.connect, ["127.0.0.1:9000", "[::1]:9001"]);
+        assert!(cli.host.is_none());
+
+        let cli = parse(&[
+            "--no-clipboard",
+            "--server-bin",
+            "~/.local/bin/gliff-server",
+            "--release-hotkey",
+            "double-escape",
+            "--video",
+            "cpu",
+            "box",
+        ])
+        .unwrap();
+        assert!(cli.no_clipboard);
+        assert_eq!(cli.server_bin, "~/.local/bin/gliff-server");
+        assert_eq!(cli.release_hotkey, "double-escape");
+        assert_eq!(cli.video.as_deref(), Some("cpu"));
+        assert_eq!(cli.host.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn hosts_that_look_like_words_are_still_hosts() {
+        for host in ["mcphost", "help", "mcp.lan", "user@mcp"] {
+            let cli = parse(&[host]).unwrap();
+            assert!(cli.command.is_none(), "{host}");
+            assert_eq!(cli.host.as_deref(), Some(host));
+        }
+        // A host literally named `mcp` is reached after `--`.
+        let cli = parse(&["--", "mcp"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.host.as_deref(), Some("mcp"));
+    }
+
+    #[test]
+    fn window_option_errors_are_unchanged() {
+        for args in [
+            &["--headless", "--output", "DP-1", "h"][..],
+            &["--video", "fast", "h"],
+            &["h", "extra"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn gliff_mcp_forms_parse() {
+        assert_eq!(mcp(&["me@box"]), mcp_defaults("me@box"));
+        assert_eq!(mcp(&["me@box"]).command(), Some(CuaCommand::Mcp));
+
+        let m = mcp(&["--status", "me@box"]);
+        assert!(m.status && !m.json);
+        assert_eq!(m.command(), Some(CuaCommand::Status));
+        let m = mcp(&["me@box", "--status", "--json"]);
+        assert!(m.status && m.json);
+
+        let m = mcp(&["--install", "mac:2222"]);
+        assert_eq!(m.host, "mac:2222");
+        assert_eq!(m.command(), Some(CuaCommand::Install { version: None }));
+        let m = mcp(&["--install", "--cua-version", "0.73.7", "mac"]);
+        assert_eq!(
+            m.command(),
+            Some(CuaCommand::Install {
+                version: Some("0.73.7".into())
+            })
+        );
+
+        assert_eq!(mcp(&["--stop", "h"]).command(), Some(CuaCommand::Stop));
+        assert_eq!(
+            mcp(&["--stop", "--json", "h"]).command(),
+            Some(CuaCommand::Stop)
+        );
+        assert_eq!(mcp(&["--config", "h"]).command(), None);
+
+        let m = mcp(&["--server-bin", "~/.local/bin/gliff-server", "h"]);
+        assert_eq!(m.server_bin, "~/.local/bin/gliff-server");
+        assert_eq!(m.command(), Some(CuaCommand::Mcp));
+    }
+
+    #[test]
+    fn gliff_mcp_rejects_bad_combinations() {
+        for args in [
+            &["mcp"][..],
+            &["mcp", "--status"],
+            &["mcp", "--status", "--stop", "h"],
+            &["mcp", "--install", "--config", "h"],
+            &["mcp", "--cua-version", "0.73.7", "h"],
+            &["mcp", "--status", "--cua-version", "0.73.7", "h"],
+            &["mcp", "--install", "--cua-version", "1;reboot", "h"],
+            &["mcp", "--json", "h"],
+            &["mcp", "--config", "--json", "h"],
+            &["mcp", "h", "extra"],
+            &["mcp", "--headless", "h"],
+            &["--headless", "mcp", "h"],
+            &["--no-clipboard", "mcp", "h"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 }

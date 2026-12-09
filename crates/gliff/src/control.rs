@@ -1189,6 +1189,7 @@ mod tests {
             serial: 1,
             mime_types: mime.iter().map(|m| m.to_string()).collect(),
             files: Vec::new(),
+            seen_server: None,
         }
     }
 

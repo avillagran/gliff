@@ -90,9 +90,14 @@ pub enum InputCmd {
         stop: bool,
     },
     SetKeymap(String),
+    /// Set Caps Lock and Num Lock to the client's.
+    SetLocks {
+        caps: bool,
+        num: bool,
+    },
     /// Lock the keymap's layout `layout` and exactly the modifiers named in
     /// `locked`, leaving held ones as they are.
-    SetLocks {
+    SetKeyboardLocks {
         layout: u32,
         locked: Vec<String>,
     },

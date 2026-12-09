@@ -23,8 +23,8 @@ use std::io::IoSlice;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use ssh::{
-    clear_known_host, probe_gliff_ssh_port, spawn_ssh, split_host_port, with_ssh_port, SshAskpass,
-    SshStream, SshTarget,
+    clear_known_host, probe_gliff_ssh_port, spawn_ssh, spawn_ssh_exec, split_host_port,
+    ssh_exec_argv, with_ssh_port, SshAskpass, SshExecTarget, SshStream, SshTarget,
 };
 
 #[derive(Debug, thiserror::Error)]

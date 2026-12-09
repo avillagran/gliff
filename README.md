@@ -44,7 +44,7 @@ Repository (OPR)](https://github.com/omacom/omarchy-pkgs):
 omarchy pkg add gliff
 ```
 
-Then open **Gliff** from the app launcher, or run `gliff` in a terminal.
+Then open **Remote Omarchy** from the app launcher, or run `gliff` in a terminal.
 
 If your channel reports `target not found: gliff`, or you use Arch without
 OPR, build and install the package from source:
@@ -99,7 +99,15 @@ gliff --headless user@host      # a private remote screen, sized and
 
 A mirrored screen keeps its own size and is fitted into the window. A private
 screen follows the window as you resize it, and is removed when you
-disconnect.
+disconnect. On a private screen the remote pointer is drawn into the picture
+and the local one is hidden; `--show-local-pointer` keeps the local pointer
+too, which moves with no delay while the remote one trails it.
+
+A private screen is one more output of the remote's Hyprland session, not a
+separate session. Unlocking the lock screen through gliff unlocks the
+remote's own monitors as well, and connecting can turn those monitors back
+on. Anyone at the remote machine can then see the desktop and use its
+keyboard and mouse while you work.
 
 Every machine you connect to gets a tab in the title bar. Click a tab to
 connect to that machine, or to switch to it: each connection keeps running
@@ -145,6 +153,21 @@ room. Two flags change the video, and you pass them to the server through
 gliff --server-bin 'gliff-server --low-bandwidth' user@host
 ```
 
+**Computer use.** An AI agent such as Claude Code, Codex, or Cursor can use
+a remote machine's desktop through MCP (enabled by default in `standard` mode;
+turn it off anytime with `gliff-server --cua-disable` on Linux, the menu bar
+toggle on macOS, or `gliff-win --disable-cua` on Windows). gliff carries the
+session over ssh:
+
+```
+gliff mcp --config user@host   # MCP client configuration to paste
+gliff mcp --status user@host   # is it on, and is the driver installed?
+```
+
+The computer button in the title bar shows the same for the machine you are
+looking at. [docs/cua.md](docs/cua.md) covers macOS and Windows hosts, the
+permission modes, and the kill switch.
+
 ## If something does not work
 
 - Run `gliff-probe all` on each machine. It checks the compositor, the GPU
@@ -175,5 +198,7 @@ gliff --server-bin 'gliff-server --low-bandwidth' user@host
   machine, and the tests.
 - [docs/cross-platform.md](docs/cross-platform.md): building, packaging, and
   platform notes for Windows and macOS.
+- [docs/cua.md](docs/cua.md): computer use for AI agents, its security
+  model, and MCP client setup.
 
 gliff is released under the MIT license.

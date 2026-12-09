@@ -26,4 +26,8 @@ hypr-input.workspace = true
 hypr-edge.workspace = true
 hypr-ipc.workspace = true
 hypr-wl.workspace = true
+rustix.workspace = true
 dbus = "0.9"
+gliff-cua = { workspace = true, features = ["host"] }
+serde.workspace = true
+serde_json.workspace = true
