@@ -440,6 +440,8 @@ impl Controller {
         }
     }
 
+    pub fn stop_listening(&self, _name: &str) {}
+
     pub fn update_control_button(&self) {
         let background = !self.background().is_empty();
         self.hide_button.set_visible(background);
@@ -672,7 +674,8 @@ impl Controller {
         let (tx, rx) = mpsc::channel::<Report>();
         let server_bin = ui.cli.server_bin.clone();
         let keymap = ui.keymap.clone();
-        let handle = match control_macos::Handle::spawn(side, name.clone(), server_bin, keymap, tx) {
+        let handle = match control_macos::Handle::spawn(side, name.clone(), server_bin, keymap, tx)
+        {
             Ok(h) => h,
             Err(e) => {
                 self.note(&format!("Could not start edge control: {e}"));

@@ -67,12 +67,7 @@ pub fn watch() -> Keymap {
             .enumerate()
             .map(|(i, &(_, evdev))| KeyLevels {
                 evdev,
-                cp: [
-                    cps[i * 4],
-                    cps[i * 4 + 1],
-                    cps[i * 4 + 2],
-                    cps[i * 4 + 3],
-                ],
+                cp: [cps[i * 4], cps[i * 4 + 1], cps[i * 4 + 2], cps[i * 4 + 3]],
                 dead: [
                     deads[i * 4] != 0,
                     deads[i * 4 + 1] != 0,

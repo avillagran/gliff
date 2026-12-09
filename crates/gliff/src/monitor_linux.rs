@@ -116,6 +116,8 @@ struct Driven {
     remember_login: Option<gliff_foreign::Credentials>,
 }
 
+type SoundRun = (u64, Rc<RefCell<Option<Sound>>>);
+
 pub struct Controller {
     ui: Weak<App>,
     button: gtk::Button,
@@ -131,6 +133,9 @@ pub struct Controller {
     control_button: gtk::Button,
     /// The machines driven from this computer's edges, by name.
     driven: RefCell<BTreeMap<String, Driven>>,
+    /// Listen-only audio streams for viewed SSH sessions, by tab name (never
+    /// muting the remote speakers).
+    listening: RefCell<BTreeMap<String, SoundRun>>,
     next_id: Cell<u64>,
     /// Machines being checked, or updated, before they are driven.
     checking: RefCell<BTreeMap<String, u64>>,
@@ -162,6 +167,7 @@ impl Controller {
             message: RefCell::new(String::new()),
             control_button: control_button.clone(),
             driven: RefCell::new(BTreeMap::new()),
+            listening: RefCell::new(BTreeMap::new()),
             next_id: Cell::new(0),
             checking: RefCell::default(),
             hide_button: hide_button.clone(),
@@ -177,15 +183,23 @@ impl Controller {
             if c.syncing.get() {
                 return;
             }
-            let Some(name) = c.selected().filter(|n| c.drives(n)) else {
+            let Some(name) = c.selected() else {
                 return;
             };
-            if b.is_active() {
-                c.start_sound(&name);
-            } else {
-                c.stop_sound(&name);
+            if c.drives(&name) {
+                if b.is_active() {
+                    c.start_sound(&name);
+                } else {
+                    c.stop_sound(&name);
+                }
+                c.remember_sound(&name, b.is_active());
+            } else if let Some(target) = c.viewer_ssh_target(&name) {
+                if b.is_active() {
+                    c.start_listening(&name, &target);
+                } else {
+                    c.stop_listening(&name);
+                }
             }
-            c.remember_sound(&name, b.is_active());
         });
         let weak = Rc::downgrade(&this);
         hide_button.connect_clicked(move |_| {
@@ -263,6 +277,7 @@ impl Controller {
                 c.stop();
                 // Joined here, so each pointer is back before the app goes.
                 c.driven.borrow_mut().clear();
+                c.stop_all_listening();
             }
             glib::Propagation::Proceed
         });
@@ -420,6 +435,74 @@ impl Controller {
         }
     }
 
+    /// The SSH target of a connected viewer session for `name`, if any.
+    fn viewer_ssh_target(&self, name: &str) -> Option<gliff_transport::SshTarget> {
+        let ui = self.ui.upgrade()?;
+        let session = crate::find_session(&ui, name)?;
+        if !session.connected.get() {
+            return None;
+        }
+        match &session.endpoint {
+            crate::net::Endpoint::Ssh(target) => Some(target.clone()),
+            _ => None,
+        }
+    }
+
+    /// Listen to a viewed SSH session's audio here without muting the remote.
+    fn start_listening(self: &Rc<Self>, name: &str, target: &gliff_transport::SshTarget) {
+        if self.listening.borrow().contains_key(name) {
+            return;
+        }
+        let id = self.next_id.get() + 1;
+        self.next_id.set(id);
+        let weak = Rc::downgrade(self);
+        let ended_name = name.to_string();
+        let started = Sound::listen(target, move |why| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
+            let matches = c
+                .listening
+                .borrow()
+                .get(&ended_name)
+                .is_some_and(|(run, _)| *run == id);
+            if !matches {
+                return;
+            }
+            c.listening.borrow_mut().remove(&ended_name);
+            if let Some(why) = why {
+                c.note(&format!("No audio from {ended_name}: {why}"));
+            }
+            c.update_control_button();
+        });
+        match started {
+            Ok(sound) => {
+                self.listening
+                    .borrow_mut()
+                    .insert(name.to_string(), (id, sound));
+            }
+            Err(e) => self.note(&format!("Cannot listen to {name}'s audio: {e}")),
+        }
+        self.update_control_button();
+    }
+
+    /// Stop listening to `name`'s viewer audio, if active.
+    pub fn stop_listening(&self, name: &str) {
+        if let Some((_, sound)) = self.listening.borrow_mut().remove(name) {
+            sound.borrow_mut().take();
+            self.update_control_button();
+        }
+    }
+
+    fn stop_all_listening(&self) {
+        let streams: Vec<_> = std::mem::take(&mut *self.listening.borrow_mut())
+            .into_values()
+            .collect();
+        for (_, sound) in streams {
+            sound.borrow_mut().take();
+        }
+    }
+
     /// Play `name`'s sound here while it is driven.
     fn start_sound(self: &Rc<Self>, name: &str) {
         let playing = self.driven.borrow().get(name).map(|d| d.sound.is_some());
@@ -493,15 +576,29 @@ impl Controller {
         }
         let selected = self.selected();
         let driving = selected.as_deref().is_some_and(|n| self.drives(n));
-        let playing = selected
-            .as_deref()
-            .and_then(|n| self.driven.borrow().get(n).map(|d| d.sound.is_some()))
-            .unwrap_or(false);
-        self.syncing.set(true);
         let foreign = selected
             .as_deref()
             .is_some_and(|n| gliff_foreign::Target::parse(n).is_some());
-        self.sound_button.set_visible(driving && !foreign);
+        let viewing_ssh = !driving
+            && !foreign
+            && selected
+                .as_deref()
+                .is_some_and(|n| self.viewer_ssh_target(n).is_some());
+        let playing = if driving {
+            selected
+                .as_deref()
+                .and_then(|n| self.driven.borrow().get(n).map(|d| d.sound.is_some()))
+                .unwrap_or(false)
+        } else if viewing_ssh {
+            selected
+                .as_deref()
+                .is_some_and(|n| self.listening.borrow().contains_key(n))
+        } else {
+            false
+        };
+        self.syncing.set(true);
+        self.sound_button
+            .set_visible((driving && !foreign) || viewing_ssh);
         self.sound_button.set_active(playing);
         self.syncing.set(false);
         self.sound_button.set_icon_name(if playing {
@@ -510,10 +607,16 @@ impl Controller {
             "audio-volume-muted-symbolic"
         });
         if let Some(name) = &selected {
-            self.sound_button.set_tooltip_text(Some(&if playing {
-                format!("{name}'s sound plays here. Click to play it there again.")
+            self.sound_button.set_tooltip_text(Some(&if driving {
+                if playing {
+                    format!("{name}'s sound plays here. Click to play it there again.")
+                } else {
+                    format!("Play {name}'s sound here instead of on its own speakers")
+                }
+            } else if playing {
+                format!("Listening to {name}'s audio here. Click to stop.")
             } else {
-                format!("Play {name}'s sound here instead of on its own speakers")
+                format!("Listen to {name}'s audio here (without muting {name})")
             }));
         }
         self.control_button.set_icon_name(if driving {
@@ -828,6 +931,7 @@ impl Controller {
     /// Drive `name`, once its gliff-server can be, offering to update it
     /// when it is too old: left to fail, it would only retry for ever.
     fn start_control(self: &Rc<Self>, name: String, settings: &Settings) {
+        self.stop_listening(&name);
         self.start_control_after(name, settings, None);
     }
 

@@ -63,28 +63,55 @@ pub struct Sound {
 }
 
 impl Sound {
-    /// Play `host`'s sound here. `ended` runs once, on the main loop, with
-    /// why the sound stopped: `None` when [`stop`](Self::stop) was called.
+    /// Play `host`'s sound here while driving it, muting its local speakers
+    /// meanwhile so sound moves here rather than playing twice. `ended` runs
+    /// once, on the main loop, with why the sound stopped: `None` when
+    /// [`stop`](Self::stop) was called.
     pub fn start(
         host: &str,
         ended: impl FnOnce(Option<String>) + 'static,
     ) -> std::io::Result<Rc<RefCell<Option<Sound>>>> {
+        let (clean_host, port) = gliff_transport::split_host_port(host);
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"]);
+        if let Some(port) = port {
+            cmd.arg("-p").arg(port.to_string());
+        }
+        cmd.arg("--")
+            .arg(&clean_host)
+            // The remote shell joins these words and parses them again, so
+            // the script is quoted for it and the arguments are plain words.
+            .args(["sh", "-c", &format!("'{REMOTE_SCRIPT}'"), "gliff"])
+            .args(RAW)
+            .args(["--latency", LATENCY]);
+        Self::spawn(host, cmd, ended)
+    }
+
+    /// Listen to `target`'s sound here while viewing it over SSH, without
+    /// muting the remote machine's own speakers (`gliff-server --audio`).
+    /// Works with both Linux (`pw-record`) and Windows (`gliff-win` WASAPI
+    /// loopback) hosts.
+    pub fn listen(
+        target: &gliff_transport::SshTarget,
+        ended: impl FnOnce(Option<String>) + 'static,
+    ) -> std::io::Result<Rc<RefCell<Option<Sound>>>> {
+        let cmd = listen_command(target);
+        Self::spawn(&target.host, cmd, ended)
+    }
+
+    fn spawn(
+        label: &str,
+        mut ssh_cmd: Command,
+        ended: impl FnOnce(Option<String>) + 'static,
+    ) -> std::io::Result<Rc<RefCell<Option<Sound>>>> {
         let mut player = Command::new("pw-play")
-            .args(player_args(host))
+            .args(player_args(label))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()?;
         let to_player = player.stdin.take().expect("piped stdin");
-        let ssh = Command::new("ssh")
-            .args(["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"])
-            .arg("--")
-            .arg(host)
-            // The remote shell joins these words and parses them again, so
-            // the script is quoted for it and the arguments are plain words.
-            .args(["sh", "-c", &format!("'{REMOTE_SCRIPT}'"), "gliff"])
-            .args(RAW)
-            .args(["--latency", LATENCY])
+        let ssh = ssh_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -181,6 +208,25 @@ fn relay(mut from: impl Read, mut to: impl Write) {
     }
 }
 
+/// Build the `ssh` command for listen-only audio (`gliff-server --audio`),
+/// preserving inline `:port` and any configured `ssh_args`.
+fn listen_command(target: &gliff_transport::SshTarget) -> Command {
+    let (host, port) = gliff_transport::split_host_port(&target.host);
+    let mut ssh_args = Vec::with_capacity(target.ssh_args.len() + 2);
+    if let Some(port) = port {
+        ssh_args.push("-p".into());
+        ssh_args.push(port.to_string());
+    }
+    ssh_args.extend(target.ssh_args.iter().cloned());
+    let mut exec =
+        gliff_transport::SshExecTarget::new(host, format!("{} --audio", target.server_bin));
+    exec.ssh_args = ssh_args;
+    let argv = gliff_transport::ssh_exec_argv(&exec);
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd
+}
+
 /// The local player's arguments: raw audio on stdin, in a stream named
 /// after the machine it comes from.
 fn player_args(host: &str) -> Vec<String> {
@@ -228,6 +274,21 @@ mod tests {
     #[test]
     fn remote_script_survives_the_remote_shell() {
         assert!(!REMOTE_SCRIPT.contains(['\'', '\\']));
+    }
+
+    #[test]
+    fn listen_command_uses_audio_flag_and_inline_port() {
+        let target = gliff_transport::SshTarget::new("Kuyen@192.168.1.75:2222");
+        let cmd = listen_command(&target);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let p_idx = args.iter().position(|a| *a == "-p").unwrap();
+        assert_eq!(args[p_idx + 1], "2222");
+        let host_idx = args
+            .iter()
+            .position(|a| *a == "Kuyen@192.168.1.75")
+            .unwrap();
+        assert_eq!(args[host_idx - 1], "--");
+        assert_eq!(args[host_idx + 1], "gliff-server --audio");
     }
 
     #[test]

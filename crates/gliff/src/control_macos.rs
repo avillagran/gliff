@@ -846,7 +846,11 @@ impl EventTapGuard {
             })
             .context("spawn macOS edge tap thread")?;
 
-        if let Err(err) = ready_rx.recv().context("macOS edge tap exited early").and_then(|r| r) {
+        if let Err(err) = ready_rx
+            .recv()
+            .context("macOS edge tap exited early")
+            .and_then(|r| r)
+        {
             if activity_token != 0 {
                 // SAFETY: Releases the NSProcessInfo activity token acquired above.
                 unsafe { gliff_end_latency_critical_activity(activity_token as *mut c_void) };

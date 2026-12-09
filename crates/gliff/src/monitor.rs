@@ -89,6 +89,8 @@ mod stub {
 
         pub fn update_control_button(&self) {}
 
+        pub fn stop_listening(&self, _name: &str) {}
+
         pub fn cancel_check(&self, _name: &str) {}
 
         pub fn stop_control(&self, _name: &str) {}

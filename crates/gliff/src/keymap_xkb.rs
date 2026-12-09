@@ -318,7 +318,10 @@ pub fn build_xkb_keymap(keys: &[KeyLevels]) -> String {
             _ => Some("ONE_LEVEL"),
         };
         if let Some(t) = key_type {
-            let _ = writeln!(out, "\tkey <{name}> {{ type = \"{t}\", symbols[Group1] = {syms} }};");
+            let _ = writeln!(
+                out,
+                "\tkey <{name}> {{ type = \"{t}\", symbols[Group1] = {syms} }};"
+            );
         }
     }
     for k in keys {

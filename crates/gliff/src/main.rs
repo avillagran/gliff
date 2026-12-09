@@ -1821,6 +1821,9 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     if is_active(ui, s) {
         rustdesk_displays::refresh(ui);
     }
+    if let Some(m) = ui.monitor.borrow().as_ref() {
+        m.stop_listening(&s.name);
+    }
     if s.connected.replace(false) {
         refresh_tabs(ui);
         sync_capture(ui);

@@ -41,6 +41,10 @@ struct Cli {
     /// Serve over stdin/stdout (spawned by ssh). stdout carries the protocol.
     #[arg(long, conflicts_with = "listen")]
     stdio: bool,
+    /// Stream this machine's default audio output to stdout as raw 48 kHz
+    /// 16-bit signed stereo PCM without muting local speakers (listen-only).
+    #[arg(long, conflicts_with_all = ["stdio", "listen", "cua"])]
+    audio: bool,
     /// Serve no picture, only this machine's keyboard and pointer, to a
     /// `gliff --control` whose screens are on this side of this machine's:
     /// `left`, `right`, `above` or `below`. The pointer moves on the screen
@@ -183,6 +187,37 @@ impl Cli {
     }
 }
 
+/// Stream the default PipeWire output monitor to stdout as raw 48 kHz 16-bit
+/// signed stereo PCM without muting local speakers (listen-only).
+fn run_audio_listen() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("pw-record");
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        let uid = rustix::process::getuid().as_raw();
+        cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+    }
+    cmd.args([
+        "-a",
+        "--format",
+        "s16",
+        "--rate",
+        "48000",
+        "--channels",
+        "2",
+        "--latency",
+        "30ms",
+        "-P",
+        "{ stream.capture.sink = true }",
+        "-",
+    ]);
+    let err = cmd.exec();
+    if err.kind() == std::io::ErrorKind::NotFound {
+        anyhow::bail!("pw-record (PipeWire) is not installed on this machine");
+    }
+    Err(err).context("start pw-record for --audio")
+}
+
 fn parse_cua_version(v: &str) -> Result<String, String> {
     if gliff_cua::is_valid_version(v) {
         Ok(v.to_owned())
@@ -202,6 +237,10 @@ fn main() -> Result<()> {
     if let Some(req) = cli.cua_request() {
         let code = cua::run(req)?;
         std::process::exit(i32::try_from(code).unwrap_or(1));
+    }
+
+    if cli.audio {
+        return run_audio_listen();
     }
 
     if cli.stdio {
