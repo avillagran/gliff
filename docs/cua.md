@@ -28,10 +28,14 @@ what the computer-use setting protects:
 
 - **Linux (`gliff-server` behind `sshd`).** An authorized key is already a
   shell as the host user, which can run anything the driver can, edit
-  `cua.json`, or start its own driver. Turning computer use off here keeps
-  agents from driving the desktop through gliff, and is a clear statement
-  of the owner's intent, but it is not a boundary against someone who holds
-  a key: that person has the user's shell anyway.
+  `cua.json`, or start its own driver. That is also why `--cua-enable` and
+  `--cua-disable` work over ssh just as at the host: they are the host
+  user's own commands. Turning computer use off here keeps agents from
+  driving the desktop through gliff, and is a clear statement of the
+  owner's intent, but it is not a boundary against someone who holds a key:
+  that person has the user's shell anyway. Only the per-process overrides
+  (`--allow-cua`, `--cua-permission-mode` without `--cua-enable`) are
+  refused over ssh.
 - **macOS and Windows (`gliff-osx`, `gliff-win`).** These run their own
   embedded ssh server, which answers only the gliff commands and has no
   shell. A key there grants the remote desktop and, while the host setting
@@ -53,6 +57,13 @@ what the computer-use setting protects:
   `--cua-permission-mode` override work only in a local session, so a
   client cannot widen what the owner set. Turning it off always works, even
   over a damaged `cua.json`, and stops everything first.
+- **Live enforcement.** Every running MCP session re-reads `cua.json` once
+  a second. Turning computer use off, or changing the permission mode, ends
+  the session within about a second with exit status 4 and stops its
+  daemon, even when another process made the change (a second
+  `gliff-server --cua-disable`, `gliff-win --disable-cua`, or an edit of
+  the file). A daemon that finishes starting after such a change is
+  stopped instead of being used.
 - **Permission modes.** The host owner picks one:
   - **Background (Standard)** (`standard`, the default): routine automation
     runs without prompts, and cua-driver still asks before the actions it
@@ -63,7 +74,8 @@ what the computer-use setting protects:
     anything the user can. The status always says when this mode is on.
 
   A daemon keeps its mode until it stops, so changing the mode cuts every
-  session.
+  session and stops the daemon; the next session starts one in the new
+  mode.
 - **Private daemon, never adopted.** Each gliff server process runs its own
   `cua-driver serve` on an endpoint of its own, and never connects its
   sessions to a daemon it did not start:
@@ -71,21 +83,30 @@ what the computer-use setting protects:
     `XDG_RUNTIME_DIR`, `~/.cache/gliff/cua/p-<pid>.sock`; never a shared
     name in `/tmp`). sshd starts a `gliff-server` per session, so each MCP
     session has its own daemon, and one session ending never cuts another.
-  - macOS: `~/Library/Caches/gliff/cua/p-<pid>.sock`, shared by the
-    sessions of the running gliff-osx.
+  - macOS: `~/Library/Application Support/gliff/run/cua/p-<pid>.sock`,
+    shared by the sessions of the running gliff-osx. It is not under
+    `~/Library/Caches`, which cache cleaners may empty while the daemon
+    runs.
   - Windows: the pipe `\\.\pipe\gliff-cua-<pid>-<random>`, shared by the
     sessions of the running gliff-win. The random part keeps another user
-    from creating the name first.
+    from creating the name first. Its name is recorded in
+    `%ProgramData%\gliff-win\.cua-endpoint` while the daemon runs, so
+    another gliff-win process (`gliff-win --disable-cua`, `--install-cua`)
+    can stop it. Nothing listens on, or is trusted at, the fixed name
+    `\\.\pipe\gliff-cua`.
 
   The socket directories are private to the user (mode `0700`, owner
   checked). The daemon is told to exit when gliff does
   (`CUA_DRIVER_PARENT_LIVENESS_STDIN`), and stops as soon as its last
   session ends, so no idle daemon keeps the screen and input permissions.
+  A daemon is first asked to shut down, so its helpers (the cursor overlay,
+  `cua-driver-uia.exe`) clean up, and killed if it has not exited within
+  half a second.
   Driver telemetry is off (`CUA_TELEMETRY=0`, `DO_NOT_TRACK=1`).
 - **Kill switch.** Stop cuts every session and stops the daemon. On Linux it
-  asks every session's daemon to shut down; everywhere it also stops a
-  daemon left on the shared endpoint of an earlier release
-  (`gliff-cua.sock`, `\\.\pipe\gliff-cua`). You can stop from the host
+  asks every session's daemon to shut down; on Windows it also stops the
+  daemon recorded in `.cua-endpoint`, so a separate gliff-win process
+  reaches the service's daemon. You can stop from the host
   (`gliff-server --cua-stop`), from your machine (`gliff mcp --stop host`),
   from the window, or by turning computer use off.
 - **Verified, pinned driver.** `--cua-install` downloads the driver from the
@@ -93,13 +114,25 @@ what the computer-use setting protects:
   tested with (0.73.7) unless you ask for another with
   `--cua-version VER`, or for the newest stable release with
   `--cua-version latest` (drafts and nightly or other pre-release tags are
-  skipped). The download must match the SHA-256 published with the
-  release; a missing or bad checksum fails the install. It goes to
-  `~/.local/share/gliff/bin/cua-driver` on Linux. The daemon is stopped
-  first, and installs never overlap. Without an install, a `cua-driver`
-  already on `PATH` is used, except by the gliff-win service: running as
-  SYSTEM, it only runs a driver from its own install directory or next to
-  its executable, and ignores `PATH` and any `driver_bin` elsewhere.
+  skipped).
+  - **0.73.7** must match the SHA-256 of its archive compiled into gliff,
+    for every platform. The checksum files published with the release are
+    not consulted, so a changed release asset cannot replace it.
+  - **Any other release** must match the SHA-256 published with that
+    release, and the install logs a warning that only that checksum vouches
+    for it. A missing or bad checksum fails the install.
+
+  It goes to `~/.local/share/gliff/bin/cua-driver` on Linux. Next to the
+  driver, `cua-driver.sha256` records the SHA-256 of the driver and of
+  every helper the install wrote. The daemon is stopped first, and installs
+  never overlap. Without an install, a `cua-driver` already on `PATH` is
+  used, except by the gliff-win service. Running as SYSTEM, it only runs a
+  driver from its own install directory or next to its executable, and
+  ignores `PATH` and any `driver_bin` elsewhere. Before each start of a
+  driver from its install directory (including `--version` for the status),
+  it checks the driver and its helpers against `cua-driver.sha256`, and
+  refuses to run one that is missing from it or does not match. Over ssh it
+  only installs the pinned 0.73.7.
 
 ## Quickstart
 
@@ -185,6 +218,18 @@ minutes for an install) is cancelled.
 
 `gliff mcp [--status | --install [--cua-version VER] | --stop | --config]
 [--json] [--server-bin BIN] HOST`
+
+`--server-bin` is shell text, as for the remote desktop, so it can carry
+`env KEY=VALUE` assignments and the gliff session flags (`--low-bandwidth`,
+`--full-chroma`, `--headless`, `--stdio`, and `--video`, `--output`,
+`--capture`, `--instance`, `--bitrate`, `--render-node` with a value) before
+the `--cua-*` flag. gliff-osx and gliff-win accept those and refuse any other
+flag or shell syntax. Quote a path with spaces, such as a Windows one, so
+the host reads it as one word:
+
+```
+gliff mcp --server-bin '"C:\Program Files\gliff-win\gliff-win.exe"' user@pc
+```
 
 `gliff-server` flags:
 

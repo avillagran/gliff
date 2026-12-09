@@ -25,6 +25,36 @@ const DOWNLOAD_BASE: &str = "https://github.com/trycua/cua/releases/download";
 const TAG_PREFIX: &str = "cua-driver-rs-v";
 /// Checksum sources, most specific first. Each is tried until one lists the asset.
 const CHECKSUM_FILES: [&str; 3] = ["SHA256SUMS", "checksums.txt", "release-manifest.json"];
+/// The SHA-256 of every release archive of [`DEFAULT_CUA_DRIVER_VERSION`],
+/// compiled in. Installing the pinned release trusts these alone, never a
+/// checksum file downloaded next to the archive, so a tampered release (or
+/// a compromised download path) cannot swap the driver gliff was tested with.
+const PINNED_SHA256: [(&str, &str); 5] = [
+    (
+        "cua-driver-rs-0.73.7-darwin-universal-binary.tar.gz",
+        "5a20e20d1decb87a411edbc9bacc5da3496761abd09033a50fba56fe5876c9b9",
+    ),
+    (
+        "cua-driver-rs-0.73.7-linux-x86_64-binary.tar.gz",
+        "dd1fe766084961b7b13117b87321d7fc501ace870eb2d50330ef94921ba1081e",
+    ),
+    (
+        "cua-driver-rs-0.73.7-linux-arm64-binary.tar.gz",
+        "78fb9aa5808d9957a5d2fa1f6d65bd490ca1a724806760a71d38c51afd26d680",
+    ),
+    (
+        "cua-driver-rs-0.73.7-windows-x86_64-binary.zip",
+        "6c631eabe1504c613d16567a2df245c441a7f37f11ca7818416e5085f9b2d8c3",
+    ),
+    (
+        "cua-driver-rs-0.73.7-windows-arm64-binary.zip",
+        "61699be20963de8b535d60717da7c5205e416656da2d4e112dd13ccf46590190",
+    ),
+];
+/// The sidecar next to the managed driver listing the SHA-256 of every
+/// executable an install wrote (`<hex>  <file name>` per line). A
+/// privileged host refuses to run a managed driver that does not match it.
+pub const DRIVER_MANIFEST_NAME: &str = "cua-driver.sha256";
 const MAX_TEXT: u64 = 4 << 20;
 const MAX_ARCHIVE: u64 = 512 << 20;
 const MAX_FILE: u64 = 512 << 20;
@@ -188,16 +218,36 @@ pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<String> {
     Ok(actual)
 }
 
+/// The compiled-in SHA-256 of a release archive of
+/// [`DEFAULT_CUA_DRIVER_VERSION`], or `None` for any other asset.
+pub fn pinned_sha256(asset_name: &str) -> Option<&'static str> {
+    PINNED_SHA256
+        .iter()
+        .find(|(name, _)| *name == asset_name)
+        .map(|(_, hex)| *hex)
+}
+
+/// Whether `version` (as given to [`install_driver`]) names the pinned
+/// [`DEFAULT_CUA_DRIVER_VERSION`]: `None`, `0.73.7`, or `v0.73.7`.
+pub fn is_pinned_version(version: Option<&str>) -> bool {
+    version.is_none_or(|v| v.strip_prefix('v').unwrap_or(v) == DEFAULT_CUA_DRIVER_VERSION)
+}
+
 /// Download, verify, and install the driver into `paths.managed_bin`.
 ///
 /// `version` of `None` installs [`DEFAULT_CUA_DRIVER_VERSION`], the release
 /// this crate was tested with. [`LATEST_VERSION`] (`"latest"`) asks GitHub
 /// for the newest stable `cua-driver-rs` release (no drafts, nightlies, or
 /// other pre-release tags) and fails if that lookup fails; any other value is
-/// an exact version such as `0.73.7`. The archive is installed only if its
-/// SHA-256 matches the checksum published with the release; a missing or
-/// malformed checksum fails the install. Blocking; call it from a blocking
-/// thread.
+/// an exact version such as `0.73.7`.
+///
+/// The pinned release is installed only if the archive matches the SHA-256
+/// compiled into this crate. Any other release is checked against the
+/// checksum published with it (a missing or malformed one fails the
+/// install), which only proves the download matches what the release lists.
+/// After the install, [`DRIVER_MANIFEST_NAME`] next to the driver records
+/// the SHA-256 of every executable written, for [`verify_managed_driver`].
+/// Blocking; call it from a blocking thread.
 pub fn install_driver(
     paths: &CuaPaths,
     version: Option<&str>,
@@ -219,13 +269,25 @@ pub fn install_driver(
     let asset = release_asset_name(&version, std::env::consts::OS, std::env::consts::ARCH)?;
     let base = format!("{DOWNLOAD_BASE}/{TAG_PREFIX}{version}");
 
-    let expected = CHECKSUM_FILES
-        .iter()
-        .find_map(|file| {
-            let text = fetch(&agent, &format!("{base}/{file}"), MAX_TEXT).ok()?;
-            parse_sha256_for_asset(&String::from_utf8_lossy(&text), &asset)
-        })
-        .with_context(|| format!("no published checksum for {asset} in release {version}"))?;
+    let expected = if version == DEFAULT_CUA_DRIVER_VERSION {
+        pinned_sha256(&asset)
+            .with_context(|| format!("no pinned checksum for {asset}"))?
+            .to_owned()
+    } else {
+        let msg = format!(
+            "cua-driver {version} is not the pinned release ({DEFAULT_CUA_DRIVER_VERSION}); \
+             verifying it against the checksum published with the release only"
+        );
+        tracing::warn!("cua: {msg}");
+        progress(&msg);
+        CHECKSUM_FILES
+            .iter()
+            .find_map(|file| {
+                let text = fetch(&agent, &format!("{base}/{file}"), MAX_TEXT).ok()?;
+                parse_sha256_for_asset(&String::from_utf8_lossy(&text), &asset)
+            })
+            .with_context(|| format!("no published checksum for {asset} in release {version}"))?
+    };
 
     progress(&format!("downloading {asset}"));
     let archive = fetch(&agent, &format!("{base}/{asset}"), MAX_ARCHIVE)?;
@@ -246,7 +308,9 @@ pub fn install_driver(
         .next()
         .with_context(|| format!("{asset} does not contain {DRIVER_BIN_NAME}"))?;
 
-    // Helpers first, the driver last: a present driver means a complete install.
+    // Helpers first, then the driver, and the manifest last: until it is
+    // rewritten, a half-finished install fails verification instead of
+    // passing it.
     let dir = paths
         .managed_bin
         .parent()
@@ -255,6 +319,15 @@ pub fn install_driver(
         write_atomic(&dir.join(name), bytes, true)?;
     }
     write_atomic(&paths.managed_bin, &driver, true)?;
+    let driver_name = paths
+        .managed_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("managed driver path has no file name")?;
+    let listed: Vec<(&str, &[u8])> = std::iter::once((driver_name, driver.as_slice()))
+        .chain(companions.iter().map(|(n, b)| (n.as_str(), b.as_slice())))
+        .collect();
+    write_driver_manifest(dir, &listed)?;
     let path = paths.managed_bin.display().to_string();
     progress(&format!("installed cua-driver {version} at {path}"));
 
@@ -265,6 +338,115 @@ pub fn install_driver(
         path,
         sha256,
     })
+}
+
+/// Check a driver a privileged host is about to run. A driver in the managed
+/// install directory (the parent of `paths.managed_bin`) must be listed in
+/// [`DRIVER_MANIFEST_NAME`] there with a matching SHA-256, and so must every
+/// helper the manifest lists that is present; a missing or malformed
+/// manifest refuses it. A driver anywhere else passes: a privileged host
+/// only resolves one next to its own executable, a directory only an
+/// administrator can write.
+pub fn verify_managed_driver(paths: &CuaPaths, driver: &Path) -> Result<()> {
+    let Some(dir) = paths.managed_bin.parent() else {
+        return Ok(());
+    };
+    // Lexically or once resolved: a symlink planted in the managed
+    // directory is checked like any other file there.
+    let managed = driver.parent() == Some(dir) || is_inside_any(driver, &[dir]);
+    if !managed {
+        return Ok(());
+    }
+    let refuse = |why: String| {
+        anyhow::anyhow!(
+            "refusing to run {}: {why}; reinstall it with --cua-install",
+            driver.display()
+        )
+    };
+    let manifest_path = dir.join(DRIVER_MANIFEST_NAME);
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        refuse(format!(
+            "its integrity manifest {} cannot be read ({e})",
+            manifest_path.display()
+        ))
+    })?;
+    let mut entries = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let parsed = line.split_once("  ").filter(|(hex, name)| {
+            hex.len() == 64
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && !name.is_empty()
+                && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+                && !name.contains(['/', '\\'])
+        });
+        let (hex, name) = parsed.ok_or_else(|| {
+            refuse(format!(
+                "{} has a malformed line {line:?}",
+                manifest_path.display()
+            ))
+        })?;
+        entries.push((hex, name));
+    }
+    let driver_name = driver
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| refuse("it has no file name".into()))?;
+    if !entries.iter().any(|(_, name)| *name == driver_name) {
+        return Err(refuse(format!(
+            "it is not listed in {}",
+            manifest_path.display()
+        )));
+    }
+    for (hex, name) in entries {
+        let file = dir.join(name);
+        if name != driver_name && !file.exists() {
+            continue;
+        }
+        check_private_file(&file).map_err(|e| refuse(format!("{e:#}")))?;
+        let bytes = std::fs::read(&file)
+            .map_err(|e| refuse(format!("{} cannot be read ({e})", file.display())))?;
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(hex) {
+            return Err(refuse(format!(
+                "{} does not match its recorded SHA-256 (expected {hex}, got {actual})",
+                file.display()
+            )));
+        }
+    }
+    check_private_file(&manifest_path).map_err(|e| refuse(format!("{e:#}")))?;
+    Ok(())
+}
+
+/// Write [`DRIVER_MANIFEST_NAME`] in `dir` atomically: one `<hex>  <name>`
+/// line per installed executable.
+pub(crate) fn write_driver_manifest(dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let manifest: String = files
+        .iter()
+        .map(|(name, bytes)| format!("{}  {name}\n", sha256_hex(bytes)))
+        .collect();
+    write_atomic(&dir.join(DRIVER_MANIFEST_NAME), manifest.as_bytes(), false)
+}
+
+/// On Unix, refuse a file that a group or other users may write, which an
+/// install never leaves behind. Nothing to check elsewhere.
+fn check_private_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("inspecting {}", path.display()))?
+            .permissions()
+            .mode();
+        ensure!(
+            mode & 0o022 == 0,
+            "{} is writable by other users (mode {:o})",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// The driver itself plus the helper executables it ships with
@@ -754,6 +936,132 @@ mod tests {
         let sibling = touch(&p.managed_bin.with_file_name("other-driver"));
         cfg.driver_bin = Some(sibling.clone());
         assert_eq!(resolve(&cfg, true), Some(sibling));
+    }
+
+    #[test]
+    fn every_release_asset_of_the_pinned_version_has_a_compiled_in_hash() {
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+        ] {
+            let asset = release_asset_name(DEFAULT_CUA_DRIVER_VERSION, os, arch).unwrap();
+            let hex = pinned_sha256(&asset).unwrap_or_else(|| panic!("{asset}"));
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "{hex}");
+            assert_eq!(hex, hex.to_ascii_lowercase());
+        }
+        assert_eq!(pinned_sha256(LIN), Some(HEX));
+        assert_eq!(
+            pinned_sha256("cua-driver-rs-0.74.0-linux-x86_64-binary.tar.gz"),
+            None
+        );
+        assert!(is_pinned_version(None));
+        assert!(is_pinned_version(Some(DEFAULT_CUA_DRIVER_VERSION)));
+        assert!(is_pinned_version(Some(&format!(
+            "v{DEFAULT_CUA_DRIVER_VERSION}"
+        ))));
+        assert!(!is_pinned_version(Some(LATEST_VERSION)));
+        assert!(!is_pinned_version(Some("0.74.0")));
+    }
+
+    /// A managed install as [`install_driver`] leaves it: the driver, a
+    /// helper, and the manifest of both.
+    fn managed_install(p: &CuaPaths) -> PathBuf {
+        let dir = p.managed_bin.parent().unwrap();
+        write_atomic(&p.managed_bin, b"driver v1", true).unwrap();
+        write_atomic(&dir.join("cua-cursor-theme"), b"theme v1", true).unwrap();
+        let name = p.managed_bin.file_name().unwrap().to_str().unwrap();
+        write_driver_manifest(
+            dir,
+            &[(name, b"driver v1"), ("cua-cursor-theme", b"theme v1")],
+        )
+        .unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    fn a_verified_managed_install_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let dir = managed_install(&p);
+        verify_managed_driver(&p, &p.managed_bin).unwrap();
+        let manifest = std::fs::read_to_string(dir.join(DRIVER_MANIFEST_NAME)).unwrap();
+        assert_eq!(
+            manifest,
+            format!(
+                "{}  {DRIVER_BIN_NAME}\n{}  cua-cursor-theme\n",
+                sha256_hex(b"driver v1"),
+                sha256_hex(b"theme v1")
+            )
+        );
+        // A listed helper that is absent is not required.
+        std::fs::remove_file(dir.join("cua-cursor-theme")).unwrap();
+        verify_managed_driver(&p, &p.managed_bin).unwrap();
+        // A driver outside the managed directory is not this check's business.
+        let elsewhere = tmp.path().join("exe").join(DRIVER_BIN_NAME);
+        verify_managed_driver(&p, &elsewhere).unwrap();
+    }
+
+    #[test]
+    fn a_tampered_managed_driver_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        managed_install(&p);
+        std::fs::write(&p.managed_bin, b"evil driver").unwrap();
+        let err = verify_managed_driver(&p, &p.managed_bin).unwrap_err();
+        assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+    }
+
+    #[test]
+    fn a_tampered_helper_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let dir = managed_install(&p);
+        std::fs::write(dir.join("cua-cursor-theme"), b"evil helper").unwrap();
+        let err = verify_managed_driver(&p, &p.managed_bin).unwrap_err();
+        assert!(format!("{err:#}").contains("cua-cursor-theme"), "{err:#}");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_manifest_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let dir = managed_install(&p);
+        let manifest = dir.join(DRIVER_MANIFEST_NAME);
+
+        std::fs::remove_file(&manifest).unwrap();
+        let err = verify_managed_driver(&p, &p.managed_bin).unwrap_err();
+        assert!(format!("{err:#}").contains("manifest"), "{err:#}");
+
+        // A sibling the manifest does not list (such as a planted driver).
+        write_driver_manifest(&dir, &[("cua-cursor-theme", b"theme v1")]).unwrap();
+        let err = verify_managed_driver(&p, &p.managed_bin).unwrap_err();
+        assert!(format!("{err:#}").contains("not listed"), "{err:#}");
+
+        for bad in [
+            "not a manifest\n".to_owned(),
+            format!("{}  ../{DRIVER_BIN_NAME}\n", sha256_hex(b"driver v1")),
+        ] {
+            write_atomic(&manifest, bad.as_bytes(), false).unwrap();
+            let err = verify_managed_driver(&p, &p.managed_bin).unwrap_err();
+            assert!(format!("{err:#}").contains("malformed"), "{err:#}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        managed_install(&p);
+        std::fs::set_permissions(&p.managed_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = verify_managed_driver(&p, &p.managed_bin).unwrap_err();
+        assert!(format!("{err:#}").contains("writable"), "{err:#}");
     }
 
     #[test]

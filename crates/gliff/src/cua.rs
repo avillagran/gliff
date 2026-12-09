@@ -241,6 +241,9 @@ pub fn interpret<T: DeserializeOwned>(host: &str, answer: &Answer) -> Result<T, 
     } else if let Some(err) = parse_answer::<CuaErrorResponse>(&answer.stdout) {
         return Err(err.error);
     }
+    if answer.code == 255 && answer.stderr.contains("Host key verification failed") {
+        return Err(host_key_hint(host));
+    }
     let detail = answer
         .stderr
         .lines()
@@ -256,6 +259,27 @@ pub fn interpret<T: DeserializeOwned>(host: &str, answer: &Answer) -> Result<T, 
              may be too old for --cua-* flags{detail}"
         ),
     })
+}
+
+/// What to do when ssh refused `host`'s key: usually a host reached on the
+/// 2222 fallback whose `[host]:2222` key is not in `known_hosts` yet.
+fn host_key_hint(host: &str) -> String {
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port))
+            if !name.is_empty()
+                && !name.contains([':', '['])
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (name, port)
+        }
+        _ => (host, "2222"),
+    };
+    format!(
+        "ssh could not verify the host key of {host}. Connect once with \
+         `ssh -p {port} {name}` to check and accept it (gliff-osx and gliff-win serve ssh on \
+         port 2222), or check its entry in ~/.ssh/known_hosts"
+    )
 }
 
 /// The status as label/value rows, for the terminal and the popover.
@@ -570,6 +594,23 @@ mod tests {
         with_stderr.stderr = "ssh: connect to host h port 22: Connection refused\n".into();
         let err = interpret::<CuaStatus>("h", &with_stderr).unwrap_err();
         assert!(err.ends_with("Connection refused"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_host_key_gets_a_hint() {
+        let mut refused = answer(255, "");
+        refused.stderr = "No ED25519 host key is known for [mac]:2222 and you have requested \
+                          strict checking.\r\nHost key verification failed.\r\n"
+            .into();
+        let err = interpret::<CuaStatus>("me@mac", &refused).unwrap_err();
+        assert!(err.contains("`ssh -p 2222 me@mac`"), "{err}");
+        assert!(err.contains("known_hosts"), "{err}");
+        let err = interpret::<CuaStatus>("me@mac:2200", &refused).unwrap_err();
+        assert!(err.contains("`ssh -p 2200 me@mac`"), "{err}");
+        // Only for ssh's own failure, not a host's exit status.
+        refused.code = 1;
+        let err = interpret::<CuaStatus>("me@mac", &refused).unwrap_err();
+        assert!(!err.contains("ssh -p"), "{err}");
     }
 
     #[test]

@@ -7,6 +7,21 @@
 //! administration (`--cua-enable`, `--cua-disable`, a local `--cua-install`)
 //! changes the config directly.
 //!
+//! On Linux, gliff-server runs behind the system's sshd, where an authorized
+//! key is already a shell as the host user: `--cua-enable` and
+//! `--cua-disable` are that user's own commands and work over ssh as at the
+//! host, so turning computer use off here states the owner's intent but is
+//! no boundary against a key holder. Only the per-process overrides
+//! (`--allow-cua`, a `--cua-permission-mode` without `--cua-enable`) are
+//! refused over ssh, so a client cannot widen the saved setting for its own
+//! session. gliff-osx and gliff-win are different: their embedded ssh
+//! server has no shell and answers only the four exec commands, so there
+//! computer use is turned on or off only at the host.
+//!
+//! A running session re-reads `cua.json` every second and ends as soon as
+//! computer use is off or the permission mode changed, also when another
+//! process (`gliff-server --cua-disable`) made the change.
+//!
 //! sshd starts one `gliff-server` per exec request, so each MCP session runs
 //! its own daemon on its own socket (`p-<pid>.sock`), which dies with the
 //! process: one session ending never cuts another, and `--cua-stop` (a
@@ -142,17 +157,13 @@ async fn exec(manager: &CuaManager, cmd: CuaCommand) -> Result<u32> {
         .await
 }
 
-/// Turn computer use on, and save the mode when one was given. A changed mode cuts
-/// the running sessions, including those of other gliff processes, so none
-/// keeps the old mode.
+/// Turn computer use on, and save the mode when one was given. A changed
+/// mode cuts the running sessions, including those of other gliff processes
+/// (`set_permission_mode` pulls the kill switch), so none keeps the old mode.
 async fn enable(manager: &CuaManager, mode: Option<PermissionMode>) -> Result<u32> {
-    let before = manager.config()?.permission_mode;
     manager.set_enabled(true).await?;
     if let Some(mode) = mode {
         manager.set_permission_mode(mode).await?;
-        if mode != before {
-            manager.stop().await;
-        }
     }
     print_json(&manager.status().await).await?;
     Ok(EXIT_OK)

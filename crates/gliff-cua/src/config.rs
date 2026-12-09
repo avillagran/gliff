@@ -133,10 +133,11 @@ impl CuaConfig {
 pub struct CuaPaths {
     pub config_file: PathBuf,
     pub managed_bin: PathBuf,
-    /// The shared daemon endpoint of earlier releases: a Unix socket path, or
-    /// a named pipe on Windows. Each server process now runs its daemon on an
-    /// endpoint of its own derived from it (see [`CuaPaths::endpoint_dir`]);
-    /// this one is only asked to shut down by the kill switch.
+    /// The base the daemon endpoints derive from: a Unix socket path, or a
+    /// named pipe on Windows. Nothing listens on it; each server process
+    /// runs its daemon on an endpoint of its own derived from it
+    /// (`p-<pid>.sock` in [`CuaPaths::endpoint_dir`] on Unix,
+    /// `<socket_path>-<pid>-<nonce>` on Windows).
     pub socket_path: PathBuf,
 }
 
@@ -167,7 +168,9 @@ impl CuaPaths {
                 (
                     support.join("gliff-osx"),
                     support.join("gliff/bin"),
-                    home.join("Library/Caches/gliff/cua.sock"),
+                    // Not under Caches, which cleaners empty while a
+                    // daemon still listens.
+                    support.join("gliff/run/cua.sock"),
                 )
             }
             "windows" => {
@@ -525,7 +528,11 @@ mod tests {
         );
         assert_eq!(
             p.socket_path,
-            Path::new("/Users/u/Library/Caches/gliff/cua.sock")
+            Path::new("/Users/u/Library/Application Support/gliff/run/cua.sock")
+        );
+        assert_eq!(
+            p.endpoint_dir(),
+            Path::new("/Users/u/Library/Application Support/gliff/run/cua")
         );
     }
 

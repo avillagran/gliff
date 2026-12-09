@@ -5,7 +5,11 @@
 //! directory on Unix, an unguessable `\\.\pipe\gliff-cua-<pid>-<nonce>` on
 //! Windows) and bridges each `--cua-mcp` session to its own `cua-driver mcp
 //! --embedded` proxy. It never adopts a daemon it did not start.
-//! [`CuaManager::stop`] (or disabling CUA) cuts every bridge at once.
+//! [`CuaManager::stop`] (or disabling CUA) cuts every bridge at once, and
+//! each bridge re-reads the config every second, so turning computer use off
+//! or changing the mode from another process cuts it too. On Windows the
+//! live daemon's pipe is recorded in `.cua-endpoint` next to `cua.json`, so
+//! another process can stop it.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -21,8 +25,13 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
-use crate::config::{ensure_private_dir, CuaConfig, CuaPaths, PermissionMode};
-use crate::download::{install_driver, resolve_driver_binary_with_trust};
+use crate::config::{
+    ensure_private_dir, write_atomic, CuaConfig, CuaPaths, PermissionMode,
+    DEFAULT_CUA_DRIVER_VERSION,
+};
+use crate::download::{
+    install_driver, is_pinned_version, resolve_driver_binary_with_trust, verify_managed_driver,
+};
 use crate::protocol::{
     CuaCommand, CuaErrorResponse, CuaInstallResult, CuaStatus, CuaStopResult, EXIT_DISABLED,
     EXIT_ERROR, EXIT_NOT_INSTALLED, EXIT_OK, EXIT_STOPPED,
@@ -40,6 +49,18 @@ const PROXY_EXIT_WAIT: Duration = Duration::from_secs(1);
 const STDERR_TAIL: usize = 20;
 /// The line-delimited JSON request that asks a cua-driver daemon to exit.
 const SHUTDOWN_REQUEST: &[u8] = b"{\"method\":\"shutdown\"}\n";
+/// How long an owned daemon gets to exit after a shutdown request (so its
+/// helpers, such as `cua-driver-uia.exe` and the cursor overlay, clean up)
+/// before it is killed.
+const GRACEFUL_STOP: Duration = Duration::from_millis(500);
+/// How often a running MCP bridge re-reads the config, so turning computer
+/// use off (or changing the mode) from another process cuts it.
+const CONFIG_WATCH: Duration = Duration::from_secs(1);
+/// On Windows, the file in the config directory naming the live daemon's
+/// private pipe, so another process (`gliff-win --disable-cua`) can stop it.
+const ENDPOINT_RECORD: &str = ".cua-endpoint";
+/// Every daemon pipe this crate creates starts with this.
+const PIPE_PREFIX: &str = r"\\.\pipe\gliff-cua-";
 
 /// What the embedding server knows about its host.
 ///
@@ -61,8 +82,10 @@ pub struct HostOptions {
     /// The server runs with more privileges than the users who can write to
     /// its config or `PATH` (the gliff-win service runs as SYSTEM): the
     /// driver is only taken from the managed install or from next to the
-    /// server's executable (see [`resolve_driver_binary_with_trust`]).
-    /// Default `false`.
+    /// server's executable (see [`resolve_driver_binary_with_trust`]), a
+    /// managed driver only runs if it matches the install's SHA-256 manifest
+    /// (see [`verify_managed_driver`]), and remote installs are limited to
+    /// the pinned [`DEFAULT_CUA_DRIVER_VERSION`]. Default `false`.
     pub privileged_host: bool,
     /// Several server processes run CUA side by side, one per ssh connection
     /// (`gliff-server` on Linux). Each still owns only its own daemon, so one
@@ -253,21 +276,22 @@ impl CuaManager {
     }
 
     /// Persist the permission mode. The driver fixes the mode for a daemon's
-    /// lifetime, so a running daemon is restarted and its sessions are cut.
+    /// lifetime, so when the mode changes every session is cut and the
+    /// daemon stopped (see [`CuaManager::stop`]); the next session starts
+    /// one in the new mode. No idle daemon is started for it.
     pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<CuaConfig> {
+        let before = self.config().ok().map(|cfg| cfg.permission_mode);
         self.update_config(|cfg| cfg.permission_mode = mode)?;
         let cfg = self.config()?;
-        let stale = {
-            let mut daemon = self.inner.daemon.lock().await;
-            daemon
-                .as_mut()
-                .is_some_and(|d| d.mode != cfg.permission_mode && is_alive(&mut d.child))
-        };
-        if stale {
+        let stale = self
+            .inner
+            .daemon
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|d| d.mode != cfg.permission_mode);
+        if stale || before != Some(cfg.permission_mode) {
             self.stop().await;
-            if cfg.enabled {
-                self.ensure_daemon_running().await?;
-            }
         }
         Ok(cfg)
     }
@@ -300,9 +324,16 @@ impl CuaManager {
                 ));
             }
         }
-        // A disabled host runs nothing, not even `cua-driver --version`.
+        // A disabled host runs nothing, not even `cua-driver --version`,
+        // and a privileged one nothing that fails its integrity check.
         let driver_version = match &driver {
-            Some(path) if cfg.enabled => driver_version(path).await,
+            Some(path) if cfg.enabled => match self.check_driver(path) {
+                Ok(()) => driver_version(path).await,
+                Err(e) => {
+                    notes.push(format!("{e:#}"));
+                    None
+                }
+            },
             _ => None,
         };
         if !cfg.enabled {
@@ -326,29 +357,21 @@ impl CuaManager {
 
         let own_running = endpoint_ready(self.endpoint()).await;
         let peers = self.live_peers().await;
-        let legacy = self.legacy_endpoint();
-        let legacy_running = match legacy {
-            Some(path) => endpoint_ready(path).await,
-            None => false,
-        };
-        if let Some(path) = legacy.filter(|_| legacy_running) {
-            notes.push(format!(
-                "a cua-driver daemon from an earlier gliff release listens on {}; stop it with \
-                 --cua-stop",
-                path.display()
-            ));
-        }
+        let recorded = self.live_recorded_peer().await;
         let socket_path = if own_running {
             self.endpoint()
         } else {
-            peers.first().map_or(self.endpoint(), PathBuf::as_path)
+            peers
+                .first()
+                .or(recorded.as_ref())
+                .map_or(self.endpoint(), PathBuf::as_path)
         };
         CuaStatus {
             enabled: cfg.enabled,
             installed: driver.is_some(),
             driver_path: driver.map(|p| p.display().to_string()),
             driver_version,
-            running: own_running || !peers.is_empty() || legacy_running,
+            running: own_running || !peers.is_empty() || recorded.is_some(),
             permission_mode: cfg.permission_mode,
             // Each peer is one session in another server process.
             active_clients: self.active_clients() + peers.len(),
@@ -383,10 +406,15 @@ impl CuaManager {
     pub async fn ensure_daemon_running(&self) -> Result<PathBuf> {
         let mut kill = self.inner.kill.subscribe();
         kill.borrow_and_update();
-        self.start_daemon(&mut kill).await
+        self.start_daemon(&mut kill).await.map(|(driver, _)| driver)
     }
 
-    async fn start_daemon(&self, kill: &mut watch::Receiver<u64>) -> Result<PathBuf> {
+    /// Start (or reuse) the daemon; returns the driver and the mode the
+    /// daemon runs in.
+    async fn start_daemon(
+        &self,
+        kill: &mut watch::Receiver<u64>,
+    ) -> Result<(PathBuf, PermissionMode)> {
         let cfg = self.config()?;
         self.check_enabled(&cfg)?;
         let driver = self.resolve_driver(&cfg).ok_or(CuaError::NotInstalled)?;
@@ -398,13 +426,17 @@ impl CuaManager {
                 && d.mode == cfg.permission_mode
                 && endpoint_ready(endpoint).await
             {
-                return Ok(driver);
+                return Ok((driver, d.mode));
             }
-            let _ = d.child.kill().await;
-            *daemon = None;
+        }
+        // A dead daemon, or one in another mode, is replaced.
+        if let Some(mut stale) = daemon.take() {
+            shutdown_child(&mut stale.child, endpoint).await;
             wait_quiet(endpoint, Instant::now() + DISCONNECT_WAIT).await;
+            self.forget_endpoint_record();
         }
         prepare_endpoint(endpoint).await?;
+        self.check_driver(&driver)?;
 
         let mode = cfg.permission_mode;
         let mut cmd = Command::new(&driver);
@@ -463,13 +495,34 @@ impl CuaManager {
                 },
             }
         }
+        // The host may have turned computer use off, or changed the mode,
+        // while the daemon was starting: never hand out a daemon the config
+        // no longer allows.
+        let still_allowed = self.config().and_then(|now| {
+            self.check_enabled(&now)?;
+            if now.permission_mode == mode {
+                Ok(())
+            } else {
+                Err(CuaError::Stopped.into())
+            }
+        });
+        if let Err(e) = still_allowed {
+            shutdown_child(&mut child, endpoint).await;
+            wait_quiet(endpoint, Instant::now() + DISCONNECT_WAIT).await;
+            return Err(e);
+        }
         tracing::info!("cua: daemon ready on {} ({mode} mode)", endpoint.display());
+        if TRACK_ENDPOINT {
+            if let Err(e) = write_endpoint_record(self.paths(), endpoint) {
+                tracing::warn!("cua: cannot record the daemon endpoint: {e:#}");
+            }
+        }
         *daemon = Some(Daemon {
             child,
             mode,
             _liveness_stdin: liveness,
         });
-        Ok(driver)
+        Ok((driver, mode))
     }
 
     /// Bridge one MCP session: `reader` feeds a `cua-driver mcp` proxy's
@@ -488,8 +541,16 @@ impl CuaManager {
         // Counted from the start, so an idle stop never races a session
         // that is still starting its daemon.
         let client = ClientGuard::new(self.clone());
-        let outcome = self.bridge(&mut kill, reader, writer).await;
+        let mut config_cut = false;
+        let outcome = self
+            .bridge(&mut kill, reader, writer, &mut config_cut)
+            .await;
         client.finish().await;
+        if config_cut {
+            // Turned off or switched mode elsewhere: no session of this
+            // process may keep the old daemon.
+            self.stop().await;
+        }
         outcome
     }
 
@@ -498,12 +559,14 @@ impl CuaManager {
         kill: &mut watch::Receiver<u64>,
         mut reader: R,
         mut writer: W,
+        config_cut: &mut bool,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        let driver = self.start_daemon(kill).await?;
+        let (driver, running_mode) = self.start_daemon(kill).await?;
+        self.check_driver(&driver)?;
 
         let mut mcp_cmd = Command::new(&driver);
         mcp_cmd
@@ -545,6 +608,9 @@ impl CuaManager {
             };
             tokio::pin!(to_proxy, from_proxy);
             let mut drain_until: Option<Instant> = None;
+            let mut config_tick = tokio::time::interval(CONFIG_WATCH);
+            config_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            config_tick.tick().await;
             loop {
                 tokio::select! {
                     copied = &mut to_proxy, if drain_until.is_none() => match copied {
@@ -557,6 +623,12 @@ impl CuaManager {
                             .context("writing to the MCP client");
                     }
                     _ = kill.changed() => break Err(CuaError::Stopped.into()),
+                    _ = config_tick.tick() => {
+                        if !self.still_allowed(running_mode) {
+                            *config_cut = true;
+                            break Err(CuaError::Stopped.into());
+                        }
+                    }
                     _ = sleep_until(drain_until.unwrap_or_else(Instant::now)),
                         if drain_until.is_some() => break Ok(End::Drained),
                 }
@@ -594,6 +666,18 @@ impl CuaManager {
         daemon.as_mut().is_some_and(|d| !is_alive(&mut d.child))
     }
 
+    /// Whether the config, read now, still allows a session on a daemon
+    /// running in `mode`. An unreadable config does not.
+    fn still_allowed(&self, mode: PermissionMode) -> bool {
+        match self.config() {
+            Ok(cfg) => cfg.enabled && cfg.permission_mode == mode,
+            Err(e) => {
+                tracing::warn!("cua: cutting the session, the config cannot be read: {e:#}");
+                false
+            }
+        }
+    }
+
     /// Stop the daemon if no session uses it any more.
     async fn stop_if_idle(&self) {
         let mut daemon = self.inner.daemon.lock().await;
@@ -603,17 +687,19 @@ impl CuaManager {
         let Some(mut d) = daemon.take() else {
             return;
         };
-        let _ = d.child.kill().await;
+        shutdown_child(&mut d.child, self.endpoint()).await;
         wait_quiet(self.endpoint(), Instant::now() + DISCONNECT_WAIT).await;
+        self.forget_endpoint_record();
         #[cfg(unix)]
         remove_stale_socket(self.endpoint()).await;
         tracing::info!("cua: last session ended; daemon stopped");
     }
 
     /// The kill switch: cut every MCP session and stop this process's
-    /// daemon, the daemon of an earlier gliff release on the shared
-    /// endpoint, and, with [`HostOptions::per_process_endpoint`], every peer
-    /// daemon. A daemon counts as stopped only once its endpoint went quiet.
+    /// daemon, with [`HostOptions::per_process_endpoint`] every peer daemon,
+    /// and on Windows the daemon another process recorded in the config
+    /// directory. A daemon counts as stopped only once its endpoint went
+    /// quiet.
     pub async fn stop(&self) -> CuaStopResult {
         let local_clients = self.active_clients();
         self.inner
@@ -626,20 +712,18 @@ impl CuaManager {
         let own = self.inner.daemon.lock().await.take();
         if let Some(mut d) = own {
             let alive = is_alive(&mut d.child);
-            let _ = d.child.kill().await;
+            shutdown_child(&mut d.child, endpoint).await;
             // Wait for the endpoint to go quiet, so a restart cannot mistake
             // the dying daemon for a live one.
             stopped_daemon = wait_quiet(endpoint, deadline).await && alive;
+            self.forget_endpoint_record();
         }
 
         // Daemons of other processes: ask each live one to shut down, then
         // wait for them together.
         let peers = self.live_peers().await;
-        let legacy = match self.legacy_endpoint() {
-            Some(path) if endpoint_ready(path).await => Some(path.to_path_buf()),
-            _ => None,
-        };
-        let targets: Vec<PathBuf> = peers.iter().cloned().chain(legacy).collect();
+        let recorded = self.live_recorded_peer().await;
+        let targets: Vec<PathBuf> = peers.iter().cloned().chain(recorded.clone()).collect();
         for target in &targets {
             request_remote_shutdown(target).await;
         }
@@ -648,6 +732,9 @@ impl CuaManager {
             if wait_quiet(target, deadline).await {
                 stopped_daemon = true;
                 peers_stopped += usize::from(peers.contains(target));
+                if recorded.as_ref() == Some(target) {
+                    remove_endpoint_record(self.paths(), Some(target));
+                }
             } else {
                 tracing::warn!(
                     "cua: the daemon on {} did not stop when asked",
@@ -714,7 +801,25 @@ impl CuaManager {
 
     async fn remote_install(&self, version: Option<&str>) -> Result<String> {
         self.check_enabled(&self.config()?)?;
+        // Only the release whose hashes are compiled in: a client must not
+        // pick what a privileged host installs and runs.
+        if self.inner.opts.privileged_host && !is_pinned_version(version) {
+            bail!(
+                "this host only installs the pinned cua-driver {DEFAULT_CUA_DRIVER_VERSION} over \
+                 ssh; the host owner can install another release locally"
+            );
+        }
         Ok(json_line(&self.install(version).await?))
+    }
+
+    /// On a privileged host, refuse a managed driver that fails its
+    /// integrity check (see [`verify_managed_driver`]). Called before every
+    /// spawn of the driver.
+    fn check_driver(&self, driver: &Path) -> Result<()> {
+        if self.inner.opts.privileged_host {
+            verify_managed_driver(self.paths(), driver)?;
+        }
+        Ok(())
     }
 
     fn check_enabled(&self, cfg: &CuaConfig) -> Result<()> {
@@ -732,9 +837,29 @@ impl CuaManager {
         resolve_driver_binary_with_trust(cfg, self.paths(), self.inner.opts.privileged_host)
     }
 
-    /// The shared endpoint of earlier releases, when it is not our own.
-    fn legacy_endpoint(&self) -> Option<&Path> {
-        Some(self.paths().socket_path.as_path()).filter(|p| *p != self.endpoint())
+    /// On Windows, the live daemon endpoint another process of this host
+    /// recorded. A record whose daemon no longer answers is removed.
+    async fn live_recorded_peer(&self) -> Option<PathBuf> {
+        if !TRACK_ENDPOINT {
+            return None;
+        }
+        let path = read_endpoint_record(self.paths())?;
+        if path == self.endpoint() {
+            return None;
+        }
+        if endpoint_ready(&path).await {
+            Some(path)
+        } else {
+            remove_endpoint_record(self.paths(), Some(&path));
+            None
+        }
+    }
+
+    /// Remove the endpoint record if it names this process's daemon.
+    fn forget_endpoint_record(&self) {
+        if TRACK_ENDPOINT {
+            remove_endpoint_record(self.paths(), Some(self.endpoint()));
+        }
     }
 
     /// The other server processes' daemons that answer, with
@@ -854,6 +979,80 @@ fn random_nonce() -> u64 {
     hasher.write_u128(now.as_nanos());
     hasher.write_u32(std::process::id());
     hasher.finish()
+}
+
+/// Whether daemon endpoints are recorded in [`ENDPOINT_RECORD`]: on
+/// Windows, where pipes cannot be listed, so another process can find and
+/// stop the live daemon.
+const TRACK_ENDPOINT: bool = cfg!(windows);
+
+fn endpoint_record_path(paths: &CuaPaths) -> Option<PathBuf> {
+    paths
+        .config_file
+        .parent()
+        .map(|dir| dir.join(ENDPOINT_RECORD))
+}
+
+/// Whether `endpoint` is a daemon pipe name this crate creates:
+/// [`PIPE_PREFIX`] and then only digits, hex digits, and dashes.
+fn is_daemon_pipe(endpoint: &str) -> bool {
+    endpoint.len() <= 128
+        && endpoint.strip_prefix(PIPE_PREFIX).is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        })
+}
+
+/// Record `endpoint` as the live daemon, atomically.
+fn write_endpoint_record(paths: &CuaPaths, endpoint: &Path) -> Result<()> {
+    let record = endpoint_record_path(paths).context("the config file has no directory")?;
+    let mut line = endpoint.display().to_string();
+    line.push('\n');
+    write_atomic(&record, line.as_bytes(), false)
+}
+
+/// The recorded daemon endpoint, if the record holds a valid pipe name.
+fn read_endpoint_record(paths: &CuaPaths) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(endpoint_record_path(paths)?).ok()?;
+    let endpoint = text.trim();
+    is_daemon_pipe(endpoint).then(|| PathBuf::from(endpoint))
+}
+
+/// Remove the endpoint record, only if it still names `expected` (any
+/// record with `None`), so a newer daemon's record is never lost.
+fn remove_endpoint_record(paths: &CuaPaths, expected: Option<&Path>) {
+    let Some(record) = endpoint_record_path(paths) else {
+        return;
+    };
+    let matches = match expected {
+        None => true,
+        Some(expected) => {
+            std::fs::read_to_string(&record).is_ok_and(|text| Path::new(text.trim()) == expected)
+        }
+    };
+    if matches {
+        let _ = std::fs::remove_file(&record);
+    }
+}
+
+/// Stop an owned daemon: ask it to shut down on `endpoint` so it can clean
+/// up its helpers, wait up to [`GRACEFUL_STOP`] for it to exit, and kill it
+/// if it has not.
+async fn shutdown_child(child: &mut Child, endpoint: &Path) {
+    if is_alive(child) {
+        let graceful = timeout(GRACEFUL_STOP, async {
+            if send_shutdown(endpoint).await {
+                let _ = child.wait().await;
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+        if graceful == Ok(true) {
+            return;
+        }
+    }
+    let _ = child.kill().await;
 }
 
 /// The `p-*.sock` sockets in `dir` other than `own`. Nothing on Windows,
@@ -1031,8 +1230,8 @@ async fn probe(_: &Path) -> bool {
 }
 
 /// Ask a daemon this process did not start (another `gliff-server --cua-mcp`
-/// on Linux, or one from an earlier release) to shut down, using
-/// cua-driver's line-delimited JSON protocol on its endpoint.
+/// on Linux, or the gliff-win service's from a CLI process) to shut down,
+/// using cua-driver's line-delimited JSON protocol on its endpoint.
 async fn request_remote_shutdown(path: &Path) -> bool {
     timeout(PROBE_TIMEOUT, send_shutdown(path))
         .await
@@ -1305,6 +1504,37 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_records_hold_only_daemon_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path(), None);
+        let paths = mgr.paths();
+        let record = dir.path().join(ENDPOINT_RECORD);
+        let pipe = Path::new(r"\\.\pipe\gliff-cua-1234-00ff00ff00ff00ff");
+
+        write_endpoint_record(paths, pipe).unwrap();
+        assert_eq!(read_endpoint_record(paths).as_deref(), Some(pipe));
+        // Only the daemon it names removes it.
+        remove_endpoint_record(paths, Some(Path::new(r"\\.\pipe\gliff-cua-9-1")));
+        assert!(record.exists());
+        remove_endpoint_record(paths, Some(pipe));
+        assert!(!record.exists());
+
+        for bad in [
+            r"\\.\pipe\gliff-cua",
+            r"\\.\pipe\gliff-cua-",
+            r"\\.\pipe\other-1234",
+            r"\\.\pipe\gliff-cua-12\..\x",
+            r"\\.\pipe\gliff-cua-1 2",
+            "/tmp/gliff-cua-1234",
+        ] {
+            std::fs::write(&record, format!("{bad}\n")).unwrap();
+            assert_eq!(read_endpoint_record(paths), None, "{bad}");
+        }
+        remove_endpoint_record(paths, None);
+        assert!(!record.exists());
+    }
+
+    #[test]
     fn error_codes() {
         let err = anyhow::Error::from(CuaError::NotInstalled).context("starting");
         assert_eq!(exit_code_for(&err), EXIT_NOT_INSTALLED);
@@ -1443,11 +1673,13 @@ esac
                     };
                     let pid = pid.clone();
                     let shut = shut.clone();
+                    let marker = shutdown_marker(&socket);
                     tokio::spawn(async move {
                         let mut line = String::new();
                         let mut reader = tokio::io::BufReader::new(stream);
                         let read = timeout(Duration::from_secs(1), reader.read_line(&mut line));
                         if read.await.is_ok() && line.contains("\"shutdown\"") {
+                            let _ = std::fs::write(marker, b"");
                             shut.store(true, Ordering::SeqCst);
                             let _ = std::process::Command::new("kill").arg(&pid).status();
                         }
@@ -1456,6 +1688,40 @@ esac
                 drop(listener);
                 let _ = std::fs::remove_file(&socket);
             }
+        }
+
+        /// Left by [`fake_socket`] when its daemon was asked to shut down.
+        fn shutdown_marker(socket: &Path) -> PathBuf {
+            socket.with_extension("shutdown-requested")
+        }
+
+        /// A bridged session over a duplex pipe whose input stays open,
+        /// checked to echo once.
+        async fn open_session(
+            mgr: &CuaManager,
+        ) -> (
+            tokio::task::JoinHandle<Result<u32>>,
+            tokio::io::DuplexStream,
+        ) {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let (server_r, server_w) = tokio::io::split(server);
+            let bridged = mgr.clone();
+            let bridge = tokio::spawn(async move {
+                bridged
+                    .handle_exec_command(CuaCommand::Mcp, server_r, server_w)
+                    .await
+            });
+            client.write_all(b"ping\n").await.unwrap();
+            let mut echoed = [0u8; 5];
+            timeout(
+                Duration::from_secs(10),
+                tokio::io::AsyncReadExt::read_exact(&mut client, &mut echoed),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&echoed, b"ping\n");
+            (bridge, client)
         }
 
         async fn wait_until_quiet(endpoint: &Path) {
@@ -1689,8 +1955,8 @@ esac
         async fn a_foreign_listener_is_never_adopted() {
             let _lock = SPAWN_LOCK.lock().await;
             let fx = fixture(PermissionMode::Standard, Vec::new());
-            // Something already listens on the shared endpoint of earlier
-            // releases; the manager starts its own daemon regardless.
+            // Something already listens on the base socket path; the
+            // manager never uses it and starts its own daemon regardless.
             let legacy = UnixListener::bind(&fx.mgr.paths().socket_path).unwrap();
             fx.mgr.ensure_daemon_running().await.unwrap();
             assert!(serve_args(&fx.script).contains(&fx.mgr.endpoint().display().to_string()));
@@ -1723,17 +1989,195 @@ esac
             fx.mgr.ensure_daemon_running().await.unwrap();
             assert!(!serve_args(&fx.script).contains("bypass"));
 
+            // The mode change stops the old daemon and starts no idle one.
+            std::fs::remove_file(fx.script.with_extension("args")).unwrap();
             fx.mgr
                 .set_permission_mode(PermissionMode::Unrestricted)
                 .await
                 .unwrap();
+            assert!(fx.mgr.inner.daemon.lock().await.is_none());
+            wait_until_quiet(fx.mgr.endpoint()).await;
+            assert!(!fx.script.with_extension("args").exists());
+
+            // The next session starts its daemon in the new mode.
+            let mut out = Vec::new();
+            let code = timeout(
+                Duration::from_secs(10),
+                fx.mgr
+                    .handle_exec_command(CuaCommand::Mcp, &b"hi\n"[..], &mut out),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(code, EXIT_OK);
+            assert_eq!(out, b"hi\n");
             assert!(serve_args(&fx.script)
                 .contains("--permission-mode unrestricted --dangerously-bypass-approvals"));
+
+            // Setting the same mode again cuts nothing.
+            fx.mgr.ensure_daemon_running().await.unwrap();
+            fx.mgr
+                .set_permission_mode(PermissionMode::Unrestricted)
+                .await
+                .unwrap();
+            assert!(fx.mgr.inner.daemon.lock().await.is_some());
 
             // Disabling is the kill switch too.
             fx.mgr.set_enabled(false).await.unwrap();
             assert!(fx.mgr.ensure_daemon_running().await.is_err());
             wait_until_quiet(fx.mgr.endpoint()).await;
+        }
+
+        #[tokio::test]
+        async fn disabling_from_another_process_cuts_a_running_bridge() {
+            let _lock = SPAWN_LOCK.lock().await;
+            let fx = fixture(PermissionMode::Standard, Vec::new());
+            let (bridge, _client) = open_session(&fx.mgr).await;
+
+            // Another process (`gliff-win --disable-cua`) edits cua.json.
+            let began = Instant::now();
+            CuaConfig {
+                enabled: false,
+                ..CuaConfig::load(&fx.mgr.paths().config_file).unwrap()
+            }
+            .save(&fx.mgr.paths().config_file)
+            .unwrap();
+            let err = timeout(Duration::from_secs(5), bridge)
+                .await
+                .expect("the bridge outlived the disable")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                began.elapsed() < Duration::from_millis(1800),
+                "{:?}",
+                began.elapsed()
+            );
+            assert_eq!(err.downcast_ref::<CuaError>(), Some(&CuaError::Stopped));
+            assert_eq!(fx.mgr.active_clients(), 0);
+            assert!(fx.mgr.inner.daemon.lock().await.is_none());
+            wait_until_quiet(fx.mgr.endpoint()).await;
+        }
+
+        #[tokio::test]
+        async fn a_mode_change_from_another_process_cuts_a_running_bridge() {
+            let _lock = SPAWN_LOCK.lock().await;
+            let fx = fixture_with(PermissionMode::Standard, |o| o.stop_when_idle = false);
+            let (bridge, _client) = open_session(&fx.mgr).await;
+            CuaConfig {
+                permission_mode: PermissionMode::Unrestricted,
+                ..CuaConfig::load(&fx.mgr.paths().config_file).unwrap()
+            }
+            .save(&fx.mgr.paths().config_file)
+            .unwrap();
+            let err = timeout(Duration::from_secs(5), bridge)
+                .await
+                .expect("the bridge outlived the mode change")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_STOPPED);
+            // Even a daemon kept for idle reuse is stopped.
+            assert!(fx.mgr.inner.daemon.lock().await.is_none());
+            wait_until_quiet(fx.mgr.endpoint()).await;
+        }
+
+        #[tokio::test]
+        async fn stop_asks_the_daemon_to_shut_down_before_killing_it() {
+            let _lock = SPAWN_LOCK.lock().await;
+            let fx = fixture(PermissionMode::Standard, Vec::new());
+            fx.mgr.ensure_daemon_running().await.unwrap();
+            let marker = shutdown_marker(fx.mgr.endpoint());
+            assert!(!marker.exists());
+            let began = Instant::now();
+            let stop = fx.mgr.stop().await;
+            assert!(stop.stopped_daemon);
+            assert!(marker.exists(), "no shutdown request reached the daemon");
+            assert!(began.elapsed() < DISCONNECT_WAIT + GRACEFUL_STOP);
+        }
+
+        /// A privileged manager whose managed install is the fake driver.
+        fn privileged_fixture() -> (tempfile::TempDir, CuaManager, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = CuaPaths {
+                config_file: dir.path().join("cua.json"),
+                managed_bin: dir.path().join("bin/cua-driver"),
+                socket_path: dir.path().join("cua.sock"),
+            };
+            crate::config::write_atomic(&paths.managed_bin, FAKE_DRIVER.as_bytes(), true).unwrap();
+            let mut opts = HostOptions::new(paths);
+            opts.privileged_host = true;
+            let mgr = CuaManager::new(opts);
+            let script = mgr.paths().managed_bin.clone();
+            (dir, mgr, script)
+        }
+
+        #[tokio::test]
+        async fn a_privileged_host_only_runs_a_verified_managed_driver() {
+            let _lock = SPAWN_LOCK.lock().await;
+            let (_dir, mgr, script) = privileged_fixture();
+            let socket = tokio::spawn(fake_socket(mgr.endpoint().to_path_buf()));
+            let bin_dir = script.parent().unwrap().to_path_buf();
+
+            // No manifest: nothing runs, not even --version.
+            let err = mgr.ensure_daemon_running().await.unwrap_err();
+            assert!(format!("{err:#}").contains("manifest"), "{err:#}");
+            let status = mgr.status().await;
+            assert!(status.installed);
+            assert_eq!(status.driver_version, None);
+            assert!(status.notes.iter().any(|n| n.contains("refusing")));
+            assert!(!script.with_extension("args").exists());
+
+            // A matching manifest, as an install writes it: it runs.
+            crate::download::write_driver_manifest(
+                &bin_dir,
+                &[("cua-driver", FAKE_DRIVER.as_bytes())],
+            )
+            .unwrap();
+            assert_eq!(
+                mgr.status().await.driver_version.as_deref(),
+                Some("9.9.9-test")
+            );
+            mgr.ensure_daemon_running().await.unwrap();
+            assert!(serve_args(&script).contains("serve --embedded"));
+            mgr.stop().await;
+            wait_until_quiet(mgr.endpoint()).await;
+
+            // A tampered driver: refused again.
+            std::fs::remove_file(script.with_extension("args")).unwrap();
+            let tampered = FAKE_DRIVER.replace("9.9.9-test", "6.6.6-evil");
+            crate::config::write_atomic(&script, tampered.as_bytes(), true).unwrap();
+            let err = mgr.ensure_daemon_running().await.unwrap_err();
+            assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+            let mut out = Vec::new();
+            let err = mgr
+                .handle_exec_command(CuaCommand::Mcp, tokio::io::empty(), &mut out)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+            assert_eq!(mgr.status().await.driver_version, None);
+            assert!(!script.with_extension("args").exists());
+            socket.abort();
+        }
+
+        #[tokio::test]
+        async fn a_privileged_host_installs_only_the_pinned_release_remotely() {
+            let (dir, mgr, _script) = privileged_fixture();
+            for version in ["0.74.0", "latest"] {
+                let (code, out) = exec(
+                    &mgr,
+                    CuaCommand::Install {
+                        version: Some(version.into()),
+                    },
+                )
+                .await;
+                assert_eq!(code.unwrap(), EXIT_ERROR, "{version}");
+                let resp: CuaErrorResponse = serde_json::from_str(&out).unwrap();
+                assert!(resp.error.contains("pinned"), "{}", resp.error);
+            }
+            assert!(!dir
+                .path()
+                .join("bin")
+                .join(crate::download::DRIVER_MANIFEST_NAME)
+                .exists());
         }
 
         #[tokio::test]

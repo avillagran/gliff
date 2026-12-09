@@ -38,9 +38,13 @@ pub enum CuaCommand {
 ///
 /// Accepts the flag on its own (`--cua-status`) or as a bare word
 /// (`cua-status`), optionally after a program path (`~/.local/bin/gliff-server
-/// --cua-mcp`) and `env KEY=VAL` assignments. Returns `None` for anything
-/// else, including lines with unquoted shell metacharacters, extra arguments,
-/// or a `--cua-version` outside `[0-9A-Za-z._-]`.
+/// --cua-mcp`), `env KEY=VAL` assignments, and the gliff session flags a
+/// `--server-bin` commonly carries (`--low-bandwidth`, `--full-chroma`,
+/// `--headless`, `--stdio`, and `--video`, `--output`, `--capture`,
+/// `--instance`, `--bitrate`, `--render-node` with one value). Returns `None`
+/// for anything else, including lines with unquoted shell metacharacters,
+/// unknown flags, extra arguments, or a `--cua-version` outside
+/// `[0-9A-Za-z._-]`.
 pub fn parse_exec_command(cmdline: &str) -> Option<CuaCommand> {
     let tokens = tokenize(cmdline)?;
     let mut rest = tokens.as_slice();
@@ -59,6 +63,27 @@ pub fn parse_exec_command(cmdline: &str) -> Option<CuaCommand> {
         _ => {}
     }
 
+    // Gliff session flags a `--server-bin` commonly carries, as in
+    // `gliff-server --low-bandwidth --cua-status`; any other flag is refused.
+    loop {
+        match rest {
+            [flag, tail @ ..] if SESSION_FLAGS.contains(&flag.as_str()) => rest = tail,
+            [flag, value, tail @ ..]
+                if SESSION_VALUE_FLAGS.contains(&flag.as_str()) && is_flag_value(value) =>
+            {
+                rest = tail;
+            }
+            [flag, tail @ ..]
+                if flag.split_once('=').is_some_and(|(name, value)| {
+                    SESSION_VALUE_FLAGS.contains(&name) && is_flag_value(value)
+                }) =>
+            {
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+
     let (word, args) = rest.split_first()?;
     match (command_word(word)?, args) {
         ("status", []) => Some(CuaCommand::Status),
@@ -69,6 +94,24 @@ pub fn parse_exec_command(cmdline: &str) -> Option<CuaCommand> {
         ("install", [arg]) => install(arg.strip_prefix("--cua-version=")?),
         _ => None,
     }
+}
+
+/// Gliff session flags without a value that may precede the `--cua-*` flag.
+const SESSION_FLAGS: [&str; 4] = ["--low-bandwidth", "--full-chroma", "--headless", "--stdio"];
+/// Gliff session flags taking one value (`--flag VALUE` or `--flag=VALUE`)
+/// that may precede the `--cua-*` flag.
+const SESSION_VALUE_FLAGS: [&str; 6] = [
+    "--video",
+    "--output",
+    "--capture",
+    "--instance",
+    "--bitrate",
+    "--render-node",
+];
+
+/// A session flag's value: not empty, not another flag or a CUA command.
+fn is_flag_value(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && command_word(value).is_none()
 }
 
 /// Whether `cmdline` tries to be a CUA command, even a malformed one that
@@ -303,6 +346,60 @@ mod tests {
         ] {
             assert_eq!(parse_exec_command(line), Some(CuaCommand::Mcp), "{line}");
         }
+    }
+
+    #[test]
+    fn skips_known_session_flags_before_the_cua_flag() {
+        for (line, cmd) in [
+            (
+                "gliff-server --low-bandwidth --cua-status",
+                CuaCommand::Status,
+            ),
+            ("gliff-server --video cpu --cua-mcp", CuaCommand::Mcp),
+            (
+                "gliff-server --instance sig1 --cua-status",
+                CuaCommand::Status,
+            ),
+            (
+                "gliff-server --video=gpu --full-chroma --cua-stop",
+                CuaCommand::Stop,
+            ),
+            (
+                "env A=1 ~/.local/bin/gliff-server --headless --bitrate 8000 --cua-mcp",
+                CuaCommand::Mcp,
+            ),
+            (
+                "--stdio --render-node /dev/dri/renderD128 --cua-mcp",
+                CuaCommand::Mcp,
+            ),
+            (
+                "gliff-server --output DP-1 --capture=shm --cua-install --cua-version 0.73.7",
+                install(Some("0.73.7")),
+            ),
+        ] {
+            assert_eq!(parse_exec_command(line), Some(cmd), "{line}");
+        }
+    }
+
+    #[test]
+    fn unknown_flags_and_bad_session_values_are_still_refused() {
+        for line in [
+            "gliff-server --bogus --cua-status",
+            "gliff-server --cua-mcp; rm -rf ~",
+            "gliff-server --video --cua-mcp",
+            "gliff-server --video= --cua-mcp",
+            "gliff-server --video cpu",
+            "gliff-server --instance --cua-status --cua-status",
+            "gliff-server --low-bandwidth=1 --cua-status",
+            "gliff-server --low-bandwidth --cua-status extra",
+            "gliff-server --cua-status --low-bandwidth",
+            "gliff-server --video cpu gpu --cua-mcp",
+            "gliff-server --video $(id) --cua-mcp",
+        ] {
+            assert_eq!(parse_exec_command(line), None, "{line:?}");
+        }
+        assert!(looks_like_cua_command("gliff-server --bogus --cua-status"));
+        assert!(looks_like_cua_command("gliff-server --cua-mcp; rm -rf ~"));
     }
 
     #[test]

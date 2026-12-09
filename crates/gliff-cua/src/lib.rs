@@ -7,8 +7,10 @@
 //!   permission mode, and the per-OS paths.
 //! - [`protocol`]: the SSH exec contract (`--cua-status`, `--cua-install`,
 //!   `--cua-mcp`, `--cua-stop`) and its JSON answers.
-//! - [`download`]: finding the driver and the checksum-verified install from
-//!   the official releases (feature `host`).
+//! - [`download`]: finding the driver, the install from the official
+//!   releases (checked against SHA-256 hashes compiled in for the pinned
+//!   release), and the integrity check of the managed install (feature
+//!   `host`).
 //! - [`daemon`]: [`CuaManager`], which owns the private driver daemon, bridges
 //!   MCP sessions, and holds the kill switch (feature `host`).
 //!
@@ -49,9 +51,10 @@ pub use config::{
 pub use daemon::{error_response, exit_code_for, CuaError, CuaManager, HostOptions};
 #[cfg(feature = "host")]
 pub use download::{
-    extract_binary_from_tar_gz, extract_binary_from_zip, install_driver, parse_sha256_for_asset,
-    release_asset_name, resolve_driver_binary, resolve_driver_binary_with_trust, sha256_hex,
-    verify_sha256, LATEST_VERSION,
+    extract_binary_from_tar_gz, extract_binary_from_zip, install_driver, is_pinned_version,
+    parse_sha256_for_asset, pinned_sha256, release_asset_name, resolve_driver_binary,
+    resolve_driver_binary_with_trust, sha256_hex, verify_managed_driver, verify_sha256,
+    DRIVER_MANIFEST_NAME, LATEST_VERSION,
 };
 pub use protocol::{
     format_exec_command, is_valid_version, looks_like_cua_command, parse_exec_command, CuaCommand,
