@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::control::{self, Report};
 use crate::display::{Display, Target};
 use crate::remote_install::{self, Outcome};
-use crate::sound::Sound;
+use crate::sound::{self, AudioDevice, Sound};
 use crate::tray::Tray;
 use crate::{App, Config};
 
@@ -116,7 +116,11 @@ struct Driven {
     remember_login: Option<gliff_foreign::Credentials>,
 }
 
-type SoundRun = (u64, Rc<RefCell<Option<Sound>>>);
+struct ListeningStream {
+    id: u64,
+    device_name: Option<String>,
+    sound: Rc<RefCell<Option<Sound>>>,
+}
 
 pub struct Controller {
     ui: Weak<App>,
@@ -135,7 +139,13 @@ pub struct Controller {
     driven: RefCell<BTreeMap<String, Driven>>,
     /// Listen-only audio streams for viewed SSH sessions, by tab name (never
     /// muting the remote speakers).
-    listening: RefCell<BTreeMap<String, SoundRun>>,
+    listening: RefCell<BTreeMap<String, ListeningStream>>,
+    /// Device-picker popover anchored to `sound_button` when the remote host
+    /// has more than one audio output device.
+    audio_popover: RefCell<Option<gtk::Popover>>,
+    /// Bumped whenever a new audio-device query starts or the button is reset,
+    /// so stale background queries are ignored.
+    audio_query_gen: Cell<u64>,
     next_id: Cell<u64>,
     /// Machines being checked, or updated, before they are driven.
     checking: RefCell<BTreeMap<String, u64>>,
@@ -168,6 +178,8 @@ impl Controller {
             control_button: control_button.clone(),
             driven: RefCell::new(BTreeMap::new()),
             listening: RefCell::new(BTreeMap::new()),
+            audio_popover: RefCell::new(None),
+            audio_query_gen: Cell::new(0),
             next_id: Cell::new(0),
             checking: RefCell::default(),
             hide_button: hide_button.clone(),
@@ -195,8 +207,10 @@ impl Controller {
                 c.remember_sound(&name, b.is_active());
             } else if let Some(target) = c.viewer_ssh_target(&name) {
                 if b.is_active() {
-                    c.start_listening(&name, &target);
+                    c.activate_viewer_audio(&name, &target);
                 } else {
+                    c.audio_query_gen.set(c.audio_query_gen.get() + 1);
+                    c.hide_audio_popover();
                     c.stop_listening(&name);
                 }
             }
@@ -277,6 +291,7 @@ impl Controller {
                 c.stop();
                 // Joined here, so each pointer is back before the app goes.
                 c.driven.borrow_mut().clear();
+                c.hide_audio_popover();
                 c.stop_all_listening();
             }
             glib::Propagation::Proceed
@@ -448,8 +463,168 @@ impl Controller {
         }
     }
 
+    fn hide_audio_popover(&self) {
+        if let Some(popover) = self.audio_popover.borrow_mut().take() {
+            popover.popdown();
+            popover.unparent();
+        }
+    }
+
+    /// Query remote output devices off the UI thread. If the remote has one
+    /// output (or does not support listing), start listening immediately;
+    /// otherwise open a popover selector on `sound_button`.
+    fn activate_viewer_audio(self: &Rc<Self>, name: &str, target: &gliff_transport::SshTarget) {
+        if self.listening.borrow().contains_key(name) {
+            return;
+        }
+        self.hide_audio_popover();
+        let gen = self.audio_query_gen.get() + 1;
+        self.audio_query_gen.set(gen);
+
+        // Keep the toggle un-depressed until listening actually starts (or the
+        // user chooses a device from the popover).
+        self.syncing.set(true);
+        self.sound_button.set_active(false);
+        self.syncing.set(false);
+        self.sound_button.set_sensitive(false);
+
+        let target_clone = target.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sound::list_devices(&target_clone));
+        });
+
+        let weak = Rc::downgrade(self);
+        let tab_name = name.to_string();
+        let target_for_ui = target.clone();
+        glib::timeout_add_local(Duration::from_millis(25), move || {
+            let Some(c) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if c.audio_query_gen.get() != gen {
+                c.sound_button.set_sensitive(true);
+                return glib::ControlFlow::Break;
+            }
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Ok(devices) => {
+                    c.sound_button.set_sensitive(true);
+                    if c.selected().as_deref() != Some(tab_name.as_str())
+                        || c.drives(&tab_name)
+                        || c.viewer_ssh_target(&tab_name).is_none()
+                    {
+                        return glib::ControlFlow::Break;
+                    }
+                    if devices.len() <= 1 {
+                        let chosen = devices.into_iter().next();
+                        c.start_listening(&tab_name, &target_for_ui, chosen);
+                    } else {
+                        c.show_audio_device_picker(&tab_name, &target_for_ui, devices);
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    c.sound_button.set_sensitive(true);
+                    c.start_listening(&tab_name, &target_for_ui, None);
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn show_audio_device_picker(
+        self: &Rc<Self>,
+        name: &str,
+        target: &gliff_transport::SshTarget,
+        devices: Vec<AudioDevice>,
+    ) {
+        self.hide_audio_popover();
+
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.set_margin_top(6);
+        list.set_margin_bottom(6);
+        list.set_margin_start(6);
+        list.set_margin_end(6);
+
+        let title = gtk::Label::new(Some("Listen to audio output"));
+        title.set_xalign(0.0);
+        title.add_css_class("dim-label");
+        title.add_css_class("caption");
+        title.set_margin_start(8);
+        title.set_margin_end(8);
+        title.set_margin_top(2);
+        title.set_margin_bottom(4);
+        list.append(&title);
+
+        let popover = gtk::Popover::new();
+        popover.set_autohide(true);
+        popover.set_has_arrow(true);
+        popover.set_child(Some(&list));
+        popover.set_parent(&self.sound_button);
+
+        for dev in devices {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let icon = gtk::Image::from_icon_name(if dev.default {
+                "audio-volume-high-symbolic"
+            } else {
+                "audio-speakers-symbolic"
+            });
+            row.append(&icon);
+
+            let label = gtk::Label::new(Some(&dev.name));
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_max_width_chars(38);
+            row.append(&label);
+
+            if dev.default {
+                let tag = gtk::Label::new(Some("Default"));
+                tag.add_css_class("dim-label");
+                tag.add_css_class("caption");
+                row.append(&tag);
+            }
+
+            let btn = gtk::Button::builder()
+                .child(&row)
+                .css_classes(["flat"])
+                .build();
+
+            let weak = Rc::downgrade(self);
+            let tab_name = name.to_string();
+            let target_clone = target.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.hide_audio_popover();
+                    c.start_listening(&tab_name, &target_clone, Some(dev.clone()));
+                }
+            });
+            list.append(&btn);
+        }
+
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |p| {
+            if let Some(c) = weak.upgrade() {
+                let mut slot = c.audio_popover.borrow_mut();
+                if slot.as_ref().is_some_and(|cur| cur == p) {
+                    if let Some(pop) = slot.take() {
+                        pop.unparent();
+                    }
+                }
+            }
+        });
+
+        *self.audio_popover.borrow_mut() = Some(popover.clone());
+        popover.popup();
+    }
+
     /// Listen to a viewed SSH session's audio here without muting the remote.
-    fn start_listening(self: &Rc<Self>, name: &str, target: &gliff_transport::SshTarget) {
+    fn start_listening(
+        self: &Rc<Self>,
+        name: &str,
+        target: &gliff_transport::SshTarget,
+        device: Option<AudioDevice>,
+    ) {
         if self.listening.borrow().contains_key(name) {
             return;
         }
@@ -457,7 +632,11 @@ impl Controller {
         self.next_id.set(id);
         let weak = Rc::downgrade(self);
         let ended_name = name.to_string();
-        let started = Sound::listen(target, move |why| {
+        let (device_id, device_name) = match device {
+            Some(d) => (Some(d.id), Some(d.name)),
+            None => (None, None),
+        };
+        let started = Sound::listen(target, device_id.as_deref(), move |why| {
             let Some(c) = weak.upgrade() else {
                 return;
             };
@@ -465,7 +644,7 @@ impl Controller {
                 .listening
                 .borrow()
                 .get(&ended_name)
-                .is_some_and(|(run, _)| *run == id);
+                .is_some_and(|s| s.id == id);
             if !matches {
                 return;
             }
@@ -477,9 +656,14 @@ impl Controller {
         });
         match started {
             Ok(sound) => {
-                self.listening
-                    .borrow_mut()
-                    .insert(name.to_string(), (id, sound));
+                self.listening.borrow_mut().insert(
+                    name.to_string(),
+                    ListeningStream {
+                        id,
+                        device_name,
+                        sound,
+                    },
+                );
             }
             Err(e) => self.note(&format!("Cannot listen to {name}'s audio: {e}")),
         }
@@ -488,8 +672,8 @@ impl Controller {
 
     /// Stop listening to `name`'s viewer audio, if active.
     pub fn stop_listening(&self, name: &str) {
-        if let Some((_, sound)) = self.listening.borrow_mut().remove(name) {
-            sound.borrow_mut().take();
+        if let Some(stream) = self.listening.borrow_mut().remove(name) {
+            stream.sound.borrow_mut().take();
             self.update_control_button();
         }
     }
@@ -498,8 +682,8 @@ impl Controller {
         let streams: Vec<_> = std::mem::take(&mut *self.listening.borrow_mut())
             .into_values()
             .collect();
-        for (_, sound) in streams {
-            sound.borrow_mut().take();
+        for stream in streams {
+            stream.sound.borrow_mut().take();
         }
     }
 
@@ -614,7 +798,15 @@ impl Controller {
                     format!("Play {name}'s sound here instead of on its own speakers")
                 }
             } else if playing {
-                format!("Listening to {name}'s audio here. Click to stop.")
+                let dev = self
+                    .listening
+                    .borrow()
+                    .get(name.as_str())
+                    .and_then(|s| s.device_name.clone());
+                match dev {
+                    Some(dev) => format!("Listening to {name} ({dev}). Click to stop."),
+                    None => format!("Listening to {name}'s audio here. Click to stop."),
+                }
             } else {
                 format!("Listen to {name}'s audio here (without muting {name})")
             }));

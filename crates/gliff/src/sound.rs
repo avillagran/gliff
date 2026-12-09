@@ -15,8 +15,22 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gtk4::glib;
+use serde::Deserialize;
+
+/// One active remote audio output device reported by `gliff-server --audio-devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// How long `--audio-devices` may take over SSH before falling back to default.
+const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long either end buffers, so speech keeps up with the pointer.
 const LATENCY: &str = "30ms";
@@ -94,12 +108,13 @@ impl Sound {
     /// Listen to `target`'s sound here while viewing it over SSH, without
     /// muting the remote machine's own speakers (`gliff-server --audio`).
     /// Works with both Linux (`pw-record`) and Windows (`gliff-win` WASAPI
-    /// loopback) hosts.
+    /// loopback) hosts. Pass `device_id` to pick a specific remote output.
     pub fn listen(
         target: &gliff_transport::SshTarget,
+        device_id: Option<&str>,
         ended: impl FnOnce(Option<String>) + 'static,
     ) -> std::io::Result<Rc<RefCell<Option<Sound>>>> {
-        let cmd = listen_command(target);
+        let cmd = listen_command(target, device_id);
         Self::spawn(&target.host, cmd, ended)
     }
 
@@ -215,9 +230,67 @@ fn relay(mut from: impl Read, mut to: impl Write) {
     }
 }
 
-/// Build the `ssh` command for listen-only audio (`gliff-server --audio`),
-/// preserving inline `:port` and any configured `ssh_args`.
-fn listen_command(target: &gliff_transport::SshTarget) -> Command {
+/// Query the remote host's active audio output devices (`gliff-server --audio-devices`).
+/// Returns an empty list if the remote is older or unreachable, so callers
+/// gracefully fall back to the default output.
+pub fn list_devices(target: &gliff_transport::SshTarget) -> Vec<AudioDevice> {
+    let mut cmd = ssh_exec_command(target, format!("{} --audio-devices", target.server_bin));
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + LIST_DEVICES_TIMEOUT;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !ok {
+        return Vec::new();
+    }
+    parse_audio_devices(&bytes)
+}
+
+fn parse_audio_devices(bytes: &[u8]) -> Vec<AudioDevice> {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(devices) = serde_json::from_str::<Vec<AudioDevice>>(line) {
+            return devices
+                .into_iter()
+                .filter(|d| !d.id.trim().is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn ssh_exec_command(target: &gliff_transport::SshTarget, remote_cmd: String) -> Command {
     let (host, port) = gliff_transport::split_host_port(&target.host);
     let mut ssh_args = Vec::with_capacity(target.ssh_args.len() + 2);
     if let Some(port) = port {
@@ -225,13 +298,26 @@ fn listen_command(target: &gliff_transport::SshTarget) -> Command {
         ssh_args.push(port.to_string());
     }
     ssh_args.extend(target.ssh_args.iter().cloned());
-    let mut exec =
-        gliff_transport::SshExecTarget::new(host, format!("{} --audio", target.server_bin));
+    let mut exec = gliff_transport::SshExecTarget::new(host, remote_cmd);
     exec.ssh_args = ssh_args;
     let argv = gliff_transport::ssh_exec_argv(&exec);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     cmd
+}
+
+/// Build the `ssh` command for listen-only audio (`gliff-server --audio`),
+/// preserving inline `:port`, any configured `ssh_args`, and an optional
+/// remote audio device ID.
+fn listen_command(target: &gliff_transport::SshTarget, device_id: Option<&str>) -> Command {
+    let remote_cmd = match device_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.contains(['\0', '\n', '\r', '\'']))
+    {
+        Some(id) => format!("{} --audio --audio-device '{id}'", target.server_bin),
+        None => format!("{} --audio", target.server_bin),
+    };
+    ssh_exec_command(target, remote_cmd)
 }
 
 /// The local player's arguments: raw audio on stdin, in a stream named
@@ -286,7 +372,7 @@ mod tests {
     #[test]
     fn listen_command_uses_audio_flag_and_inline_port() {
         let target = gliff_transport::SshTarget::new("Kuyen@192.168.1.75:2222");
-        let cmd = listen_command(&target);
+        let cmd = listen_command(&target, None);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         let p_idx = args.iter().position(|a| *a == "-p").unwrap();
         assert_eq!(args[p_idx + 1], "2222");
@@ -296,6 +382,28 @@ mod tests {
             .unwrap();
         assert_eq!(args[host_idx - 1], "--");
         assert_eq!(args[host_idx + 1], "gliff-server --audio");
+
+        let cmd_dev = listen_command(&target, Some("{0.0.0.0}.{abc}"));
+        let args_dev: Vec<_> = cmd_dev.get_args().map(|a| a.to_str().unwrap()).collect();
+        let host_idx = args_dev
+            .iter()
+            .position(|a| *a == "Kuyen@192.168.1.75")
+            .unwrap();
+        assert_eq!(
+            args_dev[host_idx + 1],
+            "gliff-server --audio --audio-device '{0.0.0.0}.{abc}'"
+        );
+    }
+
+    #[test]
+    fn parses_audio_devices_json() {
+        let raw = br#"[{"id":"sink-1","name":"Speakers","default":true},{"id":"sink-2","name":"Headphones","default":false}]"#;
+        let devices = parse_audio_devices(raw);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "sink-1");
+        assert!(devices[0].default);
+        assert_eq!(devices[1].name, "Headphones");
+        assert!(!devices[1].default);
     }
 
     #[test]

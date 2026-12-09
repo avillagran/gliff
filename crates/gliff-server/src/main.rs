@@ -43,8 +43,16 @@ struct Cli {
     stdio: bool,
     /// Stream this machine's default audio output to stdout as raw 48 kHz
     /// 16-bit signed stereo PCM without muting local speakers (listen-only).
-    #[arg(long, conflicts_with_all = ["stdio", "listen", "cua"])]
+    #[arg(long, conflicts_with_all = ["stdio", "listen", "cua", "audio_devices"])]
     audio: bool,
+    /// Specific PipeWire sink name to listen to with `--audio` (default: the
+    /// machine's current default output).
+    #[arg(long, requires = "audio", value_name = "ID")]
+    audio_device: Option<String>,
+    /// Print this machine's active audio output devices as one JSON array and
+    /// exit.
+    #[arg(long, conflicts_with_all = ["stdio", "listen", "cua", "audio"])]
+    audio_devices: bool,
     /// Serve no picture, only this machine's keyboard and pointer, to a
     /// `gliff --control` whose screens are on this side of this machine's:
     /// `left`, `right`, `above` or `below`. The pointer moves on the screen
@@ -187,16 +195,90 @@ impl Cli {
     }
 }
 
-/// Stream the default PipeWire output monitor to stdout as raw 48 kHz 16-bit
-/// signed stereo PCM without muting local speakers (listen-only).
-fn run_audio_listen() -> Result<()> {
-    use std::os::unix::process::CommandExt;
+#[derive(serde::Serialize)]
+struct AudioDevice {
+    id: String,
+    name: String,
+    default: bool,
+}
 
-    let mut cmd = std::process::Command::new("pw-record");
+fn ensure_xdg_runtime_dir(cmd: &mut std::process::Command) {
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         let uid = rustix::process::getuid().as_raw();
         cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
     }
+}
+
+/// Print active PipeWire/PulseAudio output sinks as a JSON array (default
+/// first, then alphabetically by friendly description).
+fn run_audio_devices() -> Result<()> {
+    let mut def_cmd = std::process::Command::new("pactl");
+    ensure_xdg_runtime_dir(&mut def_cmd);
+    let default_sink = def_cmd
+        .arg("get-default-sink")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut list_cmd = std::process::Command::new("pactl");
+    ensure_xdg_runtime_dir(&mut list_cmd);
+    let out = list_cmd
+        .args(["-f", "json", "list", "sinks"])
+        .output()
+        .context("run pactl list sinks")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("pactl list sinks failed: {}", stderr.trim());
+    }
+    let devices = parse_pactl_sinks(&out.stdout, default_sink.as_deref())?;
+    println!("{}", serde_json::to_string(&devices)?);
+    Ok(())
+}
+
+fn parse_pactl_sinks(json_bytes: &[u8], default_sink: Option<&str>) -> Result<Vec<AudioDevice>> {
+    #[derive(serde::Deserialize)]
+    struct PactlSink {
+        name: String,
+        #[serde(default)]
+        description: String,
+    }
+
+    let sinks: Vec<PactlSink> =
+        serde_json::from_slice(json_bytes).context("parse pactl JSON sinks")?;
+    let mut devices: Vec<AudioDevice> = sinks
+        .into_iter()
+        .filter(|s| !s.name.trim().is_empty())
+        .map(|s| {
+            let name = if s.description.trim().is_empty() {
+                s.name.clone()
+            } else {
+                s.description.trim().to_owned()
+            };
+            let default = default_sink == Some(s.name.as_str());
+            AudioDevice {
+                id: s.name,
+                name,
+                default,
+            }
+        })
+        .collect();
+    devices.sort_by(|a, b| {
+        b.default
+            .cmp(&a.default)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(devices)
+}
+
+/// Stream a PipeWire output monitor to stdout as raw 48 kHz 16-bit signed
+/// stereo PCM without muting local speakers (listen-only).
+fn run_audio_listen(device: Option<&str>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("pw-record");
+    ensure_xdg_runtime_dir(&mut cmd);
     cmd.args([
         "-a",
         "--format",
@@ -207,10 +289,11 @@ fn run_audio_listen() -> Result<()> {
         "2",
         "--latency",
         "30ms",
-        "-P",
-        "{ stream.capture.sink = true }",
-        "-",
     ]);
+    if let Some(id) = device.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--target").arg(id);
+    }
+    cmd.args(["-P", "{ stream.capture.sink = true }", "-"]);
     let err = cmd.exec();
     if err.kind() == std::io::ErrorKind::NotFound {
         anyhow::bail!("pw-record (PipeWire) is not installed on this machine");
@@ -239,8 +322,12 @@ fn main() -> Result<()> {
         std::process::exit(i32::try_from(code).unwrap_or(1));
     }
 
+    if cli.audio_devices {
+        return run_audio_devices();
+    }
+
     if cli.audio {
-        return run_audio_listen();
+        return run_audio_listen(cli.audio_device.as_deref());
     }
 
     if cli.stdio {
