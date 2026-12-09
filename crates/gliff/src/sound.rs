@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +56,10 @@ wait $rec"#;
 /// Another machine's sound, playing here. Dropping it stops the sound.
 pub struct Sound {
     ssh: Child,
+    /// Kept open while listening so remote SSH exec handlers that watch stdin
+    /// for client disconnect (such as `gliff-win 0.2.6`) stay alive until
+    /// [`stop`](Self::stop) or drop closes it.
+    ssh_stdin: Option<ChildStdin>,
     player: Option<Child>,
     /// glib has reaped ssh, so its pid may already belong to another
     /// process and must not be signalled.
@@ -112,7 +116,7 @@ impl Sound {
             .spawn()?;
         let to_player = player.stdin.take().expect("piped stdin");
         let ssh = ssh_cmd
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
@@ -124,6 +128,7 @@ impl Sound {
                 return Err(e);
             }
         };
+        let ssh_stdin = ssh.stdin.take();
         let said = Arc::new(Mutex::new(Vec::<String>::new()));
         if let Some(sound) = ssh.stdout.take() {
             std::thread::spawn(move || relay(sound, to_player));
@@ -146,6 +151,7 @@ impl Sound {
         let pid = glib::Pid(ssh.id() as i32);
         let sound = Rc::new(RefCell::new(Some(Sound {
             ssh,
+            ssh_stdin,
             player: Some(player),
             ssh_reaped: false,
         })));
@@ -175,6 +181,7 @@ impl Sound {
     /// Stop the sound: ssh goes, the other machine unmutes its output, and
     /// the player here drains and ends.
     pub fn stop(&mut self) {
+        self.ssh_stdin.take();
         if !self.ssh_reaped {
             let _ = self.ssh.kill();
         }
