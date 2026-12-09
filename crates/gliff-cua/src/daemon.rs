@@ -313,6 +313,7 @@ impl CuaManager {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        hide_windows_console(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {} serve", driver.display()))?;
@@ -368,14 +369,17 @@ impl CuaManager {
         let driver = self.ensure_daemon_running().await?;
         let _client = ClientGuard::new(self.inner.active.clone());
 
-        let mut child = Command::new(&driver)
+        let mut mcp_cmd = Command::new(&driver);
+        mcp_cmd
             .args(["mcp", "--embedded", "--socket"])
             .arg(&self.paths().socket_path)
             .env("CUA_DRIVER_EMBEDDED", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        hide_windows_console(&mut mcp_cmd);
+        let mut child = mcp_cmd
             .spawn()
             .with_context(|| format!("starting {} mcp", driver.display()))?;
         log_stderr(&mut child, "mcp", None);
@@ -579,12 +583,13 @@ fn log_stderr(
 }
 
 async fn driver_version(driver: &Path) -> Option<String> {
-    let output = Command::new(driver)
-        .arg("--version")
+    let mut cmd = Command::new(driver);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    hide_windows_console(&mut cmd);
+    let output = cmd.output();
     let output = timeout(VERSION_TIMEOUT, output).await.ok()?.ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -667,6 +672,17 @@ async fn send_shutdown(path: &Path) -> bool {
 async fn send_shutdown(_: &Path) -> bool {
     false
 }
+
+/// Prevent Windows from flashing a visible console window when spawning
+/// `cua-driver.exe` from the `GliffWin` background service.
+#[cfg(windows)]
+fn hide_windows_console(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_windows_console(_cmd: &mut Command) {}
 
 /// Remove a leftover socket file nobody listens on. Only sockets are removed.
 #[cfg(unix)]
