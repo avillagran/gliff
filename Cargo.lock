@@ -884,6 +884,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "rustix 1.1.4",
  "rustls",
  "serde",
  "serde_json",

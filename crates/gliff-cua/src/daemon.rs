@@ -68,9 +68,6 @@ const STOP_GEN_FILE: &str = "cua-stop-gen";
 /// How long an install or daemon startup waits for another process's install
 /// lock before giving up.
 const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(60);
-/// A lock file older than this (longer than the 600s HTTP download cap) is
-/// treated as abandoned by a crashed process.
-const STALE_INSTALL_LOCK: Duration = Duration::from_secs(15 * 60);
 /// Every daemon pipe this crate creates starts with this.
 const PIPE_PREFIX: &str = r"\\.\pipe\gliff-cua-";
 
@@ -583,9 +580,11 @@ impl CuaManager {
             .await;
         client.finish().await;
         if config_cut {
-            // Turned off or switched mode elsewhere: no session of this
-            // process may keep the old daemon.
-            self.stop().await;
+            // Turned off, switched mode, or stopped elsewhere: clean up only
+            // this process's own daemon without bumping the shared stop
+            // generation or signaling peers, so a session that started after
+            // the original kill switch is never disconnected.
+            self.stop_local_only().await;
         }
         outcome
     }
@@ -731,6 +730,28 @@ impl CuaManager {
         #[cfg(unix)]
         remove_stale_socket(self.endpoint()).await;
         tracing::info!("cua: last session ended; daemon stopped");
+    }
+
+    /// Stop only this process's own daemon and local sessions, without bumping
+    /// the cross-process stop generation or signaling peer daemons. Used when
+    /// cleaning up after an external config change or kill switch so an old
+    /// session finishing late cannot disconnect a newer session.
+    async fn stop_local_only(&self) {
+        self.inner
+            .kill
+            .send_modify(|gen| *gen = gen.wrapping_add(1));
+        let deadline = Instant::now() + DISCONNECT_WAIT;
+        let endpoint = self.endpoint();
+        if let Some(mut d) = self.inner.daemon.lock().await.take() {
+            shutdown_child(&mut d.child, endpoint).await;
+            wait_quiet(endpoint, deadline).await;
+            self.forget_endpoint_record();
+        }
+        #[cfg(unix)]
+        remove_stale_socket(endpoint).await;
+        while self.active_clients() > 0 && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// The kill switch: cut every MCP session and stop this process's
@@ -1362,45 +1383,71 @@ fn bump_stop_generation(paths: &CuaPaths) -> u64 {
     next
 }
 
+/// Kernel-enforced cross-process exclusive file lock (`flock` on Unix,
+/// `FILE_SHARE_NONE` on Windows). Held until dropped — or released immediately
+/// by the OS kernel if the process exits or crashes, so there are never stale
+/// locks or unlink races.
 struct CrossProcessLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
-impl Drop for CrossProcessLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+#[cfg(unix)]
+fn try_lock_exclusive(path: &Path) -> std::io::Result<Option<CrossProcessLock>> {
+    use rustix::fs::{flock, FlockOperation};
+    use rustix::io::Errno;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(CrossProcessLock { _file: file })),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(std::io::Error::from(e)),
     }
 }
 
-fn is_lock_stale(path: &Path) -> bool {
-    let stale_by_age = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age >= STALE_INSTALL_LOCK);
-    if stale_by_age {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
+#[cfg(windows)]
+fn try_lock_exclusive(path: &Path) -> std::io::Result<Option<CrossProcessLock>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(path)
     {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Some(pid) = text
-                .lines()
-                .next()
-                .and_then(|l| l.trim().parse::<u32>().ok())
-            {
-                if pid > 0 && !Path::new(&format!("/proc/{pid}")).exists() {
-                    return true;
-                }
-            }
+        Ok(file) => Ok(Some(CrossProcessLock { _file: file })),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            ) =>
+        {
+            Ok(None)
         }
+        Err(e) => Err(e),
     }
-    false
 }
 
-/// Acquire an exclusive cross-process lock file in `bin/` (using atomic
-/// `create_new`) so concurrent installs and daemon launches across separate
-/// server processes never interleave writes or spawn half-replaced binaries.
+#[cfg(not(any(unix, windows)))]
+fn try_lock_exclusive(path: &Path) -> std::io::Result<Option<CrossProcessLock>> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    Ok(Some(CrossProcessLock { _file: file }))
+}
+
+/// Acquire a kernel-backed exclusive lock on `bin/cua-install.lock` so
+/// concurrent installs and daemon launches across separate server processes
+/// never interleave writes or spawn half-replaced binaries.
 async fn acquire_install_lock(
     paths: &CuaPaths,
     wait: Duration,
@@ -1413,24 +1460,11 @@ async fn acquire_install_lock(
     }
     let deadline = Instant::now() + wait;
     loop {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
+        match try_lock_exclusive(&lock_path)
+            .with_context(|| format!("acquiring {}", lock_path.display()))?
         {
-            Ok(mut file) => {
-                use std::io::Write;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let _ = writeln!(file, "{}\n{now}", std::process::id());
-                return Ok(CrossProcessLock { path: lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_lock_stale(&lock_path) {
-                    let _ = std::fs::remove_file(&lock_path);
-                    continue;
-                }
+            Some(lock) => return Ok(lock),
+            None => {
                 if Instant::now() >= deadline {
                     bail!(
                         "timed out waiting for another cua-driver install ({})",
@@ -1447,9 +1481,6 @@ async fn acquire_install_lock(
                 } else {
                     sleep(READY_POLL).await;
                 }
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("acquiring {}", lock_path.display()));
             }
         }
     }
@@ -2394,6 +2425,38 @@ esac
                 matches!(err.downcast_ref::<CuaError>(), Some(CuaError::Stopped)),
                 "expected CuaError::Stopped, got {err:#}"
             );
+        }
+
+        #[tokio::test]
+        async fn config_cut_cleans_up_own_daemon_without_bumping_stop_generation() {
+            let _lock = SPAWN_LOCK.lock().await;
+            let fx = fixture(PermissionMode::Standard, Vec::new());
+            let (client_in, _hold_in) = tokio::io::duplex(64);
+            let (_client_out, server_out) = tokio::io::duplex(64);
+
+            let mgr = fx.mgr.clone();
+            let bridge_task =
+                tokio::spawn(async move { mgr.run_mcp_bridge(client_in, server_out).await });
+            // Wait until the daemon is running and the bridge is active.
+            for _ in 0..40 {
+                if fx.mgr.active_clients() > 0 && endpoint_ready(fx.mgr.endpoint()).await {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            // Simulate a separate process bumping the stop generation (without
+            // sending a socket shutdown, so the bridge discovers it via its
+            // periodic config_tick and triggers `config_cut`).
+            let gen_after_kill = bump_stop_generation(fx.mgr.paths());
+
+            let err = bridge_task.await.unwrap().unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CuaError>(), Some(CuaError::Stopped)),
+                "expected CuaError::Stopped, got {err:#}"
+            );
+            // Cleanup must NOT bump `cua-stop-gen` again, or it would cut a
+            // newly reconnected session that started at `gen_after_kill`.
+            assert_eq!(read_stop_generation(fx.mgr.paths()), gen_after_kill);
         }
 
         #[tokio::test]
