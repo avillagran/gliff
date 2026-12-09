@@ -31,11 +31,13 @@ pub struct McpArgs {
     /// Show whether computer use is enabled on the host, and its driver.
     #[arg(long)]
     pub status: bool,
-    /// Install the checksum-verified cua-driver on the host (needs the
-    /// host's opt-in).
+    /// Install the checksum-verified cua-driver on the host (refused while
+    /// the host has computer use turned off).
     #[arg(long)]
     pub install: bool,
-    /// cua-driver release to install (default: the latest release).
+    /// cua-driver release to install: a version such as 0.73.7, or `latest`
+    /// for the newest stable release (default: the release gliff was tested
+    /// with).
     #[arg(
         long,
         requires = "install",
@@ -268,8 +270,8 @@ pub fn status_rows(host: &str, status: &CuaStatus) -> Vec<(&'static str, String)
         (None, true) => "cua-driver (unknown version)".into(),
         (_, false) => "Not installed".into(),
     };
-    // A Linux host runs each session in its own server process, so its
-    // count is always 0 and the daemon is what shows activity.
+    // A Linux host runs each session in its own server process; it counts
+    // those sessions by their daemons.
     let agents = match (status.running, status.active_clients) {
         (false, 0) => "None".to_owned(),
         (true, 0) => "Driver daemon running".to_owned(),

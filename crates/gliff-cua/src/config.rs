@@ -1,13 +1,20 @@
-//! Host-side opt-in, permission mode, and the per-OS file layout.
+//! Host-side setting (enabled by default, opt-out at any time), permission
+//! mode, and the per-OS file layout.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// The driver release this crate was tested against. An install without an
+/// explicit version installs this one; `latest` asks GitHub for the newest
+/// stable release instead.
+pub const DEFAULT_CUA_DRIVER_VERSION: &str = "0.73.7";
 
 /// File name of the driver executable on this OS.
 pub const DRIVER_BIN_NAME: &str = if cfg!(windows) {
@@ -126,7 +133,10 @@ impl CuaConfig {
 pub struct CuaPaths {
     pub config_file: PathBuf,
     pub managed_bin: PathBuf,
-    /// The private daemon endpoint: a Unix socket path, or a named pipe on Windows.
+    /// The shared daemon endpoint of earlier releases: a Unix socket path, or
+    /// a named pipe on Windows. Each server process now runs its daemon on an
+    /// endpoint of its own derived from it (see [`CuaPaths::endpoint_dir`]);
+    /// this one is only asked to shut down by the kill switch.
     pub socket_path: PathBuf,
 }
 
@@ -174,12 +184,28 @@ impl CuaPaths {
             _ => {
                 let config = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
                 let data = var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
-                let runtime = var("XDG_RUNTIME_DIR").unwrap_or_else(|| PathBuf::from("/tmp"));
-                (
-                    config.join("gliff"),
-                    data.join("gliff/bin"),
-                    runtime.join("gliff-cua.sock"),
-                )
+                // Never a shared name in /tmp, where another user could
+                // squat it: the runtime dir, else a private cache dir, and
+                // only without a HOME a per-user directory in /tmp (whose
+                // owner and mode are checked before use).
+                let socket = match (var("XDG_RUNTIME_DIR"), var("HOME")) {
+                    (Some(runtime), _) => runtime.join("gliff-cua.sock"),
+                    (None, Some(home)) => home.join(".cache/gliff/cua.sock"),
+                    (None, None) => {
+                        let user = var("USER")
+                            .or_else(|| var("LOGNAME"))
+                            .map(|u| u.display().to_string())
+                            .filter(|u| {
+                                u.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            })
+                            .unwrap_or_else(|| "user".into());
+                        // The endpoint dir is then /tmp/gliff-cua-<user>
+                        // itself, whose owner and mode are checked.
+                        PathBuf::from(format!("/tmp/gliff-cua-{user}.sock"))
+                    }
+                };
+                (config.join("gliff"), data.join("gliff/bin"), socket)
             }
         };
 
@@ -195,6 +221,23 @@ impl CuaPaths {
     }
 }
 
+impl CuaPaths {
+    /// The private directory holding the per-process daemon sockets on Unix:
+    /// `socket_path` without its extension (`/run/user/1000/gliff-cua.sock`
+    /// gives `/run/user/1000/gliff-cua`). Each server process listens on
+    /// `p-<pid>.sock` in it.
+    pub fn endpoint_dir(&self) -> PathBuf {
+        let stem = self
+            .socket_path
+            .file_stem()
+            .map_or_else(|| OsString::from("gliff-cua"), OsString::from);
+        match self.socket_path.parent() {
+            Some(parent) => parent.join(stem),
+            None => PathBuf::from(stem),
+        }
+    }
+}
+
 /// Create `dir` and its parents, private to the user on Unix.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -206,8 +249,65 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
+/// Create `dir` (and its parents) and make sure only this user can use it:
+/// on Unix it must be a real directory, not a symlink, owned by the current
+/// user, with no group or other permissions. A directory someone else
+/// created first (such as a squatted path in `/tmp`) is refused.
+#[cfg_attr(not(feature = "host"), allow(dead_code))]
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    create_private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("inspecting {}", dir.display()))?;
+        anyhow::ensure!(
+            meta.file_type().is_dir(),
+            "{} is not a directory",
+            dir.display()
+        );
+        let uid = current_uid(dir)?;
+        anyhow::ensure!(
+            meta.uid() == uid,
+            "{} is owned by uid {}, not by this user ({uid}); refusing to use it",
+            dir.display(),
+            meta.uid()
+        );
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("making {} private", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The effective uid, without `unsafe`: the owner of a file this process
+/// creates (and removes at once) in `dir`.
+#[cfg(unix)]
+fn current_uid(dir: &Path) -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let probe = dir.join(unique_name(".uid-probe"));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("writing in {}", dir.display()));
+    let uid = file.and_then(|f| Ok(f.metadata()?.uid()));
+    let _ = std::fs::remove_file(&probe);
+    uid
+}
+
+/// `<prefix>-<pid>-<n>`, unique within this host for the process's lifetime.
+fn unique_name(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{n}", std::process::id())
+}
+
 /// Write `bytes` to `path` through a temp file in the same directory and a
-/// rename. `executable` sets mode 0755 on Unix (0600 otherwise).
+/// rename. `executable` sets mode 0755 on Unix (0600 otherwise). The temp
+/// name is unique per call and created exclusively, so concurrent writers
+/// (two installs, a toggle racing a mode change) never share a temp file.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
     let dir = path
         .parent()
@@ -219,11 +319,17 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Resul
         .with_context(|| format!("{} has no file name", path.display()))?;
     let mut tmp_name = OsString::from(".");
     tmp_name.push(name);
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    tmp_name.push(unique_name(".tmp"));
     let tmp = dir.join(tmp_name);
 
+    let mut created = false;
     let result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        created = true;
         file.write_all(bytes)?;
         #[cfg(unix)]
         {
@@ -238,7 +344,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Resul
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     result.with_context(|| format!("writing {}", path.display()))
@@ -344,13 +450,66 @@ mod tests {
         assert_eq!(p.managed_bin, Path::new("/data/gliff/bin/cua-driver"));
         assert_eq!(p.socket_path, Path::new("/run/user/1000/gliff-cua.sock"));
 
+        assert_eq!(p.endpoint_dir(), Path::new("/run/user/1000/gliff-cua"));
+
+        // Without a runtime dir the socket stays out of the shared /tmp.
         let p = CuaPaths::for_os("linux", None, env(&[("HOME", "/home/u")]));
         assert_eq!(p.config_file, Path::new("/home/u/.config/gliff/cua.json"));
         assert_eq!(
             p.managed_bin,
             Path::new("/home/u/.local/share/gliff/bin/cua-driver")
         );
-        assert_eq!(p.socket_path, Path::new("/tmp/gliff-cua.sock"));
+        assert_eq!(p.socket_path, Path::new("/home/u/.cache/gliff/cua.sock"));
+        assert_eq!(p.endpoint_dir(), Path::new("/home/u/.cache/gliff/cua"));
+
+        // Only with neither does it use /tmp, in a per-user directory.
+        let p = CuaPaths::for_os("linux", None, env(&[("USER", "ann")]));
+        assert_eq!(p.socket_path, Path::new("/tmp/gliff-cua-ann.sock"));
+        assert_eq!(p.endpoint_dir(), Path::new("/tmp/gliff-cua-ann"));
+        let p = CuaPaths::for_os("linux", None, env(&[("USER", "../x")]));
+        assert_eq!(p.socket_path, Path::new("/tmp/gliff-cua-user.sock"));
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cua.json");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        write_atomic(path, format!("{i}\n").as_bytes(), false).unwrap();
+                    }
+                });
+            }
+        });
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [OsString::from("cua.json")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dirs_are_checked_and_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("sock");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_private_dir(&private).unwrap();
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0);
+
+        // A symlink in place of the directory is refused.
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
     }
 
     #[test]

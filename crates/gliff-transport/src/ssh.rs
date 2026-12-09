@@ -41,8 +41,8 @@ pub struct SshStream {
 }
 
 /// Spawn ssh. Compression is off (video is already compressed), the socket
-/// asks for low-latency queuing, and unknown host keys are accepted unless
-/// ssh config says otherwise. stderr is inherited so server logs reach the
+/// asks for low-latency queuing, and an unknown host key is accepted on
+/// first connect unless ssh config says otherwise. stderr is inherited so server logs reach the
 /// client's terminal.
 pub fn spawn_ssh(target: &SshTarget) -> io::Result<SshStream> {
     spawn_piped(ssh_command(target))
@@ -50,7 +50,7 @@ pub fn spawn_ssh(target: &SshTarget) -> io::Result<SshStream> {
 
 fn ssh_command(target: &SshTarget) -> Command {
     let mut cmd = Command::new("ssh");
-    cmd.args(base_args(&target.ssh_args, &target.host))
+    cmd.args(base_args(&target.ssh_args, &target.host, true))
         .arg(&target.server_bin)
         .arg("--stdio")
         .args(&target.server_args);
@@ -73,8 +73,9 @@ fn spawn_piped(mut cmd: Command) -> io::Result<SshStream> {
 }
 
 /// The ssh options every gliff connection uses, ending with `--` and the
-/// host, so a host can never be read as an ssh option.
-fn base_args(ssh_args: &[String], host: &str) -> Vec<OsString> {
+/// host, so a host can never be read as an ssh option. `accept_new_keys`
+/// allows trust on first use (see below).
+fn base_args(ssh_args: &[String], host: &str, accept_new_keys: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"]
         .into_iter()
         .map(OsString::from)
@@ -83,7 +84,7 @@ fn base_args(ssh_args: &[String], host: &str) -> Vec<OsString> {
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
     // the user's ssh config leaves the default, since -o would override it.
-    if host_key_checking_is_default(ssh_args, host) {
+    if accept_new_keys && host_key_checking_is_default(ssh_args, host) {
         args.push("-o".into());
         args.push("StrictHostKeyChecking=accept-new".into());
     }
@@ -126,6 +127,10 @@ pub struct SshExecTarget {
     pub command: String,
     /// Extra ssh options (e.g. `-J jump` or `-p 2222`).
     pub ssh_args: Vec<String>,
+    /// Accept an unknown host key on first connect, as the video connection
+    /// does (`StrictHostKeyChecking=accept-new`, only when ssh config leaves
+    /// the default). `false` leaves host-key checking to ssh alone.
+    pub accept_new_host_keys: bool,
 }
 
 impl SshExecTarget {
@@ -134,25 +139,30 @@ impl SshExecTarget {
             host: host.into(),
             command: command.into(),
             ssh_args: Vec::new(),
+            accept_new_host_keys: true,
         }
     }
 
     /// A target for a destination as the user typed it: an inline port
     /// (`user@host:2222`) becomes `-p`, and a host with no port configured
-    /// falls back to the gliff-osx/gliff-win port when port 22 is refused
-    /// (see [`resolve_ssh_destination`]). May block for two short TCP probes,
-    /// so call it off the UI thread.
+    /// falls back to port 2222 (gliff-osx, gliff-win) when port 22 refuses
+    /// the connection and 2222 accepts it. A host reached through that
+    /// fallback never gets its key trusted on first use: whoever answers on
+    /// 2222 was not chosen by the user, so ssh verifies `[host]:2222` against
+    /// `known_hosts` as usual. May block for two short TCP probes, so call it
+    /// off the UI thread.
     pub fn resolved(
         destination: &str,
         command: impl Into<String>,
         mut ssh_args: Vec<String>,
     ) -> Self {
-        let (host, port_args) = resolve_ssh_destination(destination, &ssh_args);
+        let (host, port_args, fallback) = resolve_ssh_destination(destination, &ssh_args);
         ssh_args.extend(port_args);
         Self {
             host,
             command: command.into(),
             ssh_args,
+            accept_new_host_keys: !fallback,
         }
     }
 }
@@ -163,7 +173,11 @@ impl SshExecTarget {
 /// Runs `ssh -G` once to read the host-key policy.
 pub fn ssh_exec_argv(target: &SshExecTarget) -> Vec<OsString> {
     let mut argv = vec![OsString::from("ssh")];
-    argv.extend(base_args(&target.ssh_args, &target.host));
+    argv.extend(base_args(
+        &target.ssh_args,
+        &target.host,
+        target.accept_new_host_keys,
+    ));
     argv.push(OsString::from(&target.command));
     argv
 }
@@ -178,7 +192,7 @@ pub fn spawn_ssh_exec(target: &SshExecTarget) -> io::Result<SshStream> {
 
 /// The port gliff-osx and gliff-win serve ssh on when port 22 is taken by
 /// the system's own server, or not available to a user app.
-pub const GLIFF_ALT_SSH_PORT: u16 = 2222;
+const GLIFF_ALT_SSH_PORT: u16 = 2222;
 /// How long one TCP probe of a candidate port may take.
 const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
@@ -186,7 +200,7 @@ const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 /// `("user@host", Some(2222))` and `[::1]:2222` gives `("::1", Some(2222))`.
 /// A bare IPv6 address, an `ssh://` URI (which ssh parses itself), or
 /// anything else without a valid port is returned unchanged.
-pub fn split_host_port(destination: &str) -> (String, Option<u16>) {
+fn split_host_port(destination: &str) -> (String, Option<u16>) {
     let unchanged = || (destination.to_owned(), None);
     if destination.starts_with("ssh://") {
         return unchanged();
@@ -226,13 +240,14 @@ fn parse_port(s: &str) -> Option<u16> {
 
 /// The ssh host and the port arguments for a destination as the user typed
 /// it: an inline port becomes `-p PORT`; otherwise see
-/// [`resolve_ssh_port_args`].
-pub fn resolve_ssh_destination(destination: &str, ssh_args: &[String]) -> (String, Vec<String>) {
+/// [`resolve_ssh_port_args`]. The flag says the port is the 2222 fallback.
+fn resolve_ssh_destination(destination: &str, ssh_args: &[String]) -> (String, Vec<String>, bool) {
     match split_host_port(destination) {
-        (host, Some(port)) => (host, vec!["-p".into(), port.to_string()]),
+        (host, Some(port)) => (host, vec!["-p".into(), port.to_string()], false),
         (host, None) => {
             let args = resolve_ssh_port_args(&host, ssh_args);
-            (host, args)
+            let fallback = !args.is_empty();
+            (host, args, fallback)
         }
     }
 }
@@ -242,7 +257,7 @@ pub fn resolve_ssh_destination(destination: &str, ssh_args: &[String]) -> (Strin
 /// the default 22 with no proxy), port 22 refuses the connection, and port
 /// [`GLIFF_ALT_SSH_PORT`] accepts it. Otherwise empty, and ssh connects as
 /// it would on its own. Probes take at most a few hundred milliseconds.
-pub fn resolve_ssh_port_args(host: &str, ssh_args: &[String]) -> Vec<String> {
+fn resolve_ssh_port_args(host: &str, ssh_args: &[String]) -> Vec<String> {
     if args_set_port(ssh_args) {
         return Vec::new();
     }
@@ -400,6 +415,33 @@ mod tests {
     }
 
     #[test]
+    fn the_port_fallback_never_trusts_a_new_host_key() {
+        let argv = |target: &SshExecTarget| -> Vec<String> {
+            ssh_exec_argv(target)
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+        let mut target = SshExecTarget::new("box", "true");
+        // A fresh ssh config leaves StrictHostKeyChecking at its default.
+        target.ssh_args = vec!["-F".into(), "/dev/null".into()];
+        let chosen = argv(&target);
+        target.accept_new_host_keys = false;
+        let fallback = argv(&target);
+        assert!(!fallback.iter().any(|a| a.contains("StrictHostKeyChecking")));
+        // Where ssh runs at all, the user's own choice keeps trust on first use.
+        if ssh_config(&target.ssh_args, "box").is_some() {
+            assert!(chosen
+                .iter()
+                .any(|a| a == "StrictHostKeyChecking=accept-new"));
+        }
+        // An inline port is the user's choice too.
+        let inline = SshExecTarget::resolved("box:2222", "true", Vec::new());
+        assert!(inline.accept_new_host_keys);
+        assert_eq!(inline.ssh_args, ["-p", "2222"]);
+    }
+
+    #[test]
     fn inline_ports_split_off() {
         let split = |d: &str| split_host_port(d);
         assert_eq!(split("user@mac:2222"), ("user@mac".into(), Some(2222)));
@@ -513,10 +555,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open = listener.local_addr().unwrap();
         assert_eq!(probe_addrs(&[open], PORT_PROBE_TIMEOUT), PortState::Open);
-        drop(listener);
-        // The port was just released, so nothing listens on it now.
-        assert_eq!(probe_addrs(&[open], PORT_PROBE_TIMEOUT), PortState::Refused);
         assert_eq!(probe_addrs(&[], PORT_PROBE_TIMEOUT), PortState::Unknown);
-        assert_eq!(probe_port("127.0.0.1", open.port()), PortState::Refused);
+        drop(listener);
+        // A just-released port has nothing listening on it, unless a test
+        // running in parallel took it in the meantime: try a few ports.
+        let refused = (0..10).any(|_| {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .unwrap();
+            probe_addrs(&[port], PORT_PROBE_TIMEOUT) == PortState::Refused
+                && probe_port("127.0.0.1", port.port()) == PortState::Refused
+        });
+        assert!(refused, "no released port was refused");
     }
 }

@@ -2,9 +2,15 @@
 //!
 //! The four exec commands a client sends over ssh (`--cua-status`,
 //! `--cua-install`, `--cua-mcp`, `--cua-stop`) go through
-//! [`CuaManager::handle_exec_command`], so the host's opt-in applies to them.
-//! The host owner's own administration (`--cua-enable`, `--cua-disable`, a
-//! local `--cua-install`) changes the config directly.
+//! [`CuaManager::handle_exec_command`], so the host's setting applies to them
+//! (on by default; the host owner can turn it off). The host owner's own
+//! administration (`--cua-enable`, `--cua-disable`, a local `--cua-install`)
+//! changes the config directly.
+//!
+//! sshd starts one `gliff-server` per exec request, so each MCP session runs
+//! its own daemon on its own socket (`p-<pid>.sock`), which dies with the
+//! process: one session ending never cuts another, and `--cua-stop` (a
+//! process of its own) asks every live session daemon to shut down.
 //!
 //! The driver runs inside the host's Hyprland session, which a server
 //! spawned by sshd does not inherit, so the session variables are found the
@@ -70,7 +76,11 @@ async fn serve(req: Request, remote: bool) -> u32 {
     if let Err(e) = check_overrides(&req, remote) {
         return report_error(&e, mcp).await;
     }
-    let manager = CuaManager::new(host_options(&req));
+    let opts = match host_options(&req) {
+        Ok(opts) => opts,
+        Err(e) => return report_error(&e, mcp).await,
+    };
+    let manager = CuaManager::new(opts);
     let result = match req.action.clone() {
         Action::Mcp => {
             let served = manager
@@ -83,8 +93,8 @@ async fn serve(req: Request, remote: bool) -> u32 {
         }
         Action::Status => exec(&manager, CuaCommand::Status).await,
         Action::Stop => exec(&manager, CuaCommand::Stop).await,
-        // A client's install needs the host's opt-in; the host owner may
-        // install before enabling.
+        // A client's install needs the host's setting on; the host owner
+        // may install before enabling.
         Action::Install { version } if remote => {
             exec(&manager, CuaCommand::Install { version }).await
         }
@@ -132,7 +142,7 @@ async fn exec(manager: &CuaManager, cmd: CuaCommand) -> Result<u32> {
         .await
 }
 
-/// Persist the opt-in, and the mode when one was given. A changed mode cuts
+/// Turn computer use on, and save the mode when one was given. A changed mode cuts
 /// the running sessions, including those of other gliff processes, so none
 /// keeps the old mode.
 async fn enable(manager: &CuaManager, mode: Option<PermissionMode>) -> Result<u32> {
@@ -168,8 +178,8 @@ async fn report_error(err: &anyhow::Error, mcp: bool) -> u32 {
     exit_code_for(err)
 }
 
-fn host_options(req: &Request) -> HostOptions {
-    let session = discover_session_env(req.instance.as_deref());
+fn host_options(req: &Request) -> Result<HostOptions> {
+    let session = discover_session_env(req.instance.as_deref())?;
     let lookup = |key: &str| {
         session
             .iter()
@@ -182,11 +192,14 @@ fn host_options(req: &Request) -> HostOptions {
     let paths = CuaPaths::for_os(std::env::consts::OS, None, lookup);
     let mut opts = HostOptions::new(paths);
     opts.extra_env = session;
+    // One process per ssh exec: each session owns its daemon, and the kill
+    // switch reaches the daemons of the other processes.
+    opts.per_process_endpoint = true;
     opts.override_enabled = req.allow.then_some(true);
     if req.action != Action::Enable {
         opts.override_mode = req.mode;
     }
-    opts
+    Ok(opts)
 }
 
 /// What was found of the host's graphical session.
@@ -200,17 +213,30 @@ struct Found {
 }
 
 /// The session variables for the driver: the runtime dir, the Hyprland
-/// instance and its Wayland display, and the user's D-Bus bus.
-fn discover_session_env(instance: Option<&str>) -> Vec<(String, String)> {
+/// instance and its Wayland display, and the user's D-Bus bus. An instance
+/// named with `--instance` must exist: the driver never silently works in
+/// another session instead.
+fn discover_session_env(instance: Option<&str>) -> Result<Vec<(String, String)>> {
     let runtime_dir = hypr_ipc::runtime_dir().ok();
-    let explicit = instance
-        .map(str::to_owned)
-        .or_else(|| env_var("HYPRLAND_INSTANCE_SIGNATURE"));
-    let found_instance = runtime_dir.as_deref().and_then(|dir| {
-        hypr_ipc::Instance::discover_in(dir, explicit.as_deref())
-            .or_else(|_| hypr_ipc::Instance::discover_in(dir, None))
-            .ok()
-    });
+    let found_instance = match (instance, runtime_dir.as_deref()) {
+        (Some(sig), Some(dir)) => match hypr_ipc::Instance::discover_in(dir, Some(sig)) {
+            Ok(found) => Some(found),
+            Err(e) => bail!(
+                "--instance {sig}: no such Hyprland instance in {}: {e}",
+                dir.display()
+            ),
+        },
+        (Some(sig), None) => {
+            bail!("--instance {sig}: no runtime directory to look for Hyprland instances in")
+        }
+        (None, Some(dir)) => {
+            let from_env = env_var("HYPRLAND_INSTANCE_SIGNATURE");
+            hypr_ipc::Instance::discover_in(dir, from_env.as_deref())
+                .or_else(|_| hypr_ipc::Instance::discover_in(dir, None))
+                .ok()
+        }
+        (None, None) => None,
+    };
     let found = Found {
         bus_socket: runtime_dir
             .as_deref()
@@ -221,7 +247,7 @@ fn discover_session_env(instance: Option<&str>) -> Vec<(String, String)> {
         }),
         runtime_dir,
     };
-    session_env(&found, instance.is_some(), env_var)
+    Ok(session_env(&found, instance.is_some(), env_var))
 }
 
 fn env_var(key: &str) -> Option<String> {
@@ -354,6 +380,17 @@ mod tests {
     }
 
     #[test]
+    fn a_named_instance_that_does_not_exist_is_an_error() {
+        let mut req = request(Action::Mcp, false, None);
+        req.instance = Some("no-such-instance-sig".into());
+        let err = host_options(&req).unwrap_err();
+        assert!(
+            err.to_string().contains("--instance no-such-instance-sig"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn clients_cannot_widen_the_hosts_settings() {
         let unrestricted = Some(PermissionMode::Unrestricted);
         for req in [
@@ -375,15 +412,19 @@ mod tests {
             Action::Mcp,
             true,
             Some(PermissionMode::Unrestricted),
-        ));
+        ))
+        .unwrap();
         assert_eq!(opts.override_enabled, Some(true));
         assert_eq!(opts.override_mode, Some(PermissionMode::Unrestricted));
+        assert!(opts.per_process_endpoint);
+        assert!(!opts.privileged_host);
         // With --cua-enable the mode is persisted, not overridden.
         let opts = host_options(&request(
             Action::Enable,
             false,
             Some(PermissionMode::Unrestricted),
-        ));
+        ))
+        .unwrap();
         assert_eq!(opts.override_enabled, None);
         assert_eq!(opts.override_mode, None);
     }

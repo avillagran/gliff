@@ -71,6 +71,21 @@ pub fn parse_exec_command(cmdline: &str) -> Option<CuaCommand> {
     }
 }
 
+/// Whether `cmdline` tries to be a CUA command, even a malformed one that
+/// [`parse_exec_command`] refuses: some word starts with `--cua-` or is a
+/// bare `cua-status`, `cua-install`, `cua-mcp`, or `cua-stop`. A server
+/// answers such a line with an error instead of treating it as a video
+/// session request.
+pub fn looks_like_cua_command(cmdline: &str) -> bool {
+    cmdline
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`'))
+        .map(|word| word.trim_matches(['\'', '"']))
+        .any(|word| {
+            let word = word.split('=').next().unwrap_or(word);
+            word.starts_with("--cua-") || command_word(word).is_some()
+        })
+}
+
 fn install(version: &str) -> Option<CuaCommand> {
     is_valid_version(version).then(|| CuaCommand::Install {
         version: Some(version.to_owned()),
@@ -361,6 +376,36 @@ mod tests {
         ] {
             assert_eq!(parse_exec_command(line), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn malformed_cua_lines_are_recognised() {
+        for line in [
+            "--cua-status; rm -rf ~",
+            "gliff-server --cua-mcp --verbose",
+            "gliff-server --cua-mcp $(id)",
+            "--cua-install --cua-version '1.0;rm -rf ~'",
+            "gliff-server --cua-unknown",
+            "'cua-mcp'",
+            "env A=1 gliff-server cua-stop extra",
+            "gliff-server --cua-version=1.0",
+        ] {
+            assert!(looks_like_cua_command(line), "{line:?}");
+        }
+        for line in [
+            "",
+            "gliff-server --stdio",
+            "gliff-server --stdio --low-bandwidth",
+            "cua-driver mcp",
+            "ls -la",
+            "gliff-server --allow-cua",
+        ] {
+            assert!(!looks_like_cua_command(line), "{line:?}");
+        }
+        // Every line parse_exec_command accepts looks like one.
+        assert!(looks_like_cua_command(
+            "~/.local/bin/gliff-server --cua-mcp"
+        ));
     }
 
     #[test]

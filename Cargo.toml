@@ -38,7 +38,8 @@ hypr-input = { path = "crates/hypr-input" }
 gliff-va = { path = "crates/gliff-va" }
 gliff-vk = { path = "crates/gliff-vk" }
 gliff-sw = { path = "crates/gliff-sw" }
-gliff-cua = { path = "crates/gliff-cua" }
+# Members opt in to the `host` feature; a client needs only the protocol types.
+gliff-cua = { path = "crates/gliff-cua", default-features = false }
 openh264 = { version = "0.9", features = ["source"] }
 openh264-sys2 = "0.9"
 

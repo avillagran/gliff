@@ -4,11 +4,14 @@
 //!
 //! Every query is an ssh exec run with `gio::Subprocess` (the argv and the
 //! port probe are prepared on gio's blocking pool), so the window never
-//! waits on the network.
+//! waits on the network. ssh runs in batch mode, so it fails instead of
+//! asking for a passphrase or password nobody can type, and each query is
+//! killed after a time limit.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gliff_cua::{CuaCommand, CuaInstallResult, CuaStatus, CuaStopResult};
 use gliff_transport::{ssh_exec_argv, SshTarget};
@@ -25,6 +28,12 @@ const TOOLTIP_UNAVAILABLE: &str = "CUA Agent Control (for machines reached over 
 const ROWS: [&str; 5] = ["Host", "Computer use", "Driver", "Mode", "Agents"];
 /// A popover query gives up on an unreachable host after this many seconds.
 const CONNECT_TIMEOUT: &str = "ConnectTimeout=5";
+/// Never prompt: there is no terminal to answer a passphrase or password.
+const BATCH_MODE: &str = "BatchMode=yes";
+/// How long a status query or the kill switch may take in all.
+const QUERY_LIMIT: Duration = Duration::from_secs(15);
+/// How long an install (a download of tens of megabytes) may take.
+const INSTALL_LIMIT: Duration = Duration::from_secs(180);
 
 /// The ssh machine the popover talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +67,15 @@ struct Inner {
     generation: Cell<u64>,
     /// A status query is running.
     querying: Cell<bool>,
+    /// Bumped by every status query, so only the newest one's answer is
+    /// shown when a forced refresh overtakes one in flight.
+    query_seq: Cell<u64>,
     /// An install or stop is running.
     busy: Cell<bool>,
     status: RefCell<Option<CuaStatus>>,
     values: Vec<gtk::Label>,
+    /// The host's own notes (unrestricted mode, macOS permissions, …).
+    notes: gtk::Label,
     guidance: gtk::Label,
     message: gtk::Label,
     install: gtk::Button,
@@ -111,6 +125,7 @@ impl CuaControl {
                 .css_classes(classes.to_vec())
                 .build()
         };
+        let notes = note(&["dim-label"]);
         let guidance = note(&["dim-label"]);
         let message = note(&[]);
         let install = gtk::Button::builder()
@@ -147,6 +162,7 @@ impl CuaControl {
         }
         content.append(&title);
         content.append(&grid);
+        content.append(&notes);
         content.append(&guidance);
         content.append(&message);
         content.append(&buttons);
@@ -163,9 +179,11 @@ impl CuaControl {
             remote: RefCell::new(None),
             generation: Cell::new(0),
             querying: Cell::new(false),
+            query_seq: Cell::new(0),
             busy: Cell::new(false),
             status: RefCell::new(None),
             values,
+            notes,
             guidance,
             message,
             install,
@@ -205,7 +223,7 @@ impl CuaControl {
         if !available {
             inner.popover.popdown();
         } else if inner.popover.is_visible() {
-            refresh(inner);
+            refresh(inner, Refresh::Fresh);
         }
     }
 }
@@ -214,13 +232,13 @@ fn connect(inner: &Rc<Inner>) {
     let weak = Rc::downgrade(inner);
     inner.popover.connect_show(move |_| {
         if let Some(inner) = weak.upgrade() {
-            refresh(&inner);
+            refresh(&inner, Refresh::Fresh);
         }
     });
     let weak = Rc::downgrade(inner);
     inner.refresh.connect_clicked(move |_| {
         if let Some(inner) = weak.upgrade() {
-            refresh(&inner);
+            refresh(&inner, Refresh::Fresh);
         }
     });
     let weak = Rc::downgrade(inner);
@@ -243,14 +261,27 @@ fn connect(inner: &Rc<Inner>) {
     });
 }
 
+/// What a status refresh does with the query in flight and the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    /// Opened or asked for: join a query in flight; a successful answer
+    /// clears the message left by an earlier one.
+    Fresh,
+    /// After an install or the kill switch: always query anew (a query in
+    /// flight may predate the action), keeping the action's message.
+    AfterAction,
+}
+
 /// Ask the host for its status.
-fn refresh(inner: &Rc<Inner>) {
+fn refresh(inner: &Rc<Inner>, kind: Refresh) {
     let Some(remote) = inner.remote.borrow().clone() else {
         return;
     };
-    if inner.querying.replace(true) {
+    if inner.querying.replace(true) && kind == Refresh::Fresh {
         return;
     }
+    let seq = inner.query_seq.get() + 1;
+    inner.query_seq.set(seq);
     let generation = inner.generation.get();
     show(inner);
     let inner = inner.clone();
@@ -258,12 +289,17 @@ fn refresh(inner: &Rc<Inner>) {
         let result = run(&remote, CuaCommand::Status)
             .await
             .and_then(|a| cua::interpret::<CuaStatus>(&remote.host, &a));
-        if inner.generation.get() != generation {
+        if inner.generation.get() != generation || inner.query_seq.get() != seq {
             return;
         }
         inner.querying.set(false);
         match result {
-            Ok(status) => *inner.status.borrow_mut() = Some(status),
+            Ok(status) => {
+                *inner.status.borrow_mut() = Some(status);
+                if kind == Refresh::Fresh {
+                    set_message(&inner, None);
+                }
+            }
             Err(e) => {
                 *inner.status.borrow_mut() = None;
                 set_message(&inner, Some(&e));
@@ -303,7 +339,7 @@ fn act(inner: &Rc<Inner>, cmd: CuaCommand) {
             _ => cua::interpret::<CuaStopResult>(&remote.host, &a).map(|r| cua::stop_message(&r)),
         });
         set_message(&inner, Some(&text.unwrap_or_else(|e| e)));
-        refresh(&inner);
+        refresh(&inner, Refresh::AfterAction);
     });
 }
 
@@ -350,6 +386,9 @@ fn show(inner: &Inner) {
     for (label, value) in inner.values.iter().zip(rows) {
         label.set_label(&value);
     }
+    let notes = status.as_ref().map_or_else(String::new, notes_text);
+    inner.notes.set_visible(!notes.is_empty());
+    inner.notes.set_label(&notes);
 
     let disabled = status.as_ref().filter(|s| !s.enabled);
     inner.guidance.set_visible(disabled.is_some());
@@ -373,12 +412,39 @@ fn show(inner: &Inner) {
         .set_sensitive(remote.is_some() && !inner.querying.get());
 }
 
-/// Run one exec command on the remote and collect its answer.
+/// The host's notes, one per line, except the ones the rows and the
+/// guidance already say.
+fn notes_text(status: &CuaStatus) -> String {
+    status
+        .notes
+        .iter()
+        .filter(|n| {
+            !(n.starts_with("computer use is disabled")
+                || n.starts_with("cua-driver is not installed"))
+        })
+        .map(|n| format!("• {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How long `cmd` may run before it is killed.
+fn time_limit(cmd: &CuaCommand) -> Duration {
+    match cmd {
+        CuaCommand::Install { .. } => INSTALL_LIMIT,
+        _ => QUERY_LIMIT,
+    }
+}
+
+/// Run one exec command on the remote and collect its answer. ssh never
+/// prompts, and is killed if it runs past [`time_limit`].
 async fn run(remote: &Remote, cmd: CuaCommand) -> Result<cua::Answer, String> {
+    let limit = time_limit(&cmd);
     let (host, server_bin) = (remote.host.clone(), remote.server_bin.clone());
     let mut ssh_args = remote.ssh_args.clone();
-    // Appended, so a timeout in the machine's own options wins.
-    ssh_args.extend(["-o".to_owned(), CONNECT_TIMEOUT.to_owned()]);
+    // Appended, so the machine's own options win.
+    for option in [CONNECT_TIMEOUT, BATCH_MODE] {
+        ssh_args.extend(["-o".to_owned(), option.to_owned()]);
+    }
     let argv: Vec<OsString> = gio::spawn_blocking(move || {
         ssh_exec_argv(&cua::exec_target(&host, &server_bin, &cmd, ssh_args))
     })
@@ -392,10 +458,18 @@ async fn run(remote: &Remote, cmd: CuaCommand) -> Result<cua::Answer, String> {
         | gio::SubprocessFlags::STDERR_PIPE;
     let process =
         gio::Subprocess::newv(&argv, flags).map_err(|e| format!("cannot run ssh: {e}"))?;
-    let (stdout, stderr) = process
-        .communicate_utf8_future(None)
-        .await
-        .map_err(|e| format!("ssh failed: {e}"))?;
+    let (stdout, stderr) =
+        match glib::future_with_timeout(limit, process.communicate_utf8_future(None)).await {
+            Ok(answer) => answer.map_err(|e| format!("ssh failed: {e}"))?,
+            Err(_) => {
+                process.force_exit();
+                return Err(format!(
+                    "{} did not answer within {} seconds",
+                    remote.host,
+                    limit.as_secs()
+                ));
+            }
+        };
     let code = if process.has_exited() {
         process.exit_status()
     } else {
@@ -432,6 +506,41 @@ mod tests {
             .map(|(k, _)| k)
             .collect();
         assert_eq!(keys, ROWS);
+    }
+
+    #[test]
+    fn notes_skip_what_the_rows_say() {
+        let status = CuaStatus {
+            enabled: false,
+            installed: false,
+            driver_path: None,
+            driver_version: None,
+            running: false,
+            permission_mode: gliff_cua::PermissionMode::Unrestricted,
+            active_clients: 0,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            socket_path: String::new(),
+            notes: vec![
+                "computer use is disabled on this host; …".into(),
+                "cua-driver is not installed on this host; …".into(),
+                "unrestricted mode: cua-driver approvals are bypassed".into(),
+            ],
+        };
+        assert_eq!(
+            notes_text(&status),
+            "• unrestricted mode: cua-driver approvals are bypassed"
+        );
+    }
+
+    #[test]
+    fn installs_get_longer_than_queries() {
+        assert_eq!(time_limit(&CuaCommand::Status), QUERY_LIMIT);
+        assert_eq!(time_limit(&CuaCommand::Stop), QUERY_LIMIT);
+        assert_eq!(
+            time_limit(&CuaCommand::Install { version: None }),
+            INSTALL_LIMIT
+        );
     }
 
     #[test]

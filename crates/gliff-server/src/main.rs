@@ -89,10 +89,13 @@ struct Cli {
     #[arg(long, help_heading = "Computer use")]
     cua_status: bool,
     /// Download and install the checksum-verified cua-driver. Over ssh this
-    /// needs the host's opt-in (--cua-enable); at the host it does not.
+    /// is refused while the host has computer use turned off
+    /// (--cua-disable); at the host it always works.
     #[arg(long, help_heading = "Computer use")]
     cua_install: bool,
-    /// cua-driver release to install (default: the latest release).
+    /// cua-driver release to install: a version such as 0.73.7, or `latest`
+    /// for the newest stable release (default: the release gliff was tested
+    /// with).
     #[arg(
         long,
         requires = "cua_install",
@@ -106,13 +109,15 @@ struct Cli {
     /// `gliff mcp`). stdout carries only JSON-RPC.
     #[arg(long, help_heading = "Computer use")]
     cua_mcp: bool,
-    /// Kill switch: cut every MCP session and stop the driver daemon.
+    /// Kill switch: cut every MCP session and stop every driver daemon of
+    /// this user (one per session).
     #[arg(long, help_heading = "Computer use")]
     cua_stop: bool,
-    /// Opt this host in to computer use (saved in ~/.config/gliff/cua.json).
+    /// Turn computer use back on for this host (it is on by default; saved in
+    /// ~/.config/gliff/cua.json).
     #[arg(long, help_heading = "Computer use")]
     cua_enable: bool,
-    /// Opt this host out of computer use and stop every session.
+    /// Turn computer use off for this host and stop every session.
     #[arg(long, help_heading = "Computer use")]
     cua_disable: bool,
     /// Enable computer use for this process only, without saving it. Not

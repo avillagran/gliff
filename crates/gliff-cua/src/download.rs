@@ -14,9 +14,11 @@ use sha2::{Digest, Sha256};
 use crate::config::{write_atomic, CuaConfig, CuaPaths, DRIVER_BIN_NAME};
 use crate::protocol::{is_valid_version, CuaInstallResult};
 
-/// The driver release this crate was tested against, used when the latest
-/// release cannot be looked up.
-pub const DEFAULT_CUA_DRIVER_VERSION: &str = "0.73.7";
+pub use crate::config::DEFAULT_CUA_DRIVER_VERSION;
+
+/// The `--cua-version` that asks for the newest stable release instead of
+/// [`DEFAULT_CUA_DRIVER_VERSION`].
+pub const LATEST_VERSION: &str = "latest";
 
 const RELEASES_API: &str = "https://api.github.com/repos/trycua/cua/releases?per_page=100";
 const DOWNLOAD_BASE: &str = "https://github.com/trycua/cua/releases/download";
@@ -29,17 +31,38 @@ const MAX_FILE: u64 = 512 << 20;
 
 /// Find the driver to run, in order: the configured `driver_bin`, one shipped
 /// next to the running executable, the managed install, then `PATH` (and
-/// `~/.local/bin` on Unix).
+/// `~/.local/bin` on Unix). Same as
+/// [`resolve_driver_binary_with_trust`] for an unprivileged host.
 pub fn resolve_driver_binary(cfg: &CuaConfig, paths: &CuaPaths) -> Option<PathBuf> {
+    resolve_driver_binary_with_trust(cfg, paths, false)
+}
+
+/// [`resolve_driver_binary`] for a host that may run with more privileges
+/// than the users who can write to its config or `PATH`, such as the
+/// gliff-win service running as SYSTEM. With `privileged_host`, `PATH` and
+/// `~/.local/bin` are never searched, and a configured `driver_bin` is only
+/// used when it lies in the managed install directory or next to the running
+/// executable; otherwise only those two locations are considered.
+pub fn resolve_driver_binary_with_trust(
+    cfg: &CuaConfig,
+    paths: &CuaPaths,
+    privileged_host: bool,
+) -> Option<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let (path_var, home) = if privileged_host {
+        (None, None)
+    } else {
+        (std::env::var_os("PATH"), std::env::var_os("HOME"))
+    };
     resolve_in(
         cfg,
         paths,
         exe_dir.as_deref(),
-        std::env::var_os("PATH"),
-        std::env::var_os("HOME"),
+        path_var,
+        home,
+        privileged_host,
     )
 }
 
@@ -49,10 +72,26 @@ fn resolve_in(
     exe_dir: Option<&Path>,
     path_var: Option<OsString>,
     home: Option<OsString>,
+    privileged_host: bool,
 ) -> Option<PathBuf> {
-    let configured = cfg.driver_bin.iter().cloned();
+    let trusted_dirs: Vec<&Path> = paths
+        .managed_bin
+        .parent()
+        .into_iter()
+        .chain(exe_dir)
+        .collect();
+    let configured = cfg
+        .driver_bin
+        .iter()
+        .filter(|p| !privileged_host || is_inside_any(p, &trusted_dirs))
+        .cloned();
     let bundled = exe_dir.map(|d| d.join(DRIVER_BIN_NAME));
     let managed = Some(paths.managed_bin.clone());
+    let (path_var, home) = if privileged_host {
+        (None, None)
+    } else {
+        (path_var, home)
+    };
     let on_path = path_var
         .iter()
         .flat_map(std::env::split_paths)
@@ -70,6 +109,17 @@ fn resolve_in(
         .chain(on_path)
         .chain(local_bin)
         .find(|p| p.is_file())
+}
+
+/// Whether `path` resolves (symlinks and `..` included) to a file inside one
+/// of `dirs`. A path that cannot be resolved is not inside anything.
+fn is_inside_any(path: &Path, dirs: &[&Path]) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    dirs.iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .any(|d| real.starts_with(d))
 }
 
 /// The release asset holding the driver for `os`/`arch` (Rust's
@@ -140,10 +190,14 @@ pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<String> {
 
 /// Download, verify, and install the driver into `paths.managed_bin`.
 ///
-/// `version` of `None` asks GitHub for the newest `cua-driver-rs` release and
-/// falls back to [`DEFAULT_CUA_DRIVER_VERSION`] when that lookup fails. The
-/// archive is installed only if its SHA-256 matches the release checksums.
-/// Blocking; call it from a blocking thread.
+/// `version` of `None` installs [`DEFAULT_CUA_DRIVER_VERSION`], the release
+/// this crate was tested with. [`LATEST_VERSION`] (`"latest"`) asks GitHub
+/// for the newest stable `cua-driver-rs` release (no drafts, nightlies, or
+/// other pre-release tags) and fails if that lookup fails; any other value is
+/// an exact version such as `0.73.7`. The archive is installed only if its
+/// SHA-256 matches the checksum published with the release; a missing or
+/// malformed checksum fails the install. Blocking; call it from a blocking
+/// thread.
 pub fn install_driver(
     paths: &CuaPaths,
     version: Option<&str>,
@@ -151,19 +205,15 @@ pub fn install_driver(
 ) -> Result<CuaInstallResult> {
     let agent = agent();
     let version = match version {
+        None => DEFAULT_CUA_DRIVER_VERSION.to_owned(),
+        Some(v) if v.eq_ignore_ascii_case(LATEST_VERSION) => {
+            progress("looking up the latest cua-driver release");
+            latest_version(&agent)?
+        }
         Some(v) => {
             let v = v.strip_prefix('v').unwrap_or(v);
             ensure!(is_valid_version(v), "invalid cua-driver version {v:?}");
             v.to_owned()
-        }
-        None => {
-            progress("looking up the latest cua-driver release");
-            latest_version(&agent).unwrap_or_else(|e| {
-                progress(&format!(
-                    "latest release lookup failed ({e:#}); using {DEFAULT_CUA_DRIVER_VERSION}"
-                ));
-                DEFAULT_CUA_DRIVER_VERSION.to_owned()
-            })
         }
     };
     let asset = release_asset_name(&version, std::env::consts::OS, std::env::consts::ARCH)?;
@@ -265,14 +315,22 @@ fn latest_version(agent: &ureq::Agent) -> Result<String> {
         .call()
         .and_then(|mut resp| resp.body_mut().read_json())
         .context("listing trycua/cua releases")?;
-    releases
-        .into_iter()
-        .filter(|r| !r.draft)
-        .find_map(|r| {
-            let v = r.tag_name.strip_prefix(TAG_PREFIX)?;
-            is_valid_version(v).then(|| v.to_owned())
-        })
-        .context("no cua-driver-rs release found")
+    pick_latest(releases.into_iter().map(|r| (r.tag_name, r.draft)))
+        .context("no stable cua-driver-rs release found")
+}
+
+/// The first (newest) stable `cua-driver-rs` version among `(tag, draft)`
+/// pairs: drafts and pre-release tags (`-nightly`, `-rc.1`, …) are skipped.
+fn pick_latest(releases: impl IntoIterator<Item = (String, bool)>) -> Option<String> {
+    releases.into_iter().find_map(|(tag, draft)| {
+        let v = tag.strip_prefix(TAG_PREFIX)?;
+        let stable = !draft
+            && is_valid_version(v)
+            && !v.contains('-')
+            && v.split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        stable.then(|| v.to_owned())
+    })
 }
 
 /// Extract the file named `bin_name` from a `.tar.gz` archive.
@@ -596,6 +654,7 @@ mod tests {
                 Some(&exe_dir),
                 path_var.clone(),
                 Some(home.clone().into()),
+                false,
             )
         };
 
@@ -639,7 +698,81 @@ mod tests {
         assert_eq!(result.sha256.len(), 64);
         assert!(std::fs::metadata(&p.managed_bin).unwrap().len() > 1 << 20);
         let cfg = CuaConfig::default();
-        assert_eq!(resolve_in(&cfg, &p, None, None, None), Some(p.managed_bin));
+        assert_eq!(
+            resolve_in(&cfg, &p, None, None, None, false),
+            Some(p.managed_bin)
+        );
+    }
+
+    #[test]
+    fn privileged_hosts_only_trust_their_own_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let p = paths(root);
+        let touch = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+            path.to_path_buf()
+        };
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let path_dir = root.join("path");
+        let path_var = Some(std::env::join_paths([&path_dir]).unwrap());
+        let home = root.join("home");
+        let resolve = |cfg: &CuaConfig, privileged| {
+            resolve_in(
+                cfg,
+                &p,
+                Some(&exe_dir),
+                path_var.clone(),
+                Some(home.clone().into()),
+                privileged,
+            )
+        };
+
+        // PATH and ~/.local/bin are never searched.
+        let on_path = touch(&path_dir.join(DRIVER_BIN_NAME));
+        touch(&home.join(".local/bin").join(DRIVER_BIN_NAME));
+        let mut cfg = CuaConfig::default();
+        assert_eq!(resolve(&cfg, false), Some(on_path));
+        assert_eq!(resolve(&cfg, true), None);
+
+        // A configured driver elsewhere (or escaping with ..) is ignored.
+        let foreign = touch(&root.join("users/evil.exe"));
+        cfg.driver_bin = Some(foreign.clone());
+        assert_eq!(resolve(&cfg, false), Some(foreign));
+        assert_eq!(resolve(&cfg, true), None);
+        cfg.driver_bin = Some(p.managed_bin.parent().unwrap().join("../users/evil.exe"));
+        assert_eq!(resolve(&cfg, true), None);
+        let managed = touch(&p.managed_bin);
+        assert_eq!(resolve(&cfg, true), Some(managed.clone()));
+
+        // One inside the managed or the executable's directory is used.
+        let custom = touch(&exe_dir.join("custom-driver"));
+        cfg.driver_bin = Some(custom.clone());
+        assert_eq!(resolve(&cfg, true), Some(custom));
+        let sibling = touch(&p.managed_bin.with_file_name("other-driver"));
+        cfg.driver_bin = Some(sibling.clone());
+        assert_eq!(resolve(&cfg, true), Some(sibling));
+    }
+
+    #[test]
+    fn latest_skips_drafts_and_prereleases() {
+        let rel = |tag: &str, draft| (tag.to_owned(), draft);
+        assert_eq!(
+            pick_latest([
+                rel("cua-driver-rs-v0.80.0", true),
+                rel("cua-driver-rs-v0.79.0-nightly.3", false),
+                rel("cua-driver-rs-v0.78.0-rc.1", false),
+                rel("cua-agent-v9.0.0", false),
+                rel("cua-driver-rs-v0.77.1", false),
+                rel("cua-driver-rs-v0.77.0", false),
+            ])
+            .as_deref(),
+            Some("0.77.1")
+        );
+        assert_eq!(pick_latest([rel("cua-driver-rs-vnightly", false)]), None);
+        assert_eq!(pick_latest(Vec::new()), None);
     }
 
     #[test]
