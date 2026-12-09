@@ -2,10 +2,12 @@
 //! plus the one-shot exec helpers (`gliff-server --cua-status` and friends)
 //! that the CLI and the GTK UI share.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -93,28 +95,72 @@ fn base_args(ssh_args: &[String], host: &str, accept_new_keys: bool) -> Vec<OsSt
     args
 }
 
+/// How long `ssh -G` may run before it is killed.
+const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Effective configuration and debug trace from `ssh -G -v`.
+struct SshConfigOutput {
+    stdout: String,
+    stderr: String,
+}
+
 /// Whether ssh's effective StrictHostKeyChecking for this host is the default
 /// `ask`, i.e. neither ssh config nor ssh_args set it.
 fn host_key_checking_is_default(ssh_args: &[String], host: &str) -> bool {
     ssh_config(ssh_args, host)
-        .is_some_and(|out| out.lines().any(|l| l == "stricthostkeychecking ask"))
+        .is_some_and(|out| out.stdout.lines().any(|l| l == "stricthostkeychecking ask"))
 }
 
-/// `ssh -G`: the effective client configuration for `host`, or `None` when
-/// ssh cannot be run.
-fn ssh_config(ssh_args: &[String], host: &str) -> Option<String> {
-    let out = std::process::Command::new("ssh")
+/// `ssh -G -v`: the effective client configuration and matched config-file
+/// trace for `host`, bounded by [`SSH_CONFIG_TIMEOUT`], or `None` when ssh
+/// cannot be run or times out.
+fn ssh_config(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
+    let mut child = std::process::Command::new("ssh")
         .arg("-G")
+        .arg("-v")
         .args(ssh_args)
         .arg("--")
         .arg(host)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take()?;
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + SSH_CONFIG_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = out_reader.join().ok()?;
+    let stderr = err_reader.join().ok()?;
+    status.filter(|s| s.success()).map(|_| SshConfigOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// One command run on a host over ssh exec, such as
@@ -261,16 +307,94 @@ fn resolve_ssh_port_args(host: &str, ssh_args: &[String]) -> Vec<String> {
     if args_set_port(ssh_args) {
         return Vec::new();
     }
-    let Some(view) = ssh_config(ssh_args, host)
-        .as_deref()
-        .and_then(SshConfigView::parse)
-    else {
+    let Some(cfg) = ssh_config(ssh_args, host) else {
         return Vec::new();
     };
+    let Some(mut view) = SshConfigView::parse(&cfg.stdout) else {
+        return Vec::new();
+    };
+    if view.port == 22 && config_sets_port(&cfg.stderr, |p| std::fs::read_to_string(p).ok()) {
+        view.explicit_port = true;
+    }
     match fallback_port(&view, probe_port) {
         Some(port) => vec!["-p".into(), port.to_string()],
         None => Vec::new(),
     }
+}
+
+/// Return the keyword of an ssh_config directive line, skipping blank lines
+/// and `#` comments.
+fn ssh_config_keyword(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    trimmed
+        .split(|c: char| c.is_ascii_whitespace() || c == '=')
+        .next()
+        .filter(|k| !k.is_empty())
+}
+
+/// Whether the ssh_config section starting at 0-based `start_line` sets `Port`
+/// before the next `Host` or `Match` block.
+fn section_sets_port(lines: &[String], start_line: usize) -> bool {
+    for line in lines.iter().skip(start_line) {
+        let Some(kw) = ssh_config_keyword(line) else {
+            continue;
+        };
+        if kw.eq_ignore_ascii_case("host") || kw.eq_ignore_ascii_case("match") {
+            break;
+        }
+        if kw.eq_ignore_ascii_case("port") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect `ssh -G -v` stderr to detect whether any applied ssh_config
+/// preamble or matched `Host`/`Match` block explicitly configured `Port`
+/// (including `Port 22`), which `ssh -G` stdout cannot distinguish from the
+/// default port 22.
+fn config_sets_port(stderr: &str, read_file: impl Fn(&Path) -> Option<String>) -> bool {
+    let mut cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        let (path, start_line) = if let Some(path) =
+            line.strip_prefix("debug1: Reading configuration data ")
+        {
+            (Path::new(path.trim()), 0usize)
+        } else {
+            let Some(rest) = line.strip_prefix("debug1: ") else {
+                continue;
+            };
+            let Some((path_str, after_line)) = rest.rsplit_once(" line ") else {
+                continue;
+            };
+            let Some((num_str, action)) = after_line.split_once(": ") else {
+                continue;
+            };
+            if !(action.starts_with("Applying options for ") || action.starts_with("Matched ")) {
+                continue;
+            }
+            let Ok(line_no) = num_str.parse::<usize>() else {
+                continue;
+            };
+            // `line_no` is 1-based and points at the `Host`/`Match` header;
+            // scan directives starting on the following line (`line_no`).
+            (Path::new(path_str.trim()), line_no)
+        };
+        let lines = cache.entry(path.to_path_buf()).or_insert_with(|| {
+            read_file(path).map(|text| text.lines().map(str::to_owned).collect())
+        });
+        if lines
+            .as_deref()
+            .is_some_and(|l| section_sets_port(l, start_line))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `ssh_args` choose a port: `-p N`, `-pN`, `-o Port=N` or `-oPort N`.
@@ -298,6 +422,8 @@ fn args_set_port(args: &[String]) -> bool {
 struct SshConfigView {
     hostname: String,
     port: u16,
+    /// An explicit `Port` directive matched in ssh config (even `Port 22`).
+    explicit_port: bool,
     /// A ProxyJump or ProxyCommand is set: the host may not be reachable
     /// from here directly, so probing it means nothing.
     proxied: bool,
@@ -321,6 +447,7 @@ impl SshConfigView {
         Some(Self {
             hostname: hostname.filter(|h| !h.is_empty())?,
             port: port?,
+            explicit_port: false,
             proxied,
         })
     }
@@ -335,7 +462,7 @@ enum PortState {
 }
 
 fn fallback_port(view: &SshConfigView, probe: impl Fn(&str, u16) -> PortState) -> Option<u16> {
-    if view.proxied || view.port != 22 {
+    if view.proxied || view.explicit_port || view.port != 22 {
         return None;
     }
     if probe(&view.hostname, 22) != PortState::Refused {
@@ -496,6 +623,7 @@ mod tests {
             Some(SshConfigView {
                 hostname: "mac.local".into(),
                 port: 22,
+                explicit_port: false,
                 proxied: false,
             })
         );
@@ -509,6 +637,7 @@ mod tests {
         SshConfigView {
             hostname: "mac".into(),
             port,
+            explicit_port: false,
             proxied,
         }
     }
@@ -548,6 +677,45 @@ mod tests {
         let never = |_: &str, _: u16| -> PortState { panic!("must not probe") };
         assert_eq!(fallback_port(&view(2200, false), never), None);
         assert_eq!(fallback_port(&view(22, true), never), None);
+        let explicit_22 = SshConfigView {
+            explicit_port: true,
+            ..view(22, false)
+        };
+        assert_eq!(fallback_port(&explicit_22, never), None);
+    }
+
+    #[test]
+    fn explicit_port_22_in_config_is_detected() {
+        let cfg = "\
+Host test22
+  HostName 127.0.0.1
+  Port 22
+Host testdef
+  HostName 127.0.0.1
+  # Port 22
+Host *
+  ServerAliveInterval 60
+";
+        let read = |p: &Path| (p == Path::new("/tmp/ssh_config")).then(|| cfg.to_owned());
+        let stderr_22 = "\
+debug1: Reading configuration data /tmp/ssh_config
+debug1: /tmp/ssh_config line 1: Applying options for test22
+debug1: /tmp/ssh_config line 7: Applying options for *
+";
+        assert!(config_sets_port(stderr_22, read));
+
+        let stderr_def = "\
+debug1: Reading configuration data /tmp/ssh_config
+debug1: /tmp/ssh_config line 4: Applying options for testdef
+debug1: /tmp/ssh_config line 7: Applying options for *
+";
+        assert!(!config_sets_port(stderr_def, read));
+
+        let global_cfg = "Port=22\nHost foo\n  HostName 127.0.0.1\n";
+        let stderr_global = "debug1: Reading configuration data /tmp/global_cfg\n";
+        assert!(config_sets_port(stderr_global, |p| {
+            (p == Path::new("/tmp/global_cfg")).then(|| global_cfg.to_owned())
+        }));
     }
 
     #[test]

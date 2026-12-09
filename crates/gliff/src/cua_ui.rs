@@ -11,7 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gliff_cua::{CuaCommand, CuaInstallResult, CuaStatus, CuaStopResult};
 use gliff_transport::{ssh_exec_argv, SshTarget};
@@ -439,17 +439,36 @@ fn time_limit(cmd: &CuaCommand) -> Duration {
 /// prompts, and is killed if it runs past [`time_limit`].
 async fn run(remote: &Remote, cmd: CuaCommand) -> Result<cua::Answer, String> {
     let limit = time_limit(&cmd);
+    let started = Instant::now();
+    let timeout_msg = || {
+        format!(
+            "{} did not answer within {} seconds",
+            remote.host,
+            limit.as_secs()
+        )
+    };
     let (host, server_bin) = (remote.host.clone(), remote.server_bin.clone());
     let mut ssh_args = remote.ssh_args.clone();
     // Appended, so the machine's own options win.
     for option in [CONNECT_TIMEOUT, BATCH_MODE] {
         ssh_args.extend(["-o".to_owned(), option.to_owned()]);
     }
-    let argv: Vec<OsString> = gio::spawn_blocking(move || {
-        ssh_exec_argv(&cua::exec_target(&host, &server_bin, &cmd, ssh_args))
-    })
+    let argv: Vec<OsString> = match glib::future_with_timeout(
+        limit,
+        gio::spawn_blocking(move || {
+            ssh_exec_argv(&cua::exec_target(&host, &server_bin, &cmd, ssh_args))
+        }),
+    )
     .await
-    .map_err(|_| "preparing the ssh command failed".to_owned())?;
+    {
+        Ok(Ok(argv)) => argv,
+        Ok(Err(_)) => return Err("preparing the ssh command failed".to_owned()),
+        Err(_) => return Err(timeout_msg()),
+    };
+    let remaining = limit.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(timeout_msg());
+    }
     let argv: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
     // A piped stdin that is closed at once: ssh must not read the
     // terminal gliff was started from.
@@ -459,15 +478,11 @@ async fn run(remote: &Remote, cmd: CuaCommand) -> Result<cua::Answer, String> {
     let process =
         gio::Subprocess::newv(&argv, flags).map_err(|e| format!("cannot run ssh: {e}"))?;
     let (stdout, stderr) =
-        match glib::future_with_timeout(limit, process.communicate_utf8_future(None)).await {
+        match glib::future_with_timeout(remaining, process.communicate_utf8_future(None)).await {
             Ok(answer) => answer.map_err(|e| format!("ssh failed: {e}"))?,
             Err(_) => {
                 process.force_exit();
-                return Err(format!(
-                    "{} did not answer within {} seconds",
-                    remote.host,
-                    limit.as_secs()
-                ));
+                return Err(timeout_msg());
             }
         };
     let code = if process.has_exited() {

@@ -59,6 +59,18 @@ const CONFIG_WATCH: Duration = Duration::from_secs(1);
 /// On Windows, the file in the config directory naming the live daemon's
 /// private pipe, so another process (`gliff-win --disable-cua`) can stop it.
 const ENDPOINT_RECORD: &str = ".cua-endpoint";
+/// Cross-process lock file inside `bin/` serializing driver installs and
+/// daemon spawns across separate server processes.
+const INSTALL_LOCK_FILE: &str = "cua-install.lock";
+/// Cross-process stop generation file so `--cua-stop` aborts daemons that are
+/// still starting up and have not opened their socket yet.
+const STOP_GEN_FILE: &str = "cua-stop-gen";
+/// How long an install or daemon startup waits for another process's install
+/// lock before giving up.
+const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// A lock file older than this (longer than the 600s HTTP download cap) is
+/// treated as abandoned by a crashed process.
+const STALE_INSTALL_LOCK: Duration = Duration::from_secs(15 * 60);
 /// Every daemon pipe this crate creates starts with this.
 const PIPE_PREFIX: &str = r"\\.\pipe\gliff-cua-";
 
@@ -389,6 +401,7 @@ impl CuaManager {
     /// running executable).
     pub async fn install(&self, version: Option<&str>) -> Result<CuaInstallResult> {
         let _installing = self.inner.install_lock.lock().await;
+        let _cross_lock = acquire_install_lock(self.paths(), INSTALL_LOCK_WAIT, None).await?;
         self.stop().await;
         let paths = self.paths().clone();
         let version = version.map(str::to_owned);
@@ -406,18 +419,20 @@ impl CuaManager {
     pub async fn ensure_daemon_running(&self) -> Result<PathBuf> {
         let mut kill = self.inner.kill.subscribe();
         kill.borrow_and_update();
-        self.start_daemon(&mut kill).await.map(|(driver, _)| driver)
+        self.start_daemon(&mut kill)
+            .await
+            .map(|(driver, _, _)| driver)
     }
 
-    /// Start (or reuse) the daemon; returns the driver and the mode the
-    /// daemon runs in.
+    /// Start (or reuse) the daemon; returns the driver, the mode the daemon
+    /// runs in, and the cross-process stop generation observed before launch.
     async fn start_daemon(
         &self,
         kill: &mut watch::Receiver<u64>,
-    ) -> Result<(PathBuf, PermissionMode)> {
+    ) -> Result<(PathBuf, PermissionMode, u64)> {
+        let start_stop_gen = read_stop_generation(self.paths());
         let cfg = self.config()?;
         self.check_enabled(&cfg)?;
-        let driver = self.resolve_driver(&cfg).ok_or(CuaError::NotInstalled)?;
         let endpoint = self.endpoint();
 
         let mut daemon = self.inner.daemon.lock().await;
@@ -426,7 +441,8 @@ impl CuaManager {
                 && d.mode == cfg.permission_mode
                 && endpoint_ready(endpoint).await
             {
-                return Ok((driver, d.mode));
+                let driver = self.resolve_driver(&cfg).ok_or(CuaError::NotInstalled)?;
+                return Ok((driver, d.mode, start_stop_gen));
             }
         }
         // A dead daemon, or one in another mode, is replaced.
@@ -436,6 +452,17 @@ impl CuaManager {
             self.forget_endpoint_record();
         }
         prepare_endpoint(endpoint).await?;
+
+        // Coordinate with any concurrent `--cua-install` in another process so
+        // we never verify or spawn half-replaced driver/helper/manifest files.
+        let install_lock =
+            acquire_install_lock(self.paths(), INSTALL_LOCK_WAIT, Some(kill)).await?;
+        if read_stop_generation(self.paths()) != start_stop_gen {
+            return Err(CuaError::Stopped.into());
+        }
+        let cfg = self.config()?;
+        self.check_enabled(&cfg)?;
+        let driver = self.resolve_driver(&cfg).ok_or(CuaError::NotInstalled)?;
         self.check_driver(&driver)?;
 
         let mode = cfg.permission_mode;
@@ -461,12 +488,17 @@ impl CuaManager {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {} serve", driver.display()))?;
+        drop(install_lock);
         let liveness = child.stdin.take();
         let tail: Tail = Arc::default();
         let stderr = log_stderr(&mut child, "serve", Some(tail.clone()));
 
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
+            if read_stop_generation(self.paths()) != start_stop_gen {
+                let _ = child.kill().await;
+                return Err(CuaError::Stopped.into());
+            }
             if let Some(status) = child.try_wait()? {
                 if let Some(task) = stderr {
                     let _ = timeout(Duration::from_millis(500), task).await;
@@ -495,17 +527,21 @@ impl CuaManager {
                 },
             }
         }
-        // The host may have turned computer use off, or changed the mode,
-        // while the daemon was starting: never hand out a daemon the config
-        // no longer allows.
-        let still_allowed = self.config().and_then(|now| {
-            self.check_enabled(&now)?;
-            if now.permission_mode == mode {
-                Ok(())
-            } else {
-                Err(CuaError::Stopped.into())
-            }
-        });
+        // The host may have turned computer use off, changed the mode, or
+        // pulled the kill switch from another process while the daemon was
+        // starting: never hand out a daemon that is no longer allowed.
+        let still_allowed = if read_stop_generation(self.paths()) != start_stop_gen {
+            Err(CuaError::Stopped.into())
+        } else {
+            self.config().and_then(|now| {
+                self.check_enabled(&now)?;
+                if now.permission_mode == mode {
+                    Ok(())
+                } else {
+                    Err(CuaError::Stopped.into())
+                }
+            })
+        };
         if let Err(e) = still_allowed {
             shutdown_child(&mut child, endpoint).await;
             wait_quiet(endpoint, Instant::now() + DISCONNECT_WAIT).await;
@@ -522,7 +558,7 @@ impl CuaManager {
             mode,
             _liveness_stdin: liveness,
         });
-        Ok((driver, mode))
+        Ok((driver, mode, start_stop_gen))
     }
 
     /// Bridge one MCP session: `reader` feeds a `cua-driver mcp` proxy's
@@ -565,7 +601,7 @@ impl CuaManager {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        let (driver, running_mode) = self.start_daemon(kill).await?;
+        let (driver, running_mode, start_stop_gen) = self.start_daemon(kill).await?;
         self.check_driver(&driver)?;
 
         let mut mcp_cmd = Command::new(&driver);
@@ -624,7 +660,9 @@ impl CuaManager {
                     }
                     _ = kill.changed() => break Err(CuaError::Stopped.into()),
                     _ = config_tick.tick() => {
-                        if !self.still_allowed(running_mode) {
+                        if !self.still_allowed(running_mode)
+                            || read_stop_generation(self.paths()) != start_stop_gen
+                        {
                             *config_cut = true;
                             break Err(CuaError::Stopped.into());
                         }
@@ -705,6 +743,7 @@ impl CuaManager {
         self.inner
             .kill
             .send_modify(|gen| *gen = gen.wrapping_add(1));
+        bump_stop_generation(self.paths());
         let deadline = Instant::now() + DISCONNECT_WAIT;
         let endpoint = self.endpoint();
 
@@ -1281,6 +1320,140 @@ fn hide_windows_console(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_windows_console(_cmd: &mut Command) {}
+
+fn install_lock_path(paths: &CuaPaths) -> PathBuf {
+    paths
+        .managed_bin
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(INSTALL_LOCK_FILE)
+}
+
+fn stop_gen_path(paths: &CuaPaths) -> PathBuf {
+    #[cfg(unix)]
+    {
+        paths.endpoint_dir().join(STOP_GEN_FILE)
+    }
+    #[cfg(not(unix))]
+    {
+        paths
+            .managed_bin
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(STOP_GEN_FILE)
+    }
+}
+
+fn read_stop_generation(paths: &CuaPaths) -> u64 {
+    std::fs::read_to_string(stop_gen_path(paths))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn bump_stop_generation(paths: &CuaPaths) -> u64 {
+    let path = stop_gen_path(paths);
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = ensure_private_dir(dir);
+    }
+    let next = read_stop_generation(paths).saturating_add(1);
+    let _ = write_atomic(&path, format!("{next}\n").as_bytes(), false);
+    next
+}
+
+struct CrossProcessLock {
+    path: PathBuf,
+}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn is_lock_stale(path: &Path) -> bool {
+    let stale_by_age = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= STALE_INSTALL_LOCK);
+    if stale_by_age {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(pid) = text
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<u32>().ok())
+            {
+                if pid > 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Acquire an exclusive cross-process lock file in `bin/` (using atomic
+/// `create_new`) so concurrent installs and daemon launches across separate
+/// server processes never interleave writes or spawn half-replaced binaries.
+async fn acquire_install_lock(
+    paths: &CuaPaths,
+    wait: Duration,
+    mut kill: Option<&mut watch::Receiver<u64>>,
+) -> Result<CrossProcessLock> {
+    let lock_path = install_lock_path(paths);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let _ = writeln!(file, "{}\n{now}", std::process::id());
+                return Ok(CrossProcessLock { path: lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_lock_stale(&lock_path) {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for another cua-driver install ({})",
+                        lock_path.display()
+                    );
+                }
+                if let Some(ref mut rx) = kill {
+                    tokio::select! {
+                        _ = sleep(READY_POLL) => {}
+                        changed = rx.changed() => if changed.is_ok() {
+                            return Err(CuaError::Stopped.into());
+                        }
+                    }
+                } else {
+                    sleep(READY_POLL).await;
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("acquiring {}", lock_path.display()));
+            }
+        }
+    }
+}
 
 /// Remove a leftover socket file that nobody listens on: only a socket
 /// (never another kind of file), and only when connecting to it is refused.
@@ -2178,6 +2351,72 @@ esac
                 .join("bin")
                 .join(crate::download::DRIVER_MANIFEST_NAME)
                 .exists());
+        }
+
+        #[tokio::test]
+        async fn cross_process_stop_aborts_starting_daemon_before_socket_opens() {
+            let _lock = SPAWN_LOCK.lock().await;
+            // Start a daemon whose socket never opens (still initializing) and
+            // pull the kill switch from a separate CuaManager (as `--cua-stop`
+            // in another SSH process does). Startup must abort with Stopped.
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("bin/fake-driver");
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, FAKE_DRIVER).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let paths = CuaPaths {
+                config_file: dir.path().join("cua.json"),
+                managed_bin: dir.path().join("bin/no-such-driver"),
+                socket_path: dir.path().join("run/cua.sock"),
+            };
+            CuaConfig {
+                enabled: true,
+                permission_mode: PermissionMode::Standard,
+                driver_bin: Some(script),
+                host_bundle_id: None,
+            }
+            .save(&paths.config_file)
+            .unwrap();
+            let mut opts1 = HostOptions::new(paths.clone());
+            opts1.per_process_endpoint = true;
+            let mgr = CuaManager::new(opts1);
+
+            let mut opts2 = HostOptions::new(paths);
+            opts2.per_process_endpoint = true;
+            let peer = CuaManager::new(opts2);
+
+            let starting = tokio::spawn(async move { mgr.ensure_daemon_running().await });
+            sleep(Duration::from_millis(120)).await;
+            peer.stop().await;
+
+            let err = starting.await.unwrap().unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CuaError>(), Some(CuaError::Stopped)),
+                "expected CuaError::Stopped, got {err:#}"
+            );
+        }
+
+        #[tokio::test]
+        async fn install_lock_blocks_concurrent_acquire_and_releases_on_drop() {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = CuaPaths {
+                config_file: dir.path().join("cua.json"),
+                managed_bin: dir.path().join("bin/cua-driver"),
+                socket_path: dir.path().join("run/cua.sock"),
+            };
+            let lock = acquire_install_lock(&paths, Duration::from_secs(1), None)
+                .await
+                .unwrap();
+            let err = acquire_install_lock(&paths, Duration::from_millis(120), None)
+                .await
+                .err()
+                .expect("second lock must time out while held");
+            assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+            drop(lock);
+            let lock2 = acquire_install_lock(&paths, Duration::from_secs(1), None)
+                .await
+                .unwrap();
+            drop(lock2);
         }
 
         #[tokio::test]

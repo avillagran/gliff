@@ -517,6 +517,8 @@ fn latest_version(agent: &ureq::Agent) -> Result<String> {
         tag_name: String,
         #[serde(default)]
         draft: bool,
+        #[serde(default)]
+        prerelease: bool,
     }
     let releases: Vec<Release> = agent
         .get(RELEASES_API)
@@ -524,16 +526,22 @@ fn latest_version(agent: &ureq::Agent) -> Result<String> {
         .call()
         .and_then(|mut resp| resp.body_mut().read_json())
         .context("listing trycua/cua releases")?;
-    pick_latest(releases.into_iter().map(|r| (r.tag_name, r.draft)))
-        .context("no stable cua-driver-rs release found")
+    pick_latest(
+        releases
+            .into_iter()
+            .map(|r| (r.tag_name, r.draft, r.prerelease)),
+    )
+    .context("no stable cua-driver-rs release found")
 }
 
-/// The first (newest) stable `cua-driver-rs` version among `(tag, draft)`
-/// pairs: drafts and pre-release tags (`-nightly`, `-rc.1`, …) are skipped.
-fn pick_latest(releases: impl IntoIterator<Item = (String, bool)>) -> Option<String> {
-    releases.into_iter().find_map(|(tag, draft)| {
+/// The first (newest) stable `cua-driver-rs` version among `(tag, draft,
+/// prerelease)` tuples: drafts, GitHub prereleases, and pre-release tags
+/// (`-nightly`, `-rc.1`, …) are skipped.
+fn pick_latest(releases: impl IntoIterator<Item = (String, bool, bool)>) -> Option<String> {
+    releases.into_iter().find_map(|(tag, draft, prerelease)| {
         let v = tag.strip_prefix(TAG_PREFIX)?;
         let stable = !draft
+            && !prerelease
             && is_valid_version(v)
             && !v.contains('-')
             && v.split('.')
@@ -1093,20 +1101,24 @@ mod tests {
 
     #[test]
     fn latest_skips_drafts_and_prereleases() {
-        let rel = |tag: &str, draft| (tag.to_owned(), draft);
+        let rel = |tag: &str, draft, prerelease| (tag.to_owned(), draft, prerelease);
         assert_eq!(
             pick_latest([
-                rel("cua-driver-rs-v0.80.0", true),
-                rel("cua-driver-rs-v0.79.0-nightly.3", false),
-                rel("cua-driver-rs-v0.78.0-rc.1", false),
-                rel("cua-agent-v9.0.0", false),
-                rel("cua-driver-rs-v0.77.1", false),
-                rel("cua-driver-rs-v0.77.0", false),
+                rel("cua-driver-rs-v0.80.0", true, false),
+                rel("cua-driver-rs-v0.79.5", false, true),
+                rel("cua-driver-rs-v0.79.0-nightly.3", false, false),
+                rel("cua-driver-rs-v0.78.0-rc.1", false, false),
+                rel("cua-agent-v9.0.0", false, false),
+                rel("cua-driver-rs-v0.77.1", false, false),
+                rel("cua-driver-rs-v0.77.0", false, false),
             ])
             .as_deref(),
             Some("0.77.1")
         );
-        assert_eq!(pick_latest([rel("cua-driver-rs-vnightly", false)]), None);
+        assert_eq!(
+            pick_latest([rel("cua-driver-rs-vnightly", false, false)]),
+            None
+        );
         assert_eq!(pick_latest(Vec::new()), None);
     }
 
