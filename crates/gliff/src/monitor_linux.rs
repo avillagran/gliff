@@ -464,9 +464,14 @@ impl Controller {
     }
 
     fn hide_audio_popover(&self) {
-        if let Some(popover) = self.audio_popover.borrow_mut().take() {
+        let popover = self.audio_popover.borrow_mut().take();
+        if let Some(popover) = popover {
             popover.popdown();
-            popover.unparent();
+            glib::idle_add_local_once(move || {
+                if popover.parent().is_some() {
+                    popover.unparent();
+                }
+            });
         }
     }
 
@@ -604,13 +609,20 @@ impl Controller {
 
         let weak = Rc::downgrade(self);
         popover.connect_closed(move |p| {
-            if let Some(c) = weak.upgrade() {
+            let pop = weak.upgrade().and_then(|c| {
                 let mut slot = c.audio_popover.borrow_mut();
                 if slot.as_ref().is_some_and(|cur| cur == p) {
-                    if let Some(pop) = slot.take() {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(pop) = pop {
+                glib::idle_add_local_once(move || {
+                    if pop.parent().is_some() {
                         pop.unparent();
                     }
-                }
+                });
             }
         });
 
@@ -672,7 +684,8 @@ impl Controller {
 
     /// Stop listening to `name`'s viewer audio, if active.
     pub fn stop_listening(&self, name: &str) {
-        if let Some(stream) = self.listening.borrow_mut().remove(name) {
+        let stream = self.listening.borrow_mut().remove(name);
+        if let Some(stream) = stream {
             stream.sound.borrow_mut().take();
             self.update_control_button();
         }
