@@ -110,11 +110,16 @@ fn resolve_in(
         .into_iter()
         .chain(exe_dir)
         .collect();
-    let configured = cfg
-        .driver_bin
-        .iter()
-        .filter(|p| !privileged_host || is_inside_any(p, &trusted_dirs))
-        .cloned();
+    let configured = cfg.driver_bin.iter().filter_map(|p| {
+        if privileged_host {
+            // Canonicalize and require a direct child of a trusted directory
+            // so an untrusted symlink path can never be swapped after check,
+            // and a nested subdirectory cannot spoof a manifest entry.
+            canonical_direct_child_of_any(p, &trusted_dirs)
+        } else {
+            Some(p.clone())
+        }
+    });
     let bundled = exe_dir.map(|d| d.join(DRIVER_BIN_NAME));
     let managed = Some(paths.managed_bin.clone());
     let (path_var, home) = if privileged_host {
@@ -141,15 +146,25 @@ fn resolve_in(
         .find(|p| p.is_file())
 }
 
-/// Whether `path` resolves (symlinks and `..` included) to a file inside one
-/// of `dirs`. A path that cannot be resolved is not inside anything.
-fn is_inside_any(path: &Path, dirs: &[&Path]) -> bool {
-    let Ok(real) = std::fs::canonicalize(path) else {
+/// Whether `path` resolves (symlinks and `..` included) to a direct child of
+/// one of `dirs`, returning the canonicalized path so callers execute the
+/// exact file that was validated.
+fn canonical_direct_child_of_any(path: &Path, dirs: &[&Path]) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let parent = real.parent()?;
+    let trusted = dirs
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .any(|d| parent == d);
+    trusted.then_some(real)
+}
+
+/// Whether `path` resolves (symlinks and `..` included) to a path inside `dir`.
+fn is_inside_dir(path: &Path, dir: &Path) -> bool {
+    let (Ok(real), Ok(real_dir)) = (std::fs::canonicalize(path), std::fs::canonicalize(dir)) else {
         return false;
     };
-    dirs.iter()
-        .filter_map(|d| std::fs::canonicalize(d).ok())
-        .any(|d| real.starts_with(d))
+    real.starts_with(real_dir)
 }
 
 /// The release asset holding the driver for `os`/`arch` (Rust's
@@ -351,9 +366,10 @@ pub fn verify_managed_driver(paths: &CuaPaths, driver: &Path) -> Result<()> {
     let Some(dir) = paths.managed_bin.parent() else {
         return Ok(());
     };
-    // Lexically or once resolved: a symlink planted in the managed
-    // directory is checked like any other file there.
-    let managed = driver.parent() == Some(dir) || is_inside_any(driver, &[dir]);
+    // Lexically or once resolved: anything under the managed directory (even
+    // via a symlink or nested subdirectory) must be verified against the
+    // manifest, and only a direct child of the managed directory is accepted.
+    let managed = driver.starts_with(dir) || is_inside_dir(driver, dir);
     if !managed {
         return Ok(());
     }
@@ -363,7 +379,22 @@ pub fn verify_managed_driver(paths: &CuaPaths, driver: &Path) -> Result<()> {
             driver.display()
         )
     };
-    let manifest_path = dir.join(DRIVER_MANIFEST_NAME);
+    let real_dir = std::fs::canonicalize(dir)
+        .map_err(|e| refuse(format!("{} cannot be resolved ({e})", dir.display())))?;
+    let real_driver = std::fs::canonicalize(driver)
+        .map_err(|e| refuse(format!("it cannot be resolved ({e})")))?;
+    let driver_name = real_driver
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| refuse("it has no file name".into()))?;
+    if real_driver.parent() != Some(real_dir.as_path()) || real_driver != real_dir.join(driver_name)
+    {
+        return Err(refuse(format!(
+            "it must be a direct file in {}",
+            real_dir.display()
+        )));
+    }
+    let manifest_path = real_dir.join(DRIVER_MANIFEST_NAME);
     let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
         refuse(format!(
             "its integrity manifest {} cannot be read ({e})",
@@ -387,10 +418,6 @@ pub fn verify_managed_driver(paths: &CuaPaths, driver: &Path) -> Result<()> {
         })?;
         entries.push((hex, name));
     }
-    let driver_name = driver
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| refuse("it has no file name".into()))?;
     if !entries.iter().any(|(_, name)| *name == driver_name) {
         return Err(refuse(format!(
             "it is not listed in {}",
@@ -398,7 +425,7 @@ pub fn verify_managed_driver(paths: &CuaPaths, driver: &Path) -> Result<()> {
         )));
     }
     for (hex, name) in entries {
-        let file = dir.join(name);
+        let file = real_dir.join(name);
         if name != driver_name && !file.exists() {
             continue;
         }
@@ -1081,6 +1108,48 @@ mod tests {
         );
         assert_eq!(pick_latest([rel("cua-driver-rs-vnightly", false)]), None);
         assert_eq!(pick_latest(Vec::new()), None);
+    }
+
+    #[test]
+    fn privileged_host_rejects_nested_subdirectory_and_canonicalizes_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let dir = managed_install(&p);
+
+        // A same-basename binary inside a subdirectory of the managed bin dir
+        // must never bypass manifest verification or privileged resolution.
+        let sub_driver = dir.join("sub").join(DRIVER_BIN_NAME);
+        write_atomic(&sub_driver, b"unverified sub binary", true).unwrap();
+        let err = verify_managed_driver(&p, &sub_driver).unwrap_err();
+        assert!(format!("{err:#}").contains("direct file"), "{err:#}");
+
+        let cfg = CuaConfig {
+            driver_bin: Some(sub_driver),
+            ..CuaConfig::default()
+        };
+        // Falls back to the real managed binary, never returning the subdir one.
+        assert_eq!(
+            resolve_in(&cfg, &p, None, None, None, true),
+            Some(p.managed_bin.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let untrusted_dir = tmp.path().join("untrusted");
+            std::fs::create_dir_all(&untrusted_dir).unwrap();
+            let link = untrusted_dir.join(DRIVER_BIN_NAME);
+            symlink(&p.managed_bin, &link).unwrap();
+            let link_cfg = CuaConfig {
+                driver_bin: Some(link.clone()),
+                ..CuaConfig::default()
+            };
+            // Privileged resolution must return the canonical managed path,
+            // never the untrusted symlink path.
+            let resolved = resolve_in(&link_cfg, &p, None, None, None, true).unwrap();
+            assert_eq!(resolved, std::fs::canonicalize(&p.managed_bin).unwrap());
+            assert_ne!(resolved, link);
+        }
     }
 
     #[test]

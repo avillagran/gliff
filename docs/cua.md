@@ -221,7 +221,7 @@ minutes for an install) is cancelled.
 
 `--server-bin` is shell text, as for the remote desktop, so it can carry
 `env KEY=VALUE` assignments and the gliff session flags (`--low-bandwidth`,
-`--full-chroma`, `--headless`, `--stdio`, and `--video`, `--output`,
+`--full-chroma`, `--headless`, and `--video`, `--output`,
 `--capture`, `--instance`, `--bitrate`, `--render-node` with a value) before
 the `--cua-*` flag. gliff-osx and gliff-win accept those and refuse any other
 flag or shell syntax. Quote a path with spaces, such as a Windows one, so
