@@ -34,6 +34,14 @@ impl PermissionMode {
             Self::Unrestricted => "unrestricted",
         }
     }
+
+    /// Human-readable label distinguishing background-first vs full-desktop control.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Background (Standard)",
+            Self::Unrestricted => "Full Control (Unrestricted)",
+        }
+    }
 }
 
 impl fmt::Display for PermissionMode {

@@ -282,7 +282,7 @@ pub fn status_rows(host: &str, status: &CuaStatus) -> Vec<(&'static str, String)
             format!("{state} ({} {})", status.os, status.arch),
         ),
         ("Driver", driver),
-        ("Mode", status.permission_mode.to_string()),
+        ("Mode", status.permission_mode.label().to_owned()),
         ("Agents", agents),
     ]
 }
@@ -461,7 +461,7 @@ mod tests {
                 ("Host", "me@mac".to_owned()),
                 ("Computer use", "Enabled (macos aarch64)".to_owned()),
                 ("Driver", "cua-driver 0.73.7".to_owned()),
-                ("Mode", "standard".to_owned()),
+                ("Mode", "Background (Standard)".to_owned()),
                 ("Agents", "2 active".to_owned()),
             ]
         );
