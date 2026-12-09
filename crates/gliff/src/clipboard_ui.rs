@@ -60,6 +60,27 @@ fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
         || cb.formats().contain_mime_type(REMOTE_OFFER_MARKER)
 }
 
+/// Clear the local clipboard.
+///
+/// On macOS, GTK4 (verified through 4.24.2) segfaults inside
+/// `-[GdkMacosPasteboardItemDataProvider types]` when `set_content(NONE)` is
+/// called because `_gdk_macos_clipboard_claim` passes `NULL` to the pasteboard
+/// data provider and `types` reads uninitialized `n_mime_types` before
+/// dereferencing `NULL`. Passing an empty non-null union provider avoids the
+/// NULL dereference, clears `NSPasteboard` to 0 types, and drops our
+/// `RemoteProvider` so `holds_remote_offer` becomes `false`.
+fn clear_clipboard(cb: &gdk::Clipboard) -> Result<(), glib::BoolError> {
+    #[cfg(target_os = "macos")]
+    {
+        let empty = gdk::ContentProvider::new_union(&[]);
+        cb.set_content(Some(&empty))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cb.set_content(gdk::ContentProvider::NONE)
+    }
+}
+
 type Senders = Rc<dyn Fn() -> Vec<UnboundedSender<ToWorker>>>;
 
 /// Report every change of the local clipboard to the workers. Each change
@@ -337,7 +358,7 @@ pub fn set_remote_offer(
     let mimes = local_mimes_for_offer(&mime_types, !files.is_empty());
     if mimes.is_empty() {
         if holds_remote_offer(&cb) {
-            let _ = cb.set_content(gdk::ContentProvider::NONE);
+            let _ = clear_clipboard(&cb);
         }
         return;
     }
@@ -890,7 +911,7 @@ mod tests {
         // Withdraw our proxy before the checks can fail and end the test, so
         // the compositor has no selection when the next e2e step copies. No
         // worker answers the proxy here, so a paste from it would hang.
-        cb.set_content(gdk::ContentProvider::NONE).unwrap();
+        clear_clipboard(&cb).unwrap();
         let settle = std::time::Instant::now() + Duration::from_millis(200);
         while std::time::Instant::now() < settle {
             context.iteration(false);
