@@ -22,8 +22,8 @@ use gtk4 as gtk;
 
 use crate::cua;
 
-const TOOLTIP: &str = "CUA Agent Control";
-const TOOLTIP_UNAVAILABLE: &str = "CUA Agent Control (for machines reached over ssh)";
+const TOOLTIP: &str = "AI Agent Control (CUA)";
+const TOOLTIP_UNAVAILABLE: &str = "AI Agent Control (for machines reached over ssh)";
 /// The rows of [`cua::status_rows`], in order.
 const ROWS: [&str; 5] = ["Host", "Computer use", "Driver", "Mode", "Agents"];
 /// A popover query gives up on an unreachable host after this many seconds.
@@ -87,7 +87,7 @@ struct Inner {
 impl CuaControl {
     pub fn new() -> Self {
         let title = gtk::Label::builder()
-            .label("Computer use")
+            .label("AI Agent (CUA)")
             .xalign(0.0)
             .css_classes(["heading"])
             .build();
@@ -168,7 +168,7 @@ impl CuaControl {
         content.append(&buttons);
         let popover = gtk::Popover::builder().child(&content).build();
         let button = gtk::MenuButton::builder()
-            .icon_name("computer-symbolic")
+            .child(&ai_agent_button_child())
             .tooltip_text(TOOLTIP_UNAVAILABLE)
             .popover(&popover)
             .sensitive(false)
@@ -226,6 +226,81 @@ impl CuaControl {
             refresh(inner, Refresh::Fresh);
         }
     }
+}
+
+/// Header-bar button content: a theme-colored symbolic robot icon next to an
+/// "AI" label so the computer-use agent control is immediately recognizable.
+fn ai_agent_button_child() -> gtk::Box {
+    let icon = gtk::DrawingArea::builder()
+        .content_width(16)
+        .content_height(16)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_draw_func(|area, cr, width, height| {
+        let color = area.color();
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        cr.scale(f64::from(width) / 16.0, f64::from(height) / 16.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+
+        // Antenna tip + stem.
+        cr.arc(8.0, 2.0, 1.15, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        cr.set_line_width(1.4);
+        cr.move_to(8.0, 3.0);
+        cr.line_to(8.0, 4.8);
+        let _ = cr.stroke();
+
+        // Rounded robot head (2.6, 4.8) -> 10.8 x 9.0, radius 2.5.
+        let (x, y, w, h, r) = (2.6, 4.8, 10.8, 9.0, 2.5);
+        let pi = std::f64::consts::PI;
+        cr.new_sub_path();
+        cr.arc(x + w - r, y + r, r, -pi / 2.0, 0.0);
+        cr.arc(x + w - r, y + h - r, r, 0.0, pi / 2.0);
+        cr.arc(x + r, y + h - r, r, pi / 2.0, pi);
+        cr.arc(x + r, y + r, r, pi, 1.5 * pi);
+        cr.close_path();
+        cr.set_line_width(1.45);
+        let _ = cr.stroke();
+
+        // Side ear nubs.
+        cr.set_line_width(1.4);
+        cr.move_to(1.1, 9.3);
+        cr.line_to(2.4, 9.3);
+        cr.move_to(13.6, 9.3);
+        cr.line_to(14.9, 9.3);
+        let _ = cr.stroke();
+
+        // Robot eyes.
+        cr.arc(6.0, 8.6, 1.15, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        cr.arc(10.0, 8.6, 1.15, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+
+        // Mouth bar.
+        cr.set_line_width(1.25);
+        cr.move_to(6.2, 11.4);
+        cr.line_to(9.8, 11.4);
+        let _ = cr.stroke();
+    });
+
+    let label = gtk::Label::builder()
+        .label("AI")
+        .valign(gtk::Align::Center)
+        .css_classes(["caption-heading"])
+        .build();
+    let row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(5)
+        .build();
+    row.append(&icon);
+    row.append(&label);
+    row
 }
 
 fn connect(inner: &Rc<Inner>) {
