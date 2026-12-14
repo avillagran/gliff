@@ -171,9 +171,10 @@ impl Drop for Display {
 /// machine's name as `$2`. When given a connector in `$3`, require the peer
 /// to support it so a different screen cannot be taken by mistake.
 /// A gliff that knows `--stdio` takes the stream
-/// itself. An older one gets `ssh` on its PATH replaced by a relay: the
-/// stream reaches it as fds 3 and 4, and when the stream ends the relay
-/// closes the window, as `--stdio` does. Its window is made fullscreen
+/// itself. An older one gets `ssh` on its PATH replaced by a relay: `ssh -G`
+/// config probes (gliff >= 0.4.2) exit immediately without touching the
+/// stream, while the session call relays fds 3 and 4 and closes the window
+/// when the stream ends, as `--stdio` does. Its window is made fullscreen
 /// through Hyprland once it maps, with a Lua config or an older one. That gliff
 /// keeps its own list of machines, so it gets a config directory that has
 /// everything but it. It cannot leave a GPU whose decoding fails, as every
@@ -194,6 +195,7 @@ d=$(mktemp -d) || exit 1
 trap "rm -rf $d" EXIT
 cat >"$d/ssh" <<"END" || exit 1
 #!/bin/sh
+for a in "$@"; do case "$a" in --) break;; -G) exit 0;; esac; done
 st() { read -r s </proc/$PPID/stat && set -- ${s##*) } && shift 19 && echo "$1"; } 2>/dev/null
 t=$(st)
 { cat <&3; [ "$(st)" = "$t" ] && kill "$PPID"; } 4>&- 2>/dev/null &
@@ -342,5 +344,63 @@ mod tests {
         assert!(name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'));
+    }
+
+    #[test]
+    fn ssh_relay_ignores_config_probe_and_relays_session() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let (_, rest) = REMOTE_SCRIPT
+            .split_once("cat >\"$d/ssh\" <<\"END\" || exit 1\n")
+            .expect("REMOTE_SCRIPT should define the ssh relay");
+        let (shim, _) = rest
+            .split_once("\nEND\n")
+            .expect("REMOTE_SCRIPT ssh relay should end with END");
+
+        let dir = std::env::temp_dir().join(format!("gliff-ssh-relay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim_path = dir.join("ssh");
+        std::fs::write(&shim_path, format!("{shim}\n")).unwrap();
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let harness = r#"
+exec 3<&0 4>&1
+probe=$( "$1" -G -- example </dev/null 2>&1 ) || exit 11
+[ -z "$probe" ] || exit 12
+probe_opts=$( "$1" -o BatchMode=yes -G -- example </dev/null 2>&1 ) || exit 13
+[ -z "$probe_opts" ] || exit 14
+trap "" TERM
+got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
+[ "$got" = "from-server" ] || exit 15
+"#;
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(harness)
+            .arg("test")
+            .arg(&shim_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"from-server\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            output.status.success(),
+            "harness failed with {:?}: stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"from-client\n");
     }
 }
