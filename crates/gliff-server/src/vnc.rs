@@ -81,19 +81,23 @@ enum Event {
 }
 
 pub async fn run(cfg: session::Config, vnc: Config) -> Result<()> {
+    // Install shutdown handlers before creating the headless output so a
+    // signal during startup still exits cleanly and drops `SessionOutput`.
+    let mut shutdown = Shutdown::install()?;
     let instance = cfg.target.instance().context("find Hyprland instance")?;
     let (width, height, scale) = vnc.mode;
     let (width, height) = session::headless_target(width, height, scale);
     let output = session::setup_output(&instance, &cfg, (width, height, scale))?;
     tracing::info!(output = %output.name, output.width, output.height, output.scale, "VNC output ready");
 
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host(&vnc.listen)
-        .await
-        .with_context(|| format!("resolve {}", vnc.listen))?
-        .collect();
-    let listener = TcpListener::bind(addresses.as_slice())
-        .await
-        .with_context(|| format!("listen on {}", vnc.listen))?;
+    let listener = tokio::select! {
+        biased;
+        _ = shutdown.wait() => {
+            tracing::info!("stopping; giving the screen back");
+            return Ok(());
+        }
+        res = bind_listener(&vnc.listen) => res?,
+    };
 
     let (events, mut event_rx) = unbounded_channel();
     let capturer = start_capture(&cfg, &output, events)?;
@@ -108,6 +112,15 @@ pub async fn run(cfg: session::Config, vnc: Config) -> Result<()> {
         capturer: Some(capturer),
         input: Some(input),
     };
+    let interrupted = tokio::select! {
+        biased;
+        _ = shutdown.wait() => true,
+        _ = std::future::ready(()) => false,
+    };
+    if interrupted {
+        tracing::info!("stopping; giving the screen back");
+        return Ok(());
+    }
     tracing::info!(listen = %vnc.listen, password = vnc.password.is_some(), "serving VNC");
 
     let security = match &vnc.password {
@@ -126,8 +139,6 @@ pub async fn run(cfg: session::Config, vnc: Config) -> Result<()> {
     let (logins, mut login_rx) = unbounded_channel();
     let (messages, mut message_rx) = channel::<Message>(MAX_QUEUED_MESSAGES);
     let handshakes = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let mut terminate = signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut hangup = signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut mode_check = tokio::time::interval(MODE_CHECK);
     mode_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -150,8 +161,8 @@ pub async fn run(cfg: session::Config, vnc: Config) -> Result<()> {
                     login(stream, peer, security, size, name, logins).await;
                 });
             }
-            Some((stream, hello, peer)) = login_rx.recv() => {
-                server.take_client(stream, hello, peer, &messages);
+            Some((stream, hello, peer, announced_size)) = login_rx.recv() => {
+                server.take_client(stream, hello, peer, announced_size, &messages);
             }
             Some((id, msg)) = message_rx.recv() => {
                 if server.client.as_ref().is_some_and(|c| c.id == id) {
@@ -195,9 +206,7 @@ pub async fn run(cfg: session::Config, vnc: Config) -> Result<()> {
             _ = mode_check.tick() => {
                 server.served.output.restore_mode(&instance);
             }
-            _ = tokio::signal::ctrl_c() => break,
-            _ = terminate.recv() => break,
-            _ = hangup.recv() => break,
+            _ = shutdown.wait() => break,
         }
     }
     tracing::info!("stopping; giving the screen back");
@@ -205,11 +214,46 @@ pub async fn run(cfg: session::Config, vnc: Config) -> Result<()> {
     Ok(())
 }
 
+async fn bind_listener(listen: &str) -> Result<TcpListener> {
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host(listen)
+        .await
+        .with_context(|| format!("resolve {listen}"))?
+        .collect();
+    TcpListener::bind(addresses.as_slice())
+        .await
+        .with_context(|| format!("listen on {listen}"))
+}
+
+struct Shutdown {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl Shutdown {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::SignalKind;
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
+}
+
 fn signal(kind: tokio::signal::unix::SignalKind) -> Result<tokio::signal::unix::Signal> {
     Ok(tokio::signal::unix::signal(kind)?)
 }
 
-type Login = (TcpStream, Hello, SocketAddr);
+type Login = (TcpStream, Hello, SocketAddr, (u16, u16));
 
 /// One of the MAX_HANDSHAKES logins in progress, given back when dropped.
 struct LoginSlot(std::rc::Rc<std::cell::Cell<usize>>);
@@ -257,7 +301,7 @@ async fn login(
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(hello)) => {
             tracing::info!(%peer, version = ?hello.version, "VNC client logged in");
-            let _ = logins.send((stream, hello, peer));
+            let _ = logins.send((stream, hello, peer, (width, height)));
         }
         Ok(Err(proto::Error::WrongPassword)) => tracing::warn!(%peer, "wrong VNC password"),
         Ok(Err(e)) => tracing::warn!(%peer, error = %e, "VNC login failed"),
@@ -311,8 +355,9 @@ struct Client {
     tasks: [JoinHandle<()>; 2],
     encoder: Encoder,
     desktop_size: bool,
-    /// The screen changed size since the client was last told.
-    resized: bool,
+    /// The framebuffer size last announced to this client (in `ServerInit`
+    /// or a `DesktopSize` pseudo-rectangle).
+    announced_size: (u16, u16),
     /// The update the client is waiting for.
     pending: Option<Rect>,
     buttons: u8,
@@ -400,6 +445,7 @@ impl Server {
         stream: TcpStream,
         hello: Hello,
         peer: SocketAddr,
+        announced_size: (u16, u16),
         messages: &Sender<Message>,
     ) {
         if self.client.is_some() {
@@ -451,7 +497,7 @@ impl Server {
             tasks: [read, write],
             encoder: Encoder::new(Converter::new(PixelFormat::BGRX), Method::Raw),
             desktop_size: false,
-            resized: false,
+            announced_size,
             pending: None,
             buttons: 0,
             pointer: (0, 0),
@@ -501,7 +547,10 @@ impl Server {
                         screen.invalidate(area);
                     }
                 }
-                client.pending = Some(area);
+                client.pending = Some(match client.pending {
+                    Some(prev) => union_rect(prev, area),
+                    None => area,
+                });
                 self.send_update()?;
             }
             ClientMsg::Key { down, keysym } => {
@@ -516,7 +565,10 @@ impl Server {
                 let (prev, pos) = (client.buttons, client.pointer);
                 client.buttons = buttons;
                 client.pointer = (x, y);
-                if pos != (x, y) {
+                // Always warp to (x, y) before button or wheel input, even if
+                // the viewer's coordinates did not change, in case the host
+                // mouse moved since the last viewer event.
+                if pointer_needs_motion(pos, (x, y), prev, buttons) {
                     let s = f64::from(self.served.scale.max(0.5));
                     self.input().motion(f64::from(x) / s, f64::from(y) / s)?;
                 }
@@ -574,7 +626,6 @@ impl Server {
             .as_ref()
             .is_none_or(|s| s.size() != (image.width, image.height));
         if resized {
-            let first = self.screen.is_none();
             self.screen = Some(Screen::new(image.width, image.height));
             // A headless screen keeps the mode it was made with, for
             // restore_mode to put back after a reload changed it; only an
@@ -591,22 +642,6 @@ impl Server {
                 width: (image.width as f32 / s).round().max(1.0) as u32,
                 height: (image.height as f32 / s).round().max(1.0) as u32,
             });
-            if !first {
-                if let Some(client) = &mut self.client {
-                    if client.desktop_size {
-                        // Told with the next update, which covers it all.
-                        client.resized = true;
-                        client.pending = Some(Rect {
-                            x: 0,
-                            y: 0,
-                            width: image.width as u16,
-                            height: image.height as u16,
-                        });
-                    } else {
-                        self.drop_client("the screen changed size");
-                    }
-                }
-            }
             self.screen
                 .as_mut()
                 .expect("just set")
@@ -630,27 +665,17 @@ impl Server {
         if !client.fresh {
             return Ok(());
         }
-        let (w, h) = screen.size();
-        let resized = std::mem::take(&mut client.resized);
-        if !resized && !screen.has_changes_in(area) {
-            return Ok(());
-        }
         let started = std::time::Instant::now();
-        let rects = screen.take_changes(area);
-        let image = Image {
-            width: w,
-            height: h,
-            pixels: screen.latest(),
+        let Some(out) = build_update(
+            screen,
+            &mut client.encoder,
+            &mut client.announced_size,
+            client.desktop_size,
+            area,
+        )?
+        else {
+            return Ok(());
         };
-        let mut out = Vec::with_capacity(1 << 16);
-        let extra = u16::from(resized);
-        proto::update_header(rects.len() as u16 + extra, &mut out);
-        if resized {
-            proto::desktop_size(w as u16, h as u16, &mut out);
-        }
-        for rect in rects {
-            client.encoder.rect(&image, rect, &mut out);
-        }
         client.pending = None;
         let (bytes, encoded) = (out.len(), started.elapsed());
         client.send(out)?;
@@ -661,6 +686,87 @@ impl Server {
         );
         Ok(())
     }
+}
+
+/// Bounding rectangle covering both `a` and `b`.
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.width == 0 || a.height == 0 {
+        return b;
+    }
+    if b.width == 0 || b.height == 0 {
+        return a;
+    }
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (u32::from(a.x) + u32::from(a.width)).max(u32::from(b.x) + u32::from(b.width));
+    let y1 = (u32::from(a.y) + u32::from(a.height)).max(u32::from(b.y) + u32::from(b.height));
+    Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - u32::from(x0)).min(u32::from(u16::MAX)) as u16,
+        height: (y1 - u32::from(y0)).min(u32::from(u16::MAX)) as u16,
+    }
+}
+
+/// Whether a VNC pointer message should emit a pointer motion event before
+/// any button or wheel action.
+fn pointer_needs_motion(
+    prev_pos: (u16, u16),
+    pos: (u16, u16),
+    prev_buttons: u8,
+    buttons: u8,
+) -> bool {
+    let button_changed = (prev_buttons ^ buttons) & 0x07 != 0;
+    let wheel_step = buttons & !prev_buttons & 0x78 != 0;
+    prev_pos != pos || button_changed || wheel_step
+}
+
+/// Build the next `FramebufferUpdate` for a client, or `None` when nothing in
+/// `area` has changed. Fails if the screen size differs from `announced_size`
+/// and the client does not accept `DesktopSize`.
+fn build_update(
+    screen: &mut Screen,
+    encoder: &mut Encoder,
+    announced_size: &mut (u16, u16),
+    desktop_size: bool,
+    area: Rect,
+) -> Result<Option<Vec<u8>>> {
+    let (w, h) = screen.size();
+    let current = (w as u16, h as u16);
+    if *announced_size != current {
+        if !desktop_size {
+            anyhow::bail!("the screen changed size");
+        }
+        // RFB requires DesktopSize to be the last rectangle in an update;
+        // sending it alone lets the viewer resize its framebuffer before
+        // receiving pixels for the new dimensions.
+        let mut out = Vec::with_capacity(16);
+        proto::update_header(1, &mut out);
+        proto::desktop_size(current.0, current.1, &mut out);
+        *announced_size = current;
+        screen.invalidate(Rect {
+            x: 0,
+            y: 0,
+            width: current.0,
+            height: current.1,
+        });
+        return Ok(Some(out));
+    }
+    if !screen.has_changes_in(area) {
+        return Ok(None);
+    }
+    let rects = screen.take_changes(area);
+    let image = Image {
+        width: w,
+        height: h,
+        pixels: screen.latest(),
+    };
+    let mut out = Vec::with_capacity(1 << 16);
+    proto::update_header(rects.len() as u16, &mut out);
+    for rect in rects {
+        encoder.rect(&image, rect, &mut out);
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -683,5 +789,136 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(count.get(), 0);
+    }
+
+    #[test]
+    fn desktop_size_is_sent_in_its_own_update_before_pixels() {
+        let mut screen = Screen::new(128, 64);
+        let pixels = vec![0x7fu8; 128 * 64 * 4];
+        screen.update(&pixels, None);
+        let mut encoder = Encoder::new(Converter::new(PixelFormat::BGRX), Method::Raw);
+        // Simulate a client that received 64x64 in ServerInit before a resize.
+        let mut announced = (64, 64);
+
+        let resize_msg = build_update(
+            &mut screen,
+            &mut encoder,
+            &mut announced,
+            true,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+        )
+        .unwrap()
+        .expect("expected DesktopSize update");
+
+        // 4-byte FramebufferUpdate header (1 rect) + 12-byte DesktopSize rect, no pixels.
+        assert_eq!(resize_msg.len(), 16);
+        assert_eq!(resize_msg[0], 0);
+        assert_eq!(u16::from_be_bytes([resize_msg[2], resize_msg[3]]), 1);
+        assert_eq!(u16::from_be_bytes([resize_msg[8], resize_msg[9]]), 128);
+        assert_eq!(u16::from_be_bytes([resize_msg[10], resize_msg[11]]), 64);
+        assert_eq!(
+            i32::from_be_bytes([
+                resize_msg[12],
+                resize_msg[13],
+                resize_msg[14],
+                resize_msg[15]
+            ]),
+            number::DESKTOP_SIZE
+        );
+        assert_eq!(announced, (128, 64));
+
+        // Follow-up request for the new size receives the pixel rectangles.
+        let pixel_msg = build_update(
+            &mut screen,
+            &mut encoder,
+            &mut announced,
+            true,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 64,
+            },
+        )
+        .unwrap()
+        .expect("expected pixel update after DesktopSize");
+        assert!(pixel_msg.len() > 16);
+        assert_ne!(
+            i32::from_be_bytes([pixel_msg[12], pixel_msg[13], pixel_msg[14], pixel_msg[15]]),
+            number::DESKTOP_SIZE
+        );
+    }
+
+    #[test]
+    fn resize_without_desktop_size_support_disconnects_client() {
+        let mut screen = Screen::new(128, 64);
+        let pixels = vec![0u8; 128 * 64 * 4];
+        screen.update(&pixels, None);
+        let mut encoder = Encoder::new(Converter::new(PixelFormat::BGRX), Method::Raw);
+        let mut announced = (64, 64);
+
+        let err = build_update(
+            &mut screen,
+            &mut encoder,
+            &mut announced,
+            false,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("changed size"));
+    }
+
+    #[test]
+    fn union_rect_covers_separate_pending_requests() {
+        let a = Rect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        let b = Rect {
+            x: 100,
+            y: 5,
+            width: 20,
+            height: 15,
+        };
+        assert_eq!(
+            union_rect(a, b),
+            Rect {
+                x: 10,
+                y: 5,
+                width: 110,
+                height: 55,
+            }
+        );
+        let empty = Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(union_rect(empty, b), b);
+        assert_eq!(union_rect(a, empty), a);
+    }
+
+    #[test]
+    fn pointer_click_or_wheel_at_same_coordinates_still_sends_motion() {
+        assert!(!pointer_needs_motion((50, 60), (50, 60), 0, 0));
+        assert!(pointer_needs_motion((50, 60), (51, 60), 0, 0));
+        // Button press / release at unchanged coordinates must still warp.
+        assert!(pointer_needs_motion((50, 60), (50, 60), 0, 1));
+        assert!(pointer_needs_motion((50, 60), (50, 60), 1, 0));
+        // Wheel press at unchanged coordinates must still warp.
+        assert!(pointer_needs_motion((50, 60), (50, 60), 0, 8));
     }
 }
