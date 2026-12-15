@@ -497,6 +497,7 @@ impl Worker {
                         self.status,
                         self.input,
                         self.keymap,
+                        self.visible,
                     )
                     .await;
                     if result.is_err() {
