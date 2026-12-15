@@ -692,10 +692,17 @@ impl Session {
                 self.wake_capture();
                 self.want_keyframe = true;
                 // A still screen has no capture pending, so answer with the
-                // kept frame instead of waiting for the screen to change.
-                if self.pending.is_none() && self.has_still_frame() {
-                    self.refines = 0;
-                    self.next_refine_at = Instant::now();
+                // kept frame instead of waiting for the screen to change. If
+                // the CPU encoder was hibernated (releasing its cached I420),
+                // force a fresh full-damage recapture.
+                if self.pending.is_none() {
+                    if self.has_still_frame() {
+                        self.refines = 0;
+                        self.next_refine_at = Instant::now();
+                    } else {
+                        self.capturer().recapture().ok();
+                        self.capture_asked = true;
+                    }
                 }
             }
             ClientMsg::Key { keycode, pressed } => {
@@ -1251,9 +1258,17 @@ impl Session {
                 self.want_keyframe = true;
                 self.encode_us = 0.0;
                 // The kept still frame produces the new config's keyframe at
-                // once, even when nothing changes on screen.
+                // once, even when nothing changes on screen. On the CPU tier
+                // `last_frame` is not pinned and replacing the encoder drops
+                // its cached I420, so force a fresh recapture when nothing is
+                // pending.
                 self.refines = 0;
                 self.next_refine_at = Instant::now();
+                if self.pending.is_none() && !self.has_still_frame() {
+                    self.wake_capture();
+                    self.capturer().recapture().ok();
+                    self.capture_asked = true;
+                }
                 Ok(true)
             }
             Err(e) => {
