@@ -422,7 +422,7 @@ where
                 ActiveStageOutput::GraphicsUpdate(_) => *dirty = true,
                 ActiveStageOutput::PointerBitmap(p) if self.view => {
                     let mut bgra = p.bitmap_data.clone();
-                    for px in bgra.as_chunks_mut::<4>().0 {
+                    for px in bgra.chunks_exact_mut(4) {
                         px.swap(0, 2);
                     }
                     events(Event::Cursor(Cursor {
