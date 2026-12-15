@@ -329,9 +329,12 @@ impl Controller {
 
     /// The machine whose tab is selected without its session shown.
     pub fn chosen(&self) -> Option<String> {
-        let ui = self.ui.upgrade()?;
-        let name = self.chosen.borrow().clone()?;
-        crate::tab_names(&ui).contains(&name).then_some(name)
+        self.chosen.borrow().clone()
+    }
+
+    /// The machine whose screen is currently in use.
+    pub fn running_name(&self) -> Option<String> {
+        self.running.borrow().as_ref().map(|(n, _)| n.clone())
     }
 
     /// `name`'s tab is selected without its session shown.
@@ -342,6 +345,14 @@ impl Controller {
     /// Another machine is shown: its tab is the selected one now.
     pub fn unchoose(&self) {
         self.chosen.borrow_mut().take();
+    }
+
+    /// Drop `name` as the selected tab when the user forgets it.
+    pub fn forget(&self, name: &str) {
+        let mut chosen = self.chosen.borrow_mut();
+        if chosen.as_deref() == Some(name) {
+            chosen.take();
+        }
     }
 
     fn saved(&self, name: &str) -> Option<Settings> {

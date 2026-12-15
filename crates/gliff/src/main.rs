@@ -1159,16 +1159,35 @@ fn find_session(ui: &App, name: &str) -> Option<Rc<Session>> {
 
 /// The tabs, in order: the remembered machines as arranged, then any session
 /// not remembered yet (a first connect still in progress, or a dev
-/// `--connect`).
+/// `--connect`), then a machine whose screen is in use or whose tab was kept
+/// selected for it.
 fn tab_names(ui: &App) -> Vec<String> {
-    let mut names = if ui.cli.stdio || ui.detached_display.is_some() {
+    let saved = if ui.cli.stdio || ui.detached_display.is_some() {
         Vec::new()
     } else {
         Config::load(&ui.config_path).machines
     };
-    for s in ui.sessions.borrow().iter() {
-        if !names.contains(&s.name) {
-            names.push(s.name.clone());
+    let sessions = ui.sessions.borrow();
+    let monitor = ui.monitor.borrow();
+    let lending = monitor.as_ref().and_then(|m| m.running_name());
+    let chosen = monitor.as_ref().and_then(|m| m.chosen());
+    collect_tab_names(
+        saved,
+        sessions.iter().map(|s| s.name.as_str()),
+        lending.as_deref(),
+        chosen.as_deref(),
+    )
+}
+
+fn collect_tab_names<'a>(
+    mut names: Vec<String>,
+    sessions: impl IntoIterator<Item = &'a str>,
+    lending: Option<&'a str>,
+    chosen: Option<&'a str>,
+) -> Vec<String> {
+    for name in sessions.into_iter().chain(lending).chain(chosen) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
         }
     }
     names
@@ -1626,6 +1645,7 @@ fn stop_session(ui: &Rc<App>, name: &str) {
 fn forget_machine(ui: &Rc<App>, name: &str) {
     if let Some(controller) = ui.monitor.borrow().as_ref() {
         controller.cancel_check(name);
+        controller.forget(name);
     }
     update_config(ui, |c| c.forget(name));
     if gliff_foreign::Target::parse(name).is_some() {
@@ -3665,5 +3685,30 @@ mod trackpad_tests {
         let codes: Vec<u32> = (1..=11).map(super::evdev_button).collect();
         assert_eq!(&codes[..3], [0x110, 0x112, 0x111]);
         assert_eq!(&codes[7..], [0x113, 0x114, 0x115, 0x116]);
+    }
+
+    #[test]
+    fn tab_names_keep_unsaved_lending_and_chosen_machines() {
+        let saved = vec!["alice".to_string()];
+        // While lending an unsaved machine whose session was stopped:
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), [], Some("bob"), Some("bob")),
+            vec!["alice", "bob"]
+        );
+        // Switching to another machine clears chosen, but the lending tab stays:
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), None),
+            vec!["alice", "bob"]
+        );
+        // After stopping while bob's tab was selected, chosen keeps it for Settings / Use again:
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), [], None, Some("bob")),
+            vec!["alice", "bob"]
+        );
+        // Already-saved machines are not duplicated:
+        assert_eq!(
+            super::collect_tab_names(saved, ["alice"], Some("alice"), Some("alice")),
+            vec!["alice"]
+        );
     }
 }
