@@ -9,22 +9,22 @@
 # Usage: install.sh [--check | --uninstall]
 set -euo pipefail
 
-RELEASE_TAG="patch-gliff-perf-v1"
+RELEASE_TAG="patch-gliff-perf-v2"
 BASE_URL="https://github.com/avillagran/gliff/releases/download/${RELEASE_TAG}"
 STATE_DIR="/var/lib/omarchy-patches/gliff-perf"
 BINS=(gliff gliff-server gliff-probe)
 
 X86_TAR="gliff-perf-0.5.1-x86_64.tar.gz"
-X86_TAR_SHA="aa765985c2bf2bfef67f6aa5fc9bb319e05dc279353dbeb5aac15be15ed75869"
+X86_TAR_SHA="5da4c14c8aceab59ac6aa7c0195a1a52fcbf2193667d0106d5a9a2f03a4f83e4"
 X86_GLIFF_SHA="858208342721d0e95c05efbb902acf73191a529428e4a2e559478ee3a1f0acb5"
-X86_SERVER_SHA="85d004a621440a81ffca017abc42fe9b3d14395393dd168fe53cb1dc1cdf7836"
+X86_SERVER_SHA="dda37d428d1af5c474dc23e36522a9295a7bec11c46e65ac107bd1b397d8b667"
 X86_PROBE_SHA="0860d57682eadd8850924b85239e558c71818299edabf7b144eb535b4ed7e922"
 
 ARM_TAR="gliff-perf-0.5.1-aarch64.tar.gz"
-ARM_TAR_SHA="84d24428c95fc9de5898325eb40b7ba80748b42213a4aba93ddfd29a1568ea62"
-ARM_GLIFF_SHA="fab8f28e1d3659d81d1a4f360940da135eba28938696b1ba2b3bea1597ce58e9"
-ARM_SERVER_SHA="9dabd033dc545098b5365ff4fc544763a6e0c7a30c11100ba22f5c8b3e0a5443"
-ARM_PROBE_SHA="e0b941a3ece3a8de5294393b7fddb311a76d3073129c7a0a365ff364bfe7225b"
+ARM_TAR_SHA="9993c510761b3f646f9984518abedaf875ee829bcfe75771a0bd0e33b47644e4"
+ARM_GLIFF_SHA="a501a4659c65fc3c40c59070a857d4f72763f49227c23ea9cc63adef9acba23c"
+ARM_SERVER_SHA="06a25000bc5040db2fe018a80ded757aeb6fbf09cf0a4975720009d89628b6f2"
+ARM_PROBE_SHA="4641e6726d62bde9081002f8e0df32dd8ad02a62950eb573380f2d0d0b0d786a"
 
 mode="install"
 case "${1:-}" in
