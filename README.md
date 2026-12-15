@@ -2,6 +2,32 @@
 
 [![CI](https://github.com/omacom/gliff/actions/workflows/ci.yml/badge.svg)](https://github.com/omacom/gliff/actions/workflows/ci.yml)
 
+## Gliff 0.5.1 Perf Patch (`omacom/gliff#208`)
+
+Reversible pre-built binary overlay (`x86_64` and `aarch64`) for [omacom/gliff#208](https://github.com/omacom/gliff/pull/208) ([`patch-gliff-perf-v2`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v2), `cf31e7d`) on top of stock Gliff `0.5.0` / `0.5.1`: Intel Ivy Bridge/Haswell `i965` VBR, Apple Silicon lazy VA-API decode surface export, `gliff-sw` SSE4.1 + zero-copy dirty-band I420 + 30 s idle hibernate, and `gliff-server` idle dedupe + non-blocking stdio.
+
+**Install:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash
+```
+
+**Check status:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash -s -- --check
+```
+
+**Uninstall (restore stock Gliff):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash -s -- --uninstall
+```
+
+See the [`patch/gliff-perf`](https://github.com/avillagran/gliff/tree/patch/gliff-perf) branch for SHA-256 verification and backup details.
+
+---
+
 > **This is [Andrés Villagrán](https://github.com/avillagran)'s fork of
 > [omacom/gliff](https://github.com/omacom/gliff).** Its `main` is gliff's
 > `main` plus the pull requests below, which are open on gliff and not part
