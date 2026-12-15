@@ -159,7 +159,10 @@ async fn logs_in_encrypted_and_drives_the_screen() -> anyhow::Result<()> {
                 modifiers: vec![],
             })
         );
-        assert!(matches!(&got[5], Union::KeyEvent(k) if !k.down));
+        assert!(matches!(
+            &got[5],
+            Union::KeyEvent(k) if !k.down && k.modifiers == [proto::CONTROL_KEY_NUM_LOCK]
+        ));
         s.send(&msg(Union::Misc(proto::Misc {
             union: Some(proto::misc::Union::CloseReason("bye".into())),
         })))
@@ -173,9 +176,9 @@ async fn logs_in_encrypted_and_drives_the_screen() -> anyhow::Result<()> {
             button: 0x110,
             pressed: true,
         },
-        ClientMsg::KeyboardLocks {
-            layout: 0,
-            locked: vec!["Lock".into()],
+        ClientMsg::Locks {
+            caps: true,
+            num: false,
         },
         ClientMsg::Key {
             keycode: 97,
@@ -186,6 +189,10 @@ async fn logs_in_encrypted_and_drives_the_screen() -> anyhow::Result<()> {
             value: 15.0,
             discrete: Some(1),
             stop: false,
+        },
+        ClientMsg::KeyboardLocks {
+            layout: 0,
+            locked: vec!["Mod2".into()],
         },
         ClientMsg::Key {
             keycode: 97,
