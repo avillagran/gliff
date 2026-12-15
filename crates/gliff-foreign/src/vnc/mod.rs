@@ -650,6 +650,7 @@ impl Input {
                 match keycode {
                     42 => self.shift[0] = pressed,
                     54 => self.shift[1] = pressed,
+                    58 if pressed && !self.held.contains_key(&58) => self.caps = !self.caps,
                     _ => {}
                 }
                 let sym = if pressed {
@@ -686,6 +687,10 @@ impl Input {
                 self.caps = locked.iter().any(|l| l == "Lock");
                 Vec::new()
             }
+            ClientMsg::Locks { caps, .. } => {
+                self.caps = caps;
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -720,6 +725,18 @@ pub(crate) async fn run(
     session(s, target, init, purpose, input, events).await
 }
 
+async fn write_frame<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    bytes: &[u8],
+    target: &Target,
+) -> Result<(), Error> {
+    let io = io_error(target);
+    tokio::time::timeout(crate::WRITE_TIMEOUT, w.write_all(bytes))
+        .await
+        .map_err(|_| Error::other(format!("{}: timed out writing to the server", target.host)))?
+        .map_err(&io)
+}
+
 async fn session(
     s: Boxed,
     target: &Target,
@@ -728,18 +745,21 @@ async fn session(
     input: &mut UnboundedReceiver<ClientMsg>,
     events: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
-    let io = io_error(target);
     let view = matches!(purpose, Purpose::View { .. });
     let (r, mut w) = tokio::io::split(s);
     let mut size = (init.width, init.height);
-    w.write_all(&set_pixel_format()).await.map_err(&io)?;
-    w.write_all(&set_encodings(view)).await.map_err(&io)?;
-    // Driving from the edge needs no picture: one pixel, once, tells
-    // whether the server takes key positions.
+    let mut input = crate::InputQueue::new(input);
     let (rw, rh) = if view { size } else { (1, 1) };
-    w.write_all(&update_request(false, rw, rh))
-        .await
-        .map_err(&io)?;
+    let setup = async {
+        write_frame(&mut w, &set_pixel_format(), target).await?;
+        write_frame(&mut w, &set_encodings(view), target).await?;
+        // Driving from the edge needs no picture: one pixel, once, tells
+        // whether the server takes key positions.
+        write_frame(&mut w, &update_request(false, rw, rh), target).await
+    };
+    if input.run_or_stop(setup).await?.is_none() {
+        return Ok(());
+    }
     events(Event::Connected {
         width: size.0,
         height: size.1,
@@ -760,12 +780,22 @@ async fn session(
     // takes key positions, so every key goes the same way.
     let mut waiting: Option<Vec<ClientMsg>> = Some(Vec::new());
     loop {
-        tokio::select! {
-            ended = &mut reader => {
+        enum Step {
+            Reader(Result<(), Error>),
+            Update(Option<Update>),
+            Local(Option<ClientMsg>),
+        }
+        let step = tokio::select! {
+            ended = &mut reader => Step::Reader(ended),
+            u = rx.recv() => Step::Update(u),
+            m = input.recv() => Step::Local(m),
+        };
+        match step {
+            Step::Reader(ended) => {
                 ended?;
                 return Err(Error::other(format!("{} ended the session", target.host)));
             }
-            Some(u) = rx.recv() => match u {
+            Step::Update(Some(u)) => match u {
                 Update::Resized(width, height) => {
                     size = (width, height);
                     resized = true;
@@ -778,35 +808,60 @@ async fn session(
                     keys.qemu_keys = true;
                 }
                 Update::Done(frame) => {
-                    for m in waiting.take().unwrap_or_default() {
-                        for bytes in keys.translate(m, size) {
-                            w.write_all(&bytes).await.map_err(&io)?;
+                    let queued: Vec<Vec<u8>> = waiting
+                        .take()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .flat_map(|m| keys.translate(m, size))
+                        .collect();
+                    let flush = async {
+                        for bytes in &queued {
+                            write_frame(&mut w, bytes, target).await?;
                         }
+                        Ok::<(), Error>(())
+                    };
+                    if input.run_or_stop(flush).await?.is_none() {
+                        return Ok(());
                     }
                     if let Some((width, height, bgrx)) = frame {
-                        events(Event::Frame { width, height, bgrx });
+                        events(Event::Frame {
+                            width,
+                            height,
+                            bgrx,
+                        });
                     }
                     if view {
-                        w.write_all(&update_request(!resized, size.0, size.1))
-                            .await
-                            .map_err(&io)?;
+                        let req = update_request(!resized, size.0, size.1);
+                        if input
+                            .run_or_stop(write_frame(&mut w, &req, target))
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
                         resized = false;
                     }
                 }
             },
-            m = input.recv() => match m {
-                Some(m) if waiting.is_some() => {
-                    if let Some(w) = waiting.as_mut() {
-                        w.push(m);
-                    }
+            Step::Update(None) => {}
+            Step::Local(Some(m)) if waiting.is_some() => {
+                if let Some(w) = waiting.as_mut() {
+                    w.push(m);
                 }
-                Some(m) => {
-                    for bytes in keys.translate(m, size) {
-                        w.write_all(&bytes).await.map_err(&io)?;
+            }
+            Step::Local(Some(m)) => {
+                let encoded = keys.translate(m, size);
+                let send = async {
+                    for bytes in &encoded {
+                        write_frame(&mut w, bytes, target).await?;
                     }
+                    Ok::<(), Error>(())
+                };
+                if input.run_or_stop(send).await?.is_none() {
+                    return Ok(());
                 }
-                None => return Ok(()),
-            },
+            }
+            Step::Local(None) => return Ok(()),
         }
     }
 }

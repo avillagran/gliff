@@ -309,6 +309,50 @@ fn a_key_goes_up_as_the_keysym_it_went_down_as() {
     assert_eq!(key(&mut i, 30, false), [vec![4, 0, 0, 0, 0, 0, 0, b'A']]);
 }
 
+#[test]
+fn caps_lock_tracks_locks_message_and_key_toggle() {
+    let mut i = Input::default();
+    let size = (100, 50);
+    let key =
+        |i: &mut Input, keycode, pressed| i.translate(ClientMsg::Key { keycode, pressed }, size);
+
+    // Tab focus sends ClientMsg::Locks with Caps Lock on.
+    assert!(i
+        .translate(
+            ClientMsg::Locks {
+                caps: true,
+                num: false,
+            },
+            size,
+        )
+        .is_empty());
+    assert_eq!(key(&mut i, 30, true), [vec![4, 1, 0, 0, 0, 0, 0, b'A']]);
+    assert_eq!(key(&mut i, 30, false), [vec![4, 0, 0, 0, 0, 0, 0, b'A']]);
+
+    // Pressing Caps Lock toggles it off; key repeat while held does not toggle twice.
+    key(&mut i, 58, true);
+    key(&mut i, 58, true);
+    key(&mut i, 58, false);
+    assert_eq!(key(&mut i, 30, true), [vec![4, 1, 0, 0, 0, 0, 0, b'a']]);
+    assert_eq!(key(&mut i, 30, false), [vec![4, 0, 0, 0, 0, 0, 0, b'a']]);
+
+    // Pressing Caps Lock again toggles it back on.
+    key(&mut i, 58, true);
+    key(&mut i, 58, false);
+    assert_eq!(key(&mut i, 30, true), [vec![4, 1, 0, 0, 0, 0, 0, b'A']]);
+    assert_eq!(key(&mut i, 30, false), [vec![4, 0, 0, 0, 0, 0, 0, b'A']]);
+
+    // Authoritative Locks message resets it back off.
+    i.translate(
+        ClientMsg::Locks {
+            caps: false,
+            num: false,
+        },
+        size,
+    );
+    assert_eq!(key(&mut i, 30, true), [vec![4, 1, 0, 0, 0, 0, 0, b'a']]);
+}
+
 #[tokio::test]
 async fn a_saved_certificate_is_not_given_up_for_a_login_without_it() {
     let (client, mut server) = tokio::io::duplex(1 << 16);
