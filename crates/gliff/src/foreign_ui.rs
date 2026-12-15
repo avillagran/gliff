@@ -110,6 +110,10 @@ async fn ask(
                  connections: the screen, keys and enabled audio cross the network as they are, so use \
                  it on your own network or through a VPN. The password itself is not sent."
             ),
+            Kind::Vnc => format!(
+                "The VNC password set on {name}. Leave User empty unless its server asks \
+                 for one, as wayvnc does."
+            ),
         },
     };
     let dialog = adw::AlertDialog::new(Some(&format!("{} login", kind.label())), Some(&body));
@@ -189,6 +193,10 @@ pub async fn confirm_switch(window: &impl IsA<gtk::Widget>, name: &str, kind: Ki
             "{name} does not answer over ssh, but it runs RustDesk with direct IP access. \
              gliff can show it and control it through RustDesk instead, with its \
              permanent password. RustDesk does not encrypt direct IP connections."
+        ),
+        Kind::Vnc => format!(
+            "{name} does not answer over ssh, but it runs a VNC server. gliff can show it \
+             and control it through VNC instead, with its VNC password."
         ),
     };
     let dialog = adw::AlertDialog::new(Some(&format!("Use {}?", kind.label())), Some(&body));
