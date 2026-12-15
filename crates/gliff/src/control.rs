@@ -1178,6 +1178,7 @@ mod tests {
     fn offer(mime: &[&str]) -> ClipboardMsg {
         ClipboardMsg::Offer {
             serial: 1,
+            seen_server: None,
             mime_types: mime.iter().map(|m| m.to_string()).collect(),
             files: Vec::new(),
         }
