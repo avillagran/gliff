@@ -46,6 +46,11 @@ pub(crate) struct InputQueue<'a> {
     closed: bool,
 }
 
+enum QueueStop {
+    Closed,
+    Overflow,
+}
+
 impl<'a> InputQueue<'a> {
     pub(crate) fn new(rx: &'a mut UnboundedReceiver<ClientMsg>) -> Self {
         Self {
@@ -71,38 +76,58 @@ impl<'a> InputQueue<'a> {
         }
     }
 
-    async fn wait_closed(&mut self) {
+    fn buffer(&mut self, msg: ClientMsg) -> bool {
+        if matches!(msg, ClientMsg::PointerMotion { .. })
+            && matches!(self.buffered.back(), Some(ClientMsg::PointerMotion { .. }))
+        {
+            if let Some(back) = self.buffered.back_mut() {
+                *back = msg;
+            }
+            return true;
+        }
+        if self.buffered.len() == MAX_BUFFERED_INPUT {
+            return false;
+        }
+        self.buffered.push_back(msg);
+        true
+    }
+
+    async fn wait_stop(&mut self) -> QueueStop {
         if self.closed {
-            return;
+            return QueueStop::Closed;
         }
         loop {
             match self.rx.recv().await {
                 Some(msg) => {
-                    if self.buffered.len() == MAX_BUFFERED_INPUT {
-                        self.buffered.pop_front();
+                    if !self.buffer(msg) {
+                        return QueueStop::Overflow;
                     }
-                    self.buffered.push_back(msg);
                 }
                 None => {
                     self.closed = true;
-                    return;
+                    return QueueStop::Closed;
                 }
             }
         }
     }
 
-    /// Run `fut` unless the input channel closes first, returning `Ok(None)`
-    /// when the session was stopped.
-    pub(crate) async fn run_or_stop<T, E>(
+    /// Run `fut` unless the input channel closes first (returning `Ok(None)`)
+    /// or non-coalescable input overflows the buffer while waiting.
+    pub(crate) async fn run_or_stop<T>(
         &mut self,
-        fut: impl Future<Output = Result<T, E>>,
-    ) -> Result<Option<T>, E> {
+        fut: impl Future<Output = Result<T, Error>>,
+    ) -> Result<Option<T>, Error> {
         if self.closed {
             return Ok(None);
         }
         tokio::select! {
             biased;
-            () = self.wait_closed() => Ok(None),
+            stop = self.wait_stop() => match stop {
+                QueueStop::Closed => Ok(None),
+                QueueStop::Overflow => {
+                    Err(Error::other("input queue overflowed while waiting to write"))
+                }
+            },
             res = fut => res.map(Some),
         }
     }
@@ -701,9 +726,9 @@ mod tests {
             tokio::task::yield_now().await;
             drop(tx);
         });
-        let result: Result<Option<()>, ()> = queue.run_or_stop(std::future::pending()).await;
+        let result: Result<Option<()>, Error> = queue.run_or_stop(std::future::pending()).await;
         stopper.await.unwrap();
-        assert_eq!(result, Ok(None));
+        assert!(matches!(result, Ok(None)));
     }
 
     #[tokio::test]
@@ -720,8 +745,8 @@ mod tests {
         })
         .unwrap();
         let mut queue = InputQueue::new(&mut rx);
-        let ran: Result<Option<u32>, ()> = queue.run_or_stop(async { Ok(42) }).await;
-        assert_eq!(ran, Ok(Some(42)));
+        let ran: Result<Option<u32>, Error> = queue.run_or_stop(async { Ok(42) }).await;
+        assert!(matches!(ran, Ok(Some(42))));
         assert!(matches!(
             queue.recv().await,
             Some(ClientMsg::Locks {
@@ -738,5 +763,63 @@ mod tests {
         ));
         drop(tx);
         assert!(queue.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn input_queue_coalesces_pointer_motion_without_dropping_releases() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ClientMsg::Key {
+            keycode: 30,
+            pressed: false,
+        })
+        .unwrap();
+        for i in 0..(MAX_BUFFERED_INPUT + 50) {
+            tx.send(ClientMsg::PointerMotion {
+                x: i as f64,
+                y: 10.0,
+            })
+            .unwrap();
+        }
+        let mut queue = InputQueue::new(&mut rx);
+        let ran: Result<Option<()>, Error> = queue
+            .run_or_stop(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+            .await;
+        assert!(matches!(ran, Ok(Some(()))));
+        assert!(matches!(
+            queue.recv().await,
+            Some(ClientMsg::Key {
+                keycode: 30,
+                pressed: false
+            })
+        ));
+        assert!(matches!(
+            queue.recv().await,
+            Some(ClientMsg::PointerMotion { x, y }) if x == (MAX_BUFFERED_INPUT + 49) as f64 && y == 10.0
+        ));
+        drop(tx);
+        assert!(queue.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn input_queue_errors_on_non_motion_overflow() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..=MAX_BUFFERED_INPUT {
+            tx.send(ClientMsg::Key {
+                keycode: (i % 60) as u32,
+                pressed: i % 2 == 0,
+            })
+            .unwrap();
+        }
+        let mut queue = InputQueue::new(&mut rx);
+        let err = queue
+            .run_or_stop::<()>(std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overflowed"));
     }
 }
