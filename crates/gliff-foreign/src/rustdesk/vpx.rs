@@ -299,7 +299,7 @@ impl Planes<'_> {
             let y = &self.y[row * self.strides[0]..];
             let u = &self.u[(row >> sy) * self.strides[1]..];
             let v = &self.v[(row >> sy) * self.strides[2]..];
-            for (col, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for (col, px) in line.chunks_exact_mut(4).enumerate() {
                 px.copy_from_slice(&m.pixel(y[col], u[col >> sx], v[col >> sx]));
             }
         }
