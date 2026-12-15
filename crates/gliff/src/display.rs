@@ -12,7 +12,8 @@
 //!
 //! Stopping kills only ssh. The other window then sees its stream end and
 //! closes, and the server sees stdin end and removes its output, so no
-//! signal can skip that cleanup, not even this process exiting.
+//! signal can skip that cleanup, not even this process exiting or crashing
+//! (`ssh` dies with this process via `PR_SET_PDEATHSIG`).
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
@@ -65,7 +66,8 @@ impl Display {
             .spawn()?;
         let to_server = server.stdin.take().expect("piped stdin");
         let from_server = server.stdout.take().expect("piped stdout");
-        let ssh = Command::new("ssh")
+        let mut ssh_cmd = Command::new("ssh");
+        ssh_cmd
             .args(["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"])
             .arg("--")
             .arg(&target.host)
@@ -77,8 +79,9 @@ impl Display {
             .arg(this_machine())
             .stdin(Stdio::from(from_server))
             .stdout(Stdio::from(to_server))
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        kill_with_parent(&mut ssh_cmd);
+        let ssh = ssh_cmd.spawn();
         let mut ssh = match ssh {
             Ok(ssh) => ssh,
             Err(e) => {
@@ -236,6 +239,27 @@ fn this_machine() -> String {
 /// How many of the last stderr lines are kept to explain a failure.
 const STDERR_LINES: usize = 16;
 
+/// Ask the kernel to kill `cmd` if the spawning thread exits, so a crash of
+/// this process closes `gliff-server`'s stdin and lets it remove its output.
+fn kill_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = rustix::process::getpid();
+    // SAFETY: runs in the forked child before exec and calls only
+    // async-signal-safe syscalls (`prctl(PR_SET_PDEATHSIG)` and `getppid`)
+    // without allocating or taking locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+                .map_err(std::io::Error::from)?;
+            if rustix::process::getppid() != Some(parent) {
+                return Err(std::io::Error::from(rustix::io::Errno::SRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The gliff-server next to this gliff, so a build runs its own server, or
 /// the one on PATH.
 fn local_server() -> PathBuf {
@@ -382,5 +406,43 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"from-client\n");
+    }
+
+    #[test]
+    fn child_dies_when_spawning_thread_exits() {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::mpsc;
+
+        let (child_tx, child_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let spawner = std::thread::spawn(move || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf ready; exec cat"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            kill_with_parent(&mut cmd);
+            let child = cmd.spawn().expect("spawn test child");
+            child_tx.send(child).unwrap();
+            let _ = release_rx.recv();
+        });
+
+        let mut child = child_rx.recv().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready = [0u8; 5];
+        stdout.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+
+        // Keep child's stdin open so EOF cannot be what ends `cat`.
+        let _keep_stdin_open = child.stdin.take().unwrap();
+        drop(release_tx);
+        spawner.join().unwrap();
+
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
     }
 }
