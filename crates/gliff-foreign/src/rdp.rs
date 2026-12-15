@@ -365,15 +365,28 @@ where
         input: &mut UnboundedReceiver<ClientMsg>,
         events: &mut dyn FnMut(Event),
     ) -> Result<(), Error> {
+        let mut input = crate::InputQueue::new(input);
         let mut tick = tokio::time::interval(FRAME_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = false;
         // Some servers draw only what changes (weston): ask for the whole
         // screen, so the window does not stay black until something moves.
-        self.redraw().await?;
+        if input.run_or_stop(self.redraw()).await?.is_none() {
+            return Ok(());
+        }
         loop {
-            tokio::select! {
-                pdu = self.framed.read_pdu() => {
+            enum Step {
+                Pdu(Result<(ironrdp_pdu::Action, bytes::BytesMut), std::io::Error>),
+                Local(Option<ClientMsg>),
+                Tick,
+            }
+            let step = tokio::select! {
+                pdu = self.framed.read_pdu() => Step::Pdu(pdu),
+                msg = input.recv() => Step::Local(msg),
+                _ = tick.tick(), if dirty && self.view => Step::Tick,
+            };
+            match step {
+                Step::Pdu(pdu) => {
                     let (action, payload) =
                         pdu.map_err(|e| Error::other(format!("read from the server: {e}")))?;
                     let received_at = self.framed.last_read_at();
@@ -381,27 +394,35 @@ where
                         .stage
                         .process(&mut self.image, action, &payload, received_at)
                         .map_err(|e| Error::other(format!("{e}")))?;
-                    if !self.act(outputs, &mut dirty, events).await? {
-                        return Ok(());
+                    match input
+                        .run_or_stop(self.act(outputs, &mut dirty, events))
+                        .await?
+                    {
+                        Some(true) => {}
+                        Some(false) | None => return Ok(()),
                     }
                 }
-                msg = input.recv() => {
-                    let Some(msg) = msg else {
-                        self.shut_down().await;
-                        return Ok(());
-                    };
+                Step::Local(Some(msg)) => {
                     let events_out = self.translate(msg);
                     if !events_out.is_empty() {
                         let outputs = self
                             .stage
                             .process_fastpath_input(&mut self.image, &events_out)
                             .map_err(|e| Error::other(format!("{e}")))?;
-                        if !self.act(outputs, &mut dirty, events).await? {
-                            return Ok(());
+                        match input
+                            .run_or_stop(self.act(outputs, &mut dirty, events))
+                            .await?
+                        {
+                            Some(true) => {}
+                            Some(false) | None => return Ok(()),
                         }
                     }
                 }
-                _ = tick.tick(), if dirty && self.view => {
+                Step::Local(None) => {
+                    self.shut_down().await;
+                    return Ok(());
+                }
+                Step::Tick => {
                     dirty = false;
                     events(self.frame());
                 }
@@ -465,9 +486,13 @@ where
     }
 
     async fn write(&mut self, frame: &[u8]) -> Result<(), Error> {
-        self.framed
-            .write_all(frame)
+        self.write_with_timeout(frame, crate::WRITE_TIMEOUT).await
+    }
+
+    async fn write_with_timeout(&mut self, frame: &[u8], limit: Duration) -> Result<(), Error> {
+        tokio::time::timeout(limit, self.framed.write_all(frame))
             .await
+            .map_err(|_| Error::other("timed out writing to the server"))?
             .map_err(|e| Error::other(format!("write to the server: {e}")))
     }
 
@@ -529,10 +554,13 @@ where
     }
 
     async fn shut_down(&mut self) {
+        const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
         if let Ok(outputs) = self.stage.graceful_shutdown() {
             for out in outputs {
                 if let ActiveStageOutput::ResponseFrame(frame) = out {
-                    let _ = self.write(&frame).await;
+                    let _ = self
+                        .write_with_timeout(&frame, SHUTDOWN_WRITE_TIMEOUT)
+                        .await;
                 }
             }
         }
@@ -604,9 +632,8 @@ where
                     })]
                 }
             }
-            ClientMsg::KeyboardLocks { locked, .. } => {
-                let has = |name: &str| locked.iter().any(|l| l == name);
-                return vec![synchronize_event(false, has("Mod2"), has("Lock"), false)];
+            ClientMsg::KeyboardLocks { .. } | ClientMsg::Locks { .. } => {
+                return lock_sync_event(&msg).into_iter().collect();
             }
             _ => Vec::new(),
         };
@@ -614,6 +641,17 @@ where
             return Vec::new();
         }
         self.input_db.apply(ops).into_vec()
+    }
+}
+
+fn lock_sync_event(msg: &ClientMsg) -> Option<FastPathInputEvent> {
+    match msg {
+        ClientMsg::KeyboardLocks { locked, .. } => {
+            let has = |name: &str| locked.iter().any(|l| l == name);
+            Some(synchronize_event(false, has("Mod2"), has("Lock"), false))
+        }
+        ClientMsg::Locks { caps, num } => Some(synchronize_event(false, *num, *caps, false)),
+        _ => None,
     }
 }
 
@@ -678,5 +716,25 @@ mod tests {
         assert_eq!(to_u16(-5.0, 100), 0);
         assert_eq!(to_u16(150.0, 100), 99);
         assert_eq!(to_u16(10.4, 100), 10);
+    }
+
+    #[test]
+    fn locks_and_keyboard_locks_produce_matching_sync_events() {
+        let from_window = lock_sync_event(&ClientMsg::Locks {
+            caps: true,
+            num: true,
+        });
+        let from_edge = lock_sync_event(&ClientMsg::KeyboardLocks {
+            layout: 0,
+            locked: vec!["Lock".into(), "Mod2".into()],
+        });
+        assert_eq!(from_window, from_edge);
+        assert_eq!(
+            lock_sync_event(&ClientMsg::Locks {
+                caps: true,
+                num: false,
+            }),
+            Some(synchronize_event(false, false, true, false))
+        );
     }
 }

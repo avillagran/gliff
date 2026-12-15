@@ -6,7 +6,9 @@
 //! positions in the other machine's pixels, evdev buttons and Wayland scroll
 //! units. Each protocol module turns those into its own events.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::time::Duration;
 
 use gliff_proto::ClientMsg;
@@ -29,6 +31,82 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// firewall that drops packets fails the tab instead of leaving it
 /// connecting forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a single write to a foreign server may stay blocked before the
+/// peer counts as stalled.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Input messages buffered while an outbound write is in flight.
+const MAX_BUFFERED_INPUT: usize = 256;
+
+/// Wraps the session's `input` receiver so an in-flight write can be cancelled
+/// immediately if the caller drops the sender (e.g., closes the tab), while
+/// preserving queued input up to a fixed bound.
+pub(crate) struct InputQueue<'a> {
+    rx: &'a mut UnboundedReceiver<ClientMsg>,
+    buffered: VecDeque<ClientMsg>,
+    closed: bool,
+}
+
+impl<'a> InputQueue<'a> {
+    pub(crate) fn new(rx: &'a mut UnboundedReceiver<ClientMsg>) -> Self {
+        Self {
+            rx,
+            buffered: VecDeque::new(),
+            closed: false,
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<ClientMsg> {
+        if let Some(msg) = self.buffered.pop_front() {
+            return Some(msg);
+        }
+        if self.closed {
+            return None;
+        }
+        match self.rx.recv().await {
+            Some(msg) => Some(msg),
+            None => {
+                self.closed = true;
+                None
+            }
+        }
+    }
+
+    async fn wait_closed(&mut self) {
+        if self.closed {
+            return;
+        }
+        loop {
+            match self.rx.recv().await {
+                Some(msg) => {
+                    if self.buffered.len() == MAX_BUFFERED_INPUT {
+                        self.buffered.pop_front();
+                    }
+                    self.buffered.push_back(msg);
+                }
+                None => {
+                    self.closed = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Run `fut` unless the input channel closes first, returning `Ok(None)`
+    /// when the session was stopped.
+    pub(crate) async fn run_or_stop<T, E>(
+        &mut self,
+        fut: impl Future<Output = Result<T, E>>,
+    ) -> Result<Option<T>, E> {
+        if self.closed {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = self.wait_closed() => Ok(None),
+            res = fut => res.map(Some),
+        }
+    }
+}
 
 /// What a foreign machine runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -528,5 +606,57 @@ mod tests {
             password: "hunter2".into(),
         };
         assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn input_queue_cancels_blocked_write_when_sender_drops() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ClientMsg::Locks {
+            caps: true,
+            num: false,
+        })
+        .unwrap();
+        let mut queue = InputQueue::new(&mut rx);
+        let stopper = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            drop(tx);
+        });
+        let result: Result<Option<()>, ()> = queue.run_or_stop(std::future::pending()).await;
+        stopper.await.unwrap();
+        assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn input_queue_preserves_buffered_messages_in_order() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ClientMsg::Locks {
+            caps: true,
+            num: false,
+        })
+        .unwrap();
+        tx.send(ClientMsg::Locks {
+            caps: false,
+            num: true,
+        })
+        .unwrap();
+        let mut queue = InputQueue::new(&mut rx);
+        let ran: Result<Option<u32>, ()> = queue.run_or_stop(async { Ok(42) }).await;
+        assert_eq!(ran, Ok(Some(42)));
+        assert!(matches!(
+            queue.recv().await,
+            Some(ClientMsg::Locks {
+                caps: true,
+                num: false
+            })
+        ));
+        assert!(matches!(
+            queue.recv().await,
+            Some(ClientMsg::Locks {
+                caps: false,
+                num: true
+            })
+        ));
+        drop(tx);
+        assert!(queue.recv().await.is_none());
     }
 }

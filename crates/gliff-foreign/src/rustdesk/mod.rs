@@ -383,13 +383,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             height: self.screen.height,
             video: "RustDesk".into(),
         });
+        let mut input = crate::InputQueue::new(input);
         loop {
-            tokio::select! {
-                m = self.s.recv() => self.on_message(m?, events).await?,
-                m = input.recv() => match m {
-                    Some(m) => self.on_input(m).await?,
-                    None => return Ok(()),
-                },
+            enum Step {
+                Remote(anyhow::Result<Message>),
+                Local(Option<ClientMsg>),
+            }
+            let step = tokio::select! {
+                m = self.s.recv() => Step::Remote(m),
+                m = input.recv() => Step::Local(m),
+            };
+            match step {
+                Step::Remote(m) => {
+                    if input
+                        .run_or_stop(self.on_message(m?, events))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+                Step::Local(Some(m)) => {
+                    if input.run_or_stop(self.on_input(m)).await?.is_none() {
+                        return Ok(());
+                    }
+                }
+                Step::Local(None) => return Ok(()),
             }
         }
     }
@@ -529,17 +548,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
             }
             ClientMsg::KeyboardLocks { locked, .. } => {
-                self.locks.clear();
-                if locked.iter().any(|l| l == "Lock") {
-                    self.locks.push(proto::CONTROL_KEY_CAPS_LOCK);
-                }
-                if locked.iter().any(|l| l == "Mod2") {
-                    self.locks.push(proto::CONTROL_KEY_NUM_LOCK);
-                }
+                self.set_locks(
+                    locked.iter().any(|l| l == "Lock"),
+                    locked.iter().any(|l| l == "Mod2"),
+                );
+            }
+            ClientMsg::Locks { caps, num } => {
+                self.set_locks(caps, num);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn set_locks(&mut self, caps: bool, num: bool) {
+        self.locks.clear();
+        if caps {
+            self.locks.push(proto::CONTROL_KEY_CAPS_LOCK);
+        }
+        if num {
+            self.locks.push(proto::CONTROL_KEY_NUM_LOCK);
+        }
     }
 }
 

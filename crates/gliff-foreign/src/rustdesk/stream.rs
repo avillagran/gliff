@@ -12,6 +12,7 @@ use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use super::proto::Message;
+use crate::WRITE_TIMEOUT;
 
 /// The largest frame taken, against a peer that claims a huge one.
 pub const MAX_FRAME: usize = 64 << 20;
@@ -132,6 +133,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Stream<S> {
     }
 
     pub async fn send(&mut self, msg: &Message) -> anyhow::Result<()> {
+        self.send_with_timeout(msg, WRITE_TIMEOUT).await
+    }
+
+    async fn send_with_timeout(
+        &mut self,
+        msg: &Message,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<()> {
         let plain = msg.encode_to_vec();
         let body = match self.cipher.as_mut() {
             Some(c) => c.seal(&plain),
@@ -139,7 +148,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Stream<S> {
         };
         let mut out = header(body.len())?;
         out.extend_from_slice(&body);
-        self.io.write_all(&out).await?;
+        tokio::time::timeout(limit, self.io.write_all(&out))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out writing to the other machine"))??;
         Ok(())
     }
 }
@@ -222,5 +233,25 @@ mod tests {
         assert_eq!(sealed.len(), 16 + 1);
         let mut d = Cipher::new(&[0u8; 32]);
         assert_eq!(d.open(&sealed).unwrap(), b"x");
+    }
+
+    #[tokio::test]
+    async fn send_times_out_when_peer_stops_reading() {
+        let (client, _peer_never_reads) = tokio::io::duplex(16);
+        let mut s = Stream::new(client);
+        let big = Message {
+            union: Some(super::super::proto::message::Union::Misc(
+                super::super::proto::Misc {
+                    union: Some(super::super::proto::misc::Union::CloseReason(
+                        "x".repeat(4096),
+                    )),
+                },
+            )),
+        };
+        let err = s
+            .send_with_timeout(&big, std::time::Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
     }
 }
