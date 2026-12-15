@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
-# Reversible binary overlay for omacom/gliff#208:
-#   - Intel Ivy Bridge / Haswell i965 VBR (QP=16, rate-update debounce)
-#   - Apple Silicon libva-v4l2request lazy VA-API decode surface export
-#   - gliff-sw SSE4.1, zero-copy dirty-band I420, live OpenH264 rate updates,
-#     1-thread single-slice on <=4-thread hosts, 30s idle hibernate
-#   - gliff-server idle frame dedupe, 250ms backoff, non-blocking AsyncFd stdio
+# Reversible binary overlay for Gliff 0.5.1 combining all open feature and
+# performance PRs from avillagran/gliff:
+#   - Performance & media: #208, #169 (stream-pause), #160 (LAN startup), #170
+#   - External screens & edge control: #99, #101, #102, #103, #105, #106, #108, #109
+#   - Foreign desktops & VNC server: #131, #133, #134, #135, #147, #148
+#   - Computer use (MCP): #195
+#
+# Also removes stale local overrides (~/.local/opt/gliff, ~/.local/bin/gliff*,
+# /usr/local/bin/gliff*, ~/.local/share/applications/gliff.desktop) so the
+# official /usr/share/applications/gliff.desktop menu entry and /usr/bin/gliff*
+# binaries are always used.
 #
 # Usage: install.sh [--check | --uninstall]
 set -euo pipefail
 
-RELEASE_TAG="patch-gliff-perf-v2"
+RELEASE_TAG="patch-gliff-perf-v3"
 BASE_URL="https://github.com/avillagran/gliff/releases/download/${RELEASE_TAG}"
 STATE_DIR="/var/lib/omarchy-patches/gliff-perf"
 BINS=(gliff gliff-server gliff-probe)
+RUNTIME_PKGS=(libvpx opus)
 
 X86_TAR="gliff-perf-0.5.1-x86_64.tar.gz"
-X86_TAR_SHA="5da4c14c8aceab59ac6aa7c0195a1a52fcbf2193667d0106d5a9a2f03a4f83e4"
-X86_GLIFF_SHA="858208342721d0e95c05efbb902acf73191a529428e4a2e559478ee3a1f0acb5"
-X86_SERVER_SHA="dda37d428d1af5c474dc23e36522a9295a7bec11c46e65ac107bd1b397d8b667"
-X86_PROBE_SHA="0860d57682eadd8850924b85239e558c71818299edabf7b144eb535b4ed7e922"
+X86_TAR_SHA="c1aaac01d113e9631fbf0f5bff9177fd0da278452cbf01beed3c9b865d3fb559"
+X86_GLIFF_SHA="a85a926f6a196ae5a7f45d7b7229008ef744639a329199c3c80219e64f11c576"
+X86_SERVER_SHA="371cd864f0055caf17900627be0ee938cd59470ac8db500049d462290868e7c1"
+X86_PROBE_SHA="a9c8300e125c810dd817404dbfb8aa4a14861c6412e31942150c0f5b6af99e1b"
 
 ARM_TAR="gliff-perf-0.5.1-aarch64.tar.gz"
-ARM_TAR_SHA="9993c510761b3f646f9984518abedaf875ee829bcfe75771a0bd0e33b47644e4"
-ARM_GLIFF_SHA="a501a4659c65fc3c40c59070a857d4f72763f49227c23ea9cc63adef9acba23c"
-ARM_SERVER_SHA="06a25000bc5040db2fe018a80ded757aeb6fbf09cf0a4975720009d89628b6f2"
-ARM_PROBE_SHA="4641e6726d62bde9081002f8e0df32dd8ad02a62950eb573380f2d0d0b0d786a"
+ARM_TAR_SHA="45183385e83529b07c84f87eea73b347edbadb7bf3d82c3c851828c998ee67d5"
+ARM_GLIFF_SHA="ef7bc3fb99e09abede27a2223295c6d080085c1557dc22cc390259b51850d23f"
+ARM_SERVER_SHA="983b0d04652f62c25a032117785ebd925b0a1518a59267c7dc0aad80dbfe5512"
+ARM_PROBE_SHA="cc66a63b2e840e3dda5caab02c0d3c45eff45e51aff7c933f533043c789bbd40"
 
 mode="install"
 case "${1:-}" in
@@ -84,12 +90,11 @@ is_patched() {
   return 0
 }
 
-is_user_opt_patched() {
-  local b resolved
+has_valid_backup() {
+  local b
+  [[ -d "$STATE_DIR/backup" ]] || return 1
   for b in "${BINS[@]}"; do
-    resolved=$(command -v "$b" 2>/dev/null || true)
-    [[ -n "$resolved" && -f "$resolved" ]] || return 1
-    [[ "$(file_sha "$resolved")" == "$(want_sha_for "$b")" ]] || return 1
+    [[ -f "$STATE_DIR/backup/$b" ]] || return 1
   done
   return 0
 }
@@ -106,6 +111,59 @@ stock_matches_pacman() {
   pacman -Qkk gliff >/dev/null 2>&1
 }
 
+has_user_overrides() {
+  [[ -e "$HOME/.local/share/applications/gliff.desktop" || -L "$HOME/.local/share/applications/gliff.desktop" ]] && return 0
+  [[ -e "$HOME/.local/opt/gliff" || -L "$HOME/.local/opt/gliff" ]] && return 0
+  local b
+  for b in "${BINS[@]}"; do
+    [[ -e "$HOME/.local/bin/$b" || -L "$HOME/.local/bin/$b" ]] && return 0
+  done
+  return 1
+}
+
+has_usr_local_overrides() {
+  local b
+  for b in "${BINS[@]}"; do
+    [[ -e "/usr/local/bin/$b" || -L "/usr/local/bin/$b" ]] && return 0
+  done
+  return 1
+}
+
+cleanup_user_overrides() {
+  local removed=0 b
+  if [[ -e "$HOME/.local/share/applications/gliff.desktop" || -L "$HOME/.local/share/applications/gliff.desktop" ]]; then
+    rm -f "$HOME/.local/share/applications/gliff.desktop"
+    removed=1
+  fi
+  for b in "${BINS[@]}"; do
+    if [[ -e "$HOME/.local/bin/$b" || -L "$HOME/.local/bin/$b" ]]; then
+      rm -f "$HOME/.local/bin/$b"
+      removed=1
+    fi
+  done
+  if [[ -e "$HOME/.local/opt/gliff" || -L "$HOME/.local/opt/gliff" ]]; then
+    rm -rf "$HOME/.local/opt/gliff"
+    removed=1
+  fi
+  if (( removed )); then
+    if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "$HOME/.local/share/applications" ]]; then
+      update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+    fi
+    echo "gliff-perf: removed local ~/.local gliff overrides and restored official menu entry."
+  fi
+}
+
+cleanup_usr_local_overrides() {
+  if has_usr_local_overrides; then
+    sudo bash -euo pipefail -c '
+      for b in "$@"; do
+        rm -f "/usr/local/bin/$b"
+      done
+    ' _ "${BINS[@]}"
+    echo "gliff-perf: removed /usr/local/bin/gliff* overrides."
+  fi
+}
+
 hint_gen7() {
   if [[ "$arch" == "x86_64" ]] && command -v lspci >/dev/null 2>&1; then
     if lspci 2>/dev/null | grep -qiE "HD Graphics 4000|Ivy Bridge|Haswell|Iris 5100"; then
@@ -117,17 +175,26 @@ hint_gen7() {
   fi
 }
 
+warn_if_overrides() {
+  if has_user_overrides || has_usr_local_overrides; then
+    echo "Warning: stale local gliff overrides found (~/.local or /usr/local/bin). Re-run the installer to clean them up."
+  fi
+}
+
 if [[ "$mode" == "check" ]]; then
   if is_patched; then
     echo "gliff-perf: installed in /usr/bin ($arch, $RELEASE_TAG)"
+    warn_if_overrides
     hint_gen7
     exit 0
-  elif is_user_opt_patched; then
-    echo "gliff-perf: active on PATH ($arch, $RELEASE_TAG)"
+  elif has_valid_backup; then
+    echo "gliff-perf: an older patch is installed in /usr/bin ($arch); run without flags to upgrade to $RELEASE_TAG"
+    warn_if_overrides
     hint_gen7
     exit 0
   elif stock_matches_pacman; then
     echo "gliff-perf: not installed; stock $(pacman -Q gliff) ($arch) is supported"
+    warn_if_overrides
     hint_gen7
     exit 0
   else
@@ -136,11 +203,14 @@ if [[ "$mode" == "check" ]]; then
 fi
 
 if [[ "$mode" == "uninstall" ]]; then
+  cleanup_user_overrides
+  cleanup_usr_local_overrides
+
   if [[ ! -d "$STATE_DIR/backup" ]]; then
     if is_patched; then
       die "patched binaries found in /usr/bin without backup in $STATE_DIR/backup; reinstall gliff via pacman"
     fi
-    echo "gliff-perf: not installed; nothing to remove"
+    echo "gliff-perf: official /usr/bin/gliff* already active; local overrides cleaned."
     exit 0
   fi
   for b in "${BINS[@]}"; do
@@ -155,20 +225,30 @@ if [[ "$mode" == "uninstall" ]]; then
     done
     rm -rf "$state"
   ' _ "$STATE_DIR" "${BINS[@]}"
-  echo "gliff-perf: uninstalled and restored original binaries."
+  echo "gliff-perf: uninstalled, restored original /usr/bin binaries, and restored official menu entry."
   exit 0
 fi
 
-# Install mode
+# Install / upgrade mode
 if is_patched; then
+  cleanup_user_overrides
+  cleanup_usr_local_overrides
   echo "gliff-perf: already installed ($arch, $RELEASE_TAG)."
   hint_gen7
   exit 0
 fi
 
-if ! stock_matches_pacman; then
+upgrading=0
+if has_valid_backup; then
+  upgrading=1
+elif ! stock_matches_pacman; then
   die "refusing to overwrite unknown or locally edited /usr/bin/gliff* (expected unmodified gliff 0.5.0/0.5.1 pacman package)"
 fi
+
+missing_pkgs=()
+for pkg in "${RUNTIME_PKGS[@]}"; do
+  pacman -Q "$pkg" >/dev/null 2>&1 || missing_pkgs+=("$pkg")
+done
 
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/gliff-perf"
 mkdir -p "$cache"
@@ -188,31 +268,44 @@ for b in "${BINS[@]}"; do
   [[ "$(file_sha "$work/$b")" == "$(want_sha_for "$b")" ]] || die "binary SHA-256 mismatch for $b"
 done
 
+if (( ${#missing_pkgs[@]} > 0 )); then
+  echo "Installing required runtime libraries: ${missing_pkgs[*]}..."
+  sudo pacman -S --needed --noconfirm "${missing_pkgs[@]}"
+fi
+
 echo "Installing verified $RELEASE_TAG binaries into /usr/bin..."
 sudo bash -euo pipefail -c '
-  work="$1"; state="$2"; shift 2
+  work="$1"; state="$2"; upgrading="$3"; shift 3
   bins=("$@")
   mkdir -p "$state/backup"
   installed=()
   rollback() {
     for b in "${installed[@]}"; do
       if [[ -f "$state/backup/$b" ]]; then
-        mv -f "$state/backup/$b" "/usr/bin/$b" || true
+        cp -a "$state/backup/$b" "/usr/bin/$b.gliff-rollback.$$" || true
+        mv -f "/usr/bin/$b.gliff-rollback.$$" "/usr/bin/$b" || true
       fi
     done
-    rm -rf "$state" || true
+    if [[ "$upgrading" == "0" ]]; then
+      rm -rf "$state" || true
+    fi
   }
   trap rollback ERR
-  for b in "${bins[@]}"; do
-    cp -a "/usr/bin/$b" "$state/backup/$b"
-  done
+  if [[ "$upgrading" == "0" ]]; then
+    for b in "${bins[@]}"; do
+      cp -a "/usr/bin/$b" "$state/backup/$b"
+    done
+  fi
   for b in "${bins[@]}"; do
     install -m 755 "$work/$b" "/usr/bin/$b.gliff-new.$$"
     mv -f "/usr/bin/$b.gliff-new.$$" "/usr/bin/$b"
     installed+=("$b")
+    rm -f "/usr/local/bin/$b"
   done
   trap - ERR
-' _ "$work" "$STATE_DIR" "${BINS[@]}"
+' _ "$work" "$STATE_DIR" "$upgrading" "${BINS[@]}"
+
+cleanup_user_overrides
 
 echo "gliff-perf: installed $RELEASE_TAG ($arch). Restart running gliff/gliff-server sessions to use it."
 hint_gen7
