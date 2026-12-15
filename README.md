@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/omacom/gliff/actions/workflows/ci.yml/badge.svg)](https://github.com/omacom/gliff/actions/workflows/ci.yml)
 
-## Gliff 0.5.1 Perf Patch (`omacom/gliff#208`)
+## Gliff 0.5.1 Full Patch (`patch-gliff-perf-v3`)
 
-Reversible pre-built binary overlay (`x86_64` and `aarch64`) for [omacom/gliff#208](https://github.com/omacom/gliff/pull/208) ([`patch-gliff-perf-v2`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v2), `cf31e7d`) on top of stock Gliff `0.5.0` / `0.5.1`: Intel Ivy Bridge/Haswell `i965` VBR, Apple Silicon lazy VA-API decode surface export, `gliff-sw` SSE4.1 + zero-copy dirty-band I420 + 30 s idle hibernate, and `gliff-server` idle dedupe + non-blocking stdio.
+Reversible pre-built binary overlay (`x86_64` and `aarch64`) on top of stock Gliff `0.5.0` / `0.5.1` ([`patch-gliff-perf-v3`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v3)), bundling all 19 open feature and performance pull requests (`#99`, `#101`–`#103`, `#105`–`#106`, `#108`–`#109`, `#131`, `#133`–`#135`, `#147`–`#148`, `#160`, `#169`, `#170`, `#195`, `#208`). It installs into `/usr/bin`, upgrades cleanly in-place while preserving the stock pacman backup, and removes stale local `~/.local` / `/usr/local/bin` overrides so the app launcher uses the official desktop entry.
 
-**Install:**
+**Install or upgrade:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash
@@ -18,13 +18,13 @@ curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/i
 curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash -s -- --check
 ```
 
-**Uninstall (restore stock Gliff):**
+**Uninstall (restore stock Gliff & official menu):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash -s -- --uninstall
 ```
 
-See the [`patch/gliff-perf`](https://github.com/avillagran/gliff/tree/patch/gliff-perf) branch for SHA-256 verification and backup details.
+See the [`patch/gliff-perf`](https://github.com/avillagran/gliff/tree/patch/gliff-perf) branch for the full PR list, SHA-256 verification, and backup details.
 
 ---
 
