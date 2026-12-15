@@ -25,7 +25,9 @@ use hypr_input::{
 use hypr_wl::Target;
 
 use crate::notify;
-use crate::session::{handshake, now_ms, report_setup, spawn_reader, Inbound};
+use crate::session::{
+    ended_by_host, handshake, now_ms, report_setup, spawn_reader, Inbound, END_NOTICE_TIMEOUT,
+};
 
 pub async fn run<R, W>(
     rd: R,
@@ -41,7 +43,14 @@ where
     let mut shutdown = std::pin::pin!(shutdown);
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
-    let (keymap, _) = handshake(&mut reader, &mut writer).await?;
+    let (keymap, _) = tokio::select! {
+        hello = handshake(&mut reader, &mut writer) => hello?,
+        () = &mut shutdown => {
+            tracing::info!("control session ended by signal");
+            let _ = tokio::time::timeout(END_NOTICE_TIMEOUT, writer.write_msg(&ended_by_host())).await;
+            return Ok(());
+        }
+    };
     let instance = report_setup(
         &mut writer,
         shutdown.as_mut(),
@@ -130,6 +139,12 @@ where
     loop {
         let msg = tokio::select! {
             msg = msg_rx.recv() => msg,
+            () = &mut shutdown => {
+                tracing::info!("control session ended by signal");
+                let _ = input.send(InputCmd::ReleaseAll);
+                let _ = tokio::time::timeout(END_NOTICE_TIMEOUT, writer.write_msg(&ended_by_host())).await;
+                break;
+            }
             out = clip_out_rx.recv() => {
                 if let Some((msg, payload)) = out {
                     let msg = ServerMsg::from(msg);
@@ -202,4 +217,42 @@ where
     }
     // Dropping the input releases every key and button still held.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gliff_proto::ERROR_ENDED_BY_HOST;
+
+    #[tokio::test]
+    async fn shutdown_during_handshake_notifies_client_and_exits() {
+        let (_client_rd, server_rd) = tokio::io::duplex(256);
+        let (server_wr, client_wr) = tokio::io::duplex(256);
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::task::spawn_local(run(
+                    server_rd,
+                    server_wr,
+                    Target::default(),
+                    Side::Right,
+                    async move {
+                        let _ = rx.await;
+                    },
+                ));
+                let _ = tx.send(());
+                task.await.unwrap().unwrap();
+                let mut client = Framed::new(client_wr);
+                let msg: ServerMsg = client.read_msg().await.unwrap();
+                assert!(matches!(
+                    msg,
+                    ServerMsg::Error {
+                        code: ERROR_ENDED_BY_HOST,
+                        ..
+                    }
+                ));
+            })
+            .await;
+    }
 }

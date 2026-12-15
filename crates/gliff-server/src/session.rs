@@ -407,7 +407,7 @@ where
     }
 }
 
-fn ended_by_host() -> ServerMsg {
+pub(crate) fn ended_by_host() -> ServerMsg {
     ServerMsg::error(ERROR_ENDED_BY_HOST, "The host ended the session")
 }
 
@@ -567,7 +567,7 @@ const REFINE_EVERY: Duration = Duration::from_millis(200);
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
-const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;

@@ -419,35 +419,72 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         if self.view && !self.audio_allowed {
             events(Event::RustDeskAudio(RustDeskAudio::Permission(false)));
         }
+        let mut input = crate::InputQueue::new(input);
         loop {
+            enum Step {
+                Remote(anyhow::Result<Message>),
+                Local(Option<ClientMsg>),
+                Command(Option<RustDeskCommand>),
+                Deadline,
+            }
             let deadline = self.pending_display.map(|(_, deadline)| deadline);
-            tokio::select! {
-                m = self.s.recv() => self.on_message(m?, events).await?,
-                m = input.recv() => match m {
-                    Some(m) => self.on_input(m).await?,
-                    None => return Ok(()),
-                },
+            let step = tokio::select! {
+                m = self.s.recv() => Step::Remote(m),
+                m = input.recv() => Step::Local(m),
                 command = async {
                     match commands.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    match command {
-                        Some(RustDeskCommand::Display(index)) => self.request_display(index, events).await?,
-                        Some(RustDeskCommand::Audio(enabled)) => self.set_audio(enabled, events).await?,
-                        None => commands = None,
-                    }
-                },
+                } => Step::Command(command),
                 () = async {
                     match deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                } => {
+                } => Step::Deadline,
+            };
+            match step {
+                Step::Remote(m) => {
+                    if input
+                        .run_or_stop(self.on_message(m?, events))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+                Step::Local(Some(m)) => {
+                    if input.run_or_stop(self.on_input(m)).await?.is_none() {
+                        return Ok(());
+                    }
+                }
+                Step::Local(None) => return Ok(()),
+                Step::Command(Some(RustDeskCommand::Display(index))) => {
+                    if input
+                        .run_or_stop(self.request_display(index, events))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+                Step::Command(Some(RustDeskCommand::Audio(enabled))) => {
+                    if input
+                        .run_or_stop(self.set_audio(enabled, events))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+                Step::Command(None) => commands = None,
+                Step::Deadline => {
                     // The peer may already have switched capture. Never resume
                     // sending pointer coordinates for the old picture.
-                    return Err(Error::other("RustDesk did not send a picture of the selected monitor"));
+                    return Err(Error::other(
+                        "RustDesk did not send a picture of the selected monitor",
+                    ));
                 }
             }
         }
@@ -740,17 +777,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
             }
             ClientMsg::KeyboardLocks { locked, .. } => {
-                self.locks.clear();
-                if locked.iter().any(|l| l == "Lock") {
-                    self.locks.push(proto::CONTROL_KEY_CAPS_LOCK);
-                }
-                if locked.iter().any(|l| l == "Mod2") {
-                    self.locks.push(proto::CONTROL_KEY_NUM_LOCK);
-                }
+                self.set_locks(
+                    locked.iter().any(|l| l == "Lock"),
+                    locked.iter().any(|l| l == "Mod2"),
+                );
+            }
+            ClientMsg::Locks { caps, num } => {
+                self.set_locks(caps, num);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn set_locks(&mut self, caps: bool, num: bool) {
+        self.locks.clear();
+        if caps {
+            self.locks.push(proto::CONTROL_KEY_CAPS_LOCK);
+        }
+        if num {
+            self.locks.push(proto::CONTROL_KEY_NUM_LOCK);
+        }
     }
 }
 
