@@ -99,14 +99,18 @@ has_valid_backup() {
   return 0
 }
 
-stock_matches_pacman() {
+has_supported_pacman_pkg() {
   pacman -Q gliff >/dev/null 2>&1 || return 1
   local pkg_ver
   pkg_ver=$(pacman -Q gliff | awk '{print $2}')
   case "$pkg_ver" in
-    0.4.*|0.5.0-*|0.5.1-*) ;;
+    0.4.*|0.5.*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+stock_matches_pacman() {
+  has_supported_pacman_pkg || return 1
   # Verify installed /usr/bin/gliff* files are unmodified package files.
   pacman -Qkk gliff >/dev/null 2>&1
 }
@@ -197,8 +201,13 @@ if [[ "$mode" == "check" ]]; then
     warn_if_overrides
     hint_gen7
     exit 0
+  elif has_supported_pacman_pkg; then
+    echo "gliff-perf: /usr/bin/gliff* differs from $(pacman -Q gliff) without a backup; run without flags to restore stock and install $RELEASE_TAG, or --uninstall to restore stock"
+    warn_if_overrides
+    hint_gen7
+    exit 0
   else
-    die "unsupported or locally modified gliff installation (expected unmodified gliff 0.4.x/0.5.x package)"
+    die "unsupported gliff installation (expected gliff 0.4.x/0.5.x pacman package)"
   fi
 fi
 
@@ -207,6 +216,12 @@ if [[ "$mode" == "uninstall" ]]; then
   cleanup_usr_local_overrides
 
   if [[ ! -d "$STATE_DIR/backup" ]]; then
+    if has_supported_pacman_pkg && ! pacman -Qkk gliff >/dev/null 2>&1; then
+      echo "Restoring modified /usr/bin/gliff* from official pacman package..."
+      sudo pacman -S --noconfirm gliff
+      echo "gliff-perf: reinstalled stock $(pacman -Q gliff) and restored official menu entry."
+      exit 0
+    fi
     if is_patched; then
       die "patched binaries found in /usr/bin without backup in $STATE_DIR/backup; reinstall gliff via pacman"
     fi
@@ -242,7 +257,13 @@ upgrading=0
 if has_valid_backup; then
   upgrading=1
 elif ! stock_matches_pacman; then
-  die "refusing to overwrite unknown or locally edited /usr/bin/gliff* (expected unmodified gliff 0.4.x/0.5.x pacman package)"
+  if has_supported_pacman_pkg; then
+    echo "gliff-perf: /usr/bin/gliff* was previously modified without a backup; restoring stock $(pacman -Q gliff) via pacman first..."
+    sudo pacman -S --noconfirm gliff
+    stock_matches_pacman || die "gliff package still reports altered files after pacman reinstall"
+  else
+    die "expected gliff 0.4.x/0.5.x pacman package (install it first with: sudo pacman -S gliff)"
+  fi
 fi
 
 missing_pkgs=()
