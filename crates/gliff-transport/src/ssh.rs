@@ -9,6 +9,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// How to reach the server host over ssh.
@@ -35,24 +36,50 @@ impl SshTarget {
     }
 }
 
+/// Maximum bytes of ssh stderr retained for error diagnosis.
+const STDERR_CAPTURE_LIMIT: usize = 4096;
+
+/// Captured ssh stderr from [`spawn_ssh`].
+pub struct SshStderr(Option<tokio::task::JoinHandle<String>>);
+
+impl SshStderr {
+    /// Collect captured ssh stderr, bounded by a short timeout so a lingering
+    /// grandchild cannot stall error reporting.
+    pub async fn collect(self) -> String {
+        let Some(handle) = self.0 else {
+            return String::new();
+        };
+        match tokio::time::timeout(Duration::from_millis(250), handle).await {
+            Ok(Ok(text)) => text,
+            _ => String::new(),
+        }
+    }
+}
+
 /// The spawned ssh process and its piped stdio, joined into one duplex stream.
 pub struct SshStream {
     pub child: Child,
     pub stdin: ChildStdin,
     pub stdout: ChildStdout,
+    pub stderr: SshStderr,
 }
 
 /// Spawn ssh. Compression is off (video is already compressed), the socket
-/// asks for low-latency queuing, and an unknown host key is accepted on
-/// first connect unless ssh config says otherwise. stderr is inherited so server logs reach the
-/// client's terminal.
+/// asks for low-latency queuing, an inline port (`user@host:2222`) or a host
+/// whose port 22 refuses while port 2222 accepts (`gliff-win`, `gliff-osx`)
+/// is translated to `-p`, and an unknown host key is accepted on first
+/// connect unless ssh config says otherwise. stderr is forwarded to the
+/// client's terminal and retained for human-readable connection errors.
 pub fn spawn_ssh(target: &SshTarget) -> io::Result<SshStream> {
-    spawn_piped(ssh_command(target))
+    spawn_piped_with_stderr(ssh_command(target))
 }
 
 fn ssh_command(target: &SshTarget) -> Command {
+    let (host, port_args, _fallback) = resolve_ssh_destination(&target.host, &target.ssh_args);
+    let mut ssh_args = target.ssh_args.clone();
+    ssh_args.extend(port_args);
     let mut cmd = Command::new("ssh");
-    cmd.args(base_args(&target.ssh_args, &target.host, true))
+    cmd.args(base_args(&ssh_args, &host, true))
         .arg(&target.server_bin)
         .arg("--stdio")
         .args(&target.server_args);
@@ -71,6 +98,41 @@ fn spawn_piped(mut cmd: Command) -> io::Result<SshStream> {
         child,
         stdin,
         stdout,
+        stderr: SshStderr(None),
+    })
+}
+
+fn spawn_piped_with_stderr(mut cmd: Command) -> io::Result<SshStream> {
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut stderr = stderr;
+        let mut buf = [0u8; 1024];
+        let mut captured = Vec::new();
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            let _ = io::Write::write_all(&mut io::stderr(), chunk);
+            if captured.len() < STDERR_CAPTURE_LIMIT {
+                let keep = n.min(STDERR_CAPTURE_LIMIT - captured.len());
+                captured.extend_from_slice(&chunk[..keep]);
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    });
+    Ok(SshStream {
+        child,
+        stdin,
+        stdout,
+        stderr: SshStderr(Some(stderr_task)),
     })
 }
 
@@ -735,5 +797,19 @@ debug1: /tmp/ssh_config line 7: Applying options for *
                 && probe_port("127.0.0.1", port.port()) == PortState::Refused
         });
         assert!(refused, "no released port was refused");
+    }
+
+    #[test]
+    fn ssh_command_translates_inline_port_for_gliff_sessions() {
+        let cmd = ssh_command(&SshTarget::new("2@192.168.1.75:2222"));
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let p_pos = args.iter().position(|a| a == "-p").expect("has -p");
+        assert_eq!(args[p_pos + 1], "2222");
+        let sep = args.iter().position(|a| a == "--").expect("has --");
+        assert_eq!(args[sep + 1], "2@192.168.1.75");
     }
 }

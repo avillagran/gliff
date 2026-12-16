@@ -123,6 +123,9 @@ pub enum Status {
     /// ssh worked but the remote has no `gliff-server`, so retrying cannot
     /// help until gliff is installed there.
     ServerMissing,
+    /// ssh failed with `Permission denied (publickey)` and this computer has
+    /// no local SSH key yet: offer to create `~/.ssh/id_ed25519` and retry.
+    SshKeyMissing,
     /// The host ended the session on purpose, so it is not reconnected.
     EndedByHost(String),
     /// An RDP or RustDesk machine refused the login: ask for it again.
@@ -142,8 +145,97 @@ struct Incompatible(String);
 #[error("gliff-server is not installed on the remote machine")]
 struct ServerMissing;
 
+/// Public-key authentication failed and this computer has no SSH key yet.
+#[derive(Debug, thiserror::Error)]
+#[error("no SSH key found on this computer")]
+struct SshKeyMissing;
+
 /// The exit status a POSIX shell gives a command it cannot find.
 const COMMAND_NOT_FOUND: i32 = 127;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SshFailure {
+    ServerMissing,
+    KeyMissing,
+    Message(String),
+}
+
+fn has_local_ssh_key() -> bool {
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = std::path::PathBuf::from(home).join(".ssh");
+        for name in [
+            "id_ed25519",
+            "id_rsa",
+            "id_ecdsa",
+            "id_ed25519_sk",
+            "id_ecdsa_sk",
+            "id_mldsa44_ed25519",
+        ] {
+            if dir.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    std::process::Command::new("ssh-add")
+        .arg("-L")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+}
+
+fn diagnose_ssh_failure(stderr: &str, exit_code: Option<i32>, has_key: bool) -> Option<SshFailure> {
+    if exit_code == Some(COMMAND_NOT_FOUND) {
+        return Some(SshFailure::ServerMissing);
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("permission denied") {
+        if lower.contains("publickey") && !has_key {
+            return Some(SshFailure::KeyMissing);
+        }
+        if lower.contains("publickey") {
+            return Some(SshFailure::Message(
+                "SSH key rejected — approve this computer on the remote machine or add your key to its authorized_keys".into(),
+            ));
+        }
+        return Some(SshFailure::Message(
+            "SSH authentication failed (check username and SSH keys)".into(),
+        ));
+    }
+    if lower.contains("remote host identification has changed")
+        || lower.contains("host key verification failed")
+    {
+        return Some(SshFailure::Message(
+            "SSH host key verification failed — check ~/.ssh/known_hosts".into(),
+        ));
+    }
+    if lower.contains("connection refused") {
+        return Some(SshFailure::Message(
+            "Connection refused (is gliff-server, gliff-win, or gliff-osx running?)".into(),
+        ));
+    }
+    if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+    {
+        return Some(SshFailure::Message("Could not resolve hostname".into()));
+    }
+    if lower.contains("connection timed out")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+    {
+        return Some(SshFailure::Message(
+            "Could not reach host (check IP address and network)".into(),
+        ));
+    }
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))?;
+    Some(SshFailure::Message(line.to_owned()))
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -162,6 +254,9 @@ fn server_error(code: u16, message: String) -> anyhow::Error {
 fn error_status(e: anyhow::Error) -> Status {
     if e.is::<ServerMissing>() {
         return Status::ServerMissing;
+    }
+    if e.is::<SshKeyMissing>() {
+        return Status::SshKeyMissing;
     }
     e.downcast::<Incompatible>()
         .map(|Incompatible(message)| Status::Incompatible(message))
@@ -493,10 +588,15 @@ impl Worker {
                     .await
                 }
                 Endpoint::Ssh(ref target) => {
-                    let mut ssh = spawn_ssh(target)?;
+                    let gliff_transport::SshStream {
+                        mut child,
+                        stdin,
+                        stdout,
+                        stderr,
+                    } = spawn_ssh(target)?;
                     let result = session(
-                        ssh.stdout,
-                        ssh.stdin,
+                        stdout,
+                        stdin,
                         self.video,
                         self.frames,
                         self.status,
@@ -506,21 +606,29 @@ impl Worker {
                         self.allow_hibernate.then_some(HIBERNATE_AFTER),
                     )
                     .await;
-                    if result.is_err() {
+                    if let Err(err) = result {
+                        if err.is::<Incompatible>() || err.is::<EndedByHost>() {
+                            return Err(err);
+                        }
                         // ssh passes on the remote exit status; it has
                         // usually exited by the time the stream ended.
-                        let exited = tokio::time::timeout(
-                            std::time::Duration::from_secs(1),
-                            ssh.child.wait(),
-                        )
-                        .await;
-                        if let Ok(Ok(status)) = exited {
-                            if status.code() == Some(COMMAND_NOT_FOUND) {
-                                return Err(ServerMissing.into());
-                            }
+                        let exited =
+                            tokio::time::timeout(std::time::Duration::from_secs(1), child.wait())
+                                .await;
+                        let exit_code = exited.ok().and_then(|r| r.ok()).and_then(|s| s.code());
+                        let stderr = stderr.collect().await;
+                        if let Some(failure) =
+                            diagnose_ssh_failure(&stderr, exit_code, has_local_ssh_key())
+                        {
+                            return match failure {
+                                SshFailure::ServerMissing => Err(ServerMissing.into()),
+                                SshFailure::KeyMissing => Err(SshKeyMissing.into()),
+                                SshFailure::Message(msg) => Err(anyhow::anyhow!(msg)),
+                            };
                         }
+                        return Err(err);
                     }
-                    result
+                    Ok(())
                 }
             }
         });
@@ -2213,6 +2321,35 @@ mod session_tests {
     }
 
     #[test]
+    fn ssh_failure_diagnosis_detects_missing_key_and_common_errors() {
+        assert_eq!(
+            diagnose_ssh_failure("", Some(127), true),
+            Some(SshFailure::ServerMissing)
+        );
+        assert_eq!(
+            diagnose_ssh_failure(
+                "mini@192.168.1.75: Permission denied (publickey).\n",
+                Some(255),
+                false
+            ),
+            Some(SshFailure::KeyMissing)
+        );
+        assert!(matches!(
+            diagnose_ssh_failure("mini@192.168.1.75: Permission denied (publickey).\n", Some(255), true),
+            Some(SshFailure::Message(m)) if m.contains("SSH key rejected")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure("ssh: connect to host 192.168.1.75 port 2222: Connection refused\n", Some(255), true),
+            Some(SshFailure::Message(m)) if m.contains("Connection refused")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure("ssh: Could not resolve hostname badhost: Name or service not known\n", Some(255), true),
+            Some(SshFailure::Message(m)) if m.contains("Could not resolve hostname")
+        ));
+        assert_eq!(diagnose_ssh_failure("", Some(255), true), None);
+    }
+
+    #[test]
     fn visibility_toggles_send_set_streaming_when_supported() {
         with_session(|mut server| async move {
             server.handshake(config((64, 64), (64, 64))).await;
@@ -2264,55 +2401,59 @@ mod session_tests {
 
     #[test]
     fn hidden_session_skips_decode_and_resumes_after_hibernation() {
-        with_session_opts(false, Some(Duration::from_millis(20)), |mut server| async move {
-            server.handshake(config((64, 64), (64, 64))).await;
-            server
-                .statuses_until(|s| matches!(s, Status::Connected { .. }))
-                .await;
-            // Starts paused when the server supports stream-pause.
-            server
-                .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
-                .await;
-            // Any frame sent while hidden is acked without emitting a Picture.
-            let dummy = vec![0u8; 16];
-            server
-                .wr
-                .write_msg_with_payloads(
-                    &ServerMsg::VideoFrame {
-                        frame_id: 1,
-                        keyframe: false,
-                        data_len: dummy.len() as u32,
-                        aux_len: 0,
-                        pts_us: 0,
-                        damage: Vec::new(),
-                    },
-                    &[&dummy],
-                )
-                .await
-                .unwrap();
-            server
-                .expect(|m| matches!(m, ClientMsg::FrameAck { frame_id: 1, .. }))
-                .await;
-            assert!(server.frames.try_recv().is_err());
+        with_session_opts(
+            false,
+            Some(Duration::from_millis(20)),
+            |mut server| async move {
+                server.handshake(config((64, 64), (64, 64))).await;
+                server
+                    .statuses_until(|s| matches!(s, Status::Connected { .. }))
+                    .await;
+                // Starts paused when the server supports stream-pause.
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
+                    .await;
+                // Any frame sent while hidden is acked without emitting a Picture.
+                let dummy = vec![0u8; 16];
+                server
+                    .wr
+                    .write_msg_with_payloads(
+                        &ServerMsg::VideoFrame {
+                            frame_id: 1,
+                            keyframe: false,
+                            data_len: dummy.len() as u32,
+                            aux_len: 0,
+                            pts_us: 0,
+                            damage: Vec::new(),
+                        },
+                        &[&dummy],
+                    )
+                    .await
+                    .unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::FrameAck { frame_id: 1, .. }))
+                    .await;
+                assert!(server.frames.try_recv().is_err());
 
-            // Becoming visible wakes the decoder and resumes streaming.
-            server.input.send(ToWorker::SetVisible(true)).unwrap();
-            server
-                .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
-                .await;
+                // Becoming visible wakes the decoder and resumes streaming.
+                server.input.send(ToWorker::SetVisible(true)).unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
+                    .await;
 
-            // Hiding again schedules hibernation; after it fires, waking
-            // cleanly resumes streaming.
-            server.input.send(ToWorker::SetVisible(false)).unwrap();
-            server
-                .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
-                .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            server.input.send(ToWorker::SetVisible(true)).unwrap();
-            server
-                .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
-                .await;
-        })
+                // Hiding again schedules hibernation; after it fires, waking
+                // cleanly resumes streaming.
+                server.input.send(ToWorker::SetVisible(false)).unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                server.input.send(ToWorker::SetVisible(true)).unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
+                    .await;
+            },
+        )
         .unwrap();
     }
 }

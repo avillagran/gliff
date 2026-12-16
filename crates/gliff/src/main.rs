@@ -2076,6 +2076,94 @@ fn probe_foreign(ui: Rc<App>, s: Rc<Session>) {
 
 /// Offer to install gliff on a session's machine, then connect again. Only
 /// for the default server: a custom `--server-bin` is the user's own setup.
+fn offer_ssh_key_setup(ui: Rc<App>, s: Rc<Session>, generation: u64) {
+    let Endpoint::Ssh(target) = &s.endpoint else {
+        return;
+    };
+    let host = target.host.clone();
+    glib::spawn_future_local(async move {
+        let dialog = adw::AlertDialog::new(
+            Some("Create an SSH key to connect?"),
+            Some(&format!(
+                "This computer has no SSH key yet, and {host} requires public-key \
+                 authentication.\n\n\
+                 gliff can create ~/.ssh/id_ed25519 and reconnect automatically. \
+                 If {host} runs gliff-win or gliff-osx, approve the connection prompt \
+                 shown on that computer."
+            )),
+        );
+        dialog.add_responses(&[("cancel", "Cancel"), ("create", "Create Key & Connect")]);
+        dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("create"));
+        dialog.set_close_response("cancel");
+        if dialog.choose_future(Some(&ui.window)).await != "create" {
+            return;
+        }
+        let current = || {
+            s.generation.get() == generation
+                && find_session(&ui, &s.name).is_some_and(|open| Rc::ptr_eq(&open, &s))
+        };
+        if !current() {
+            return;
+        }
+        set_status(&ui, &s, "Creating ~/.ssh/id_ed25519…");
+        let created = gtk::gio::spawn_blocking(create_default_ssh_key)
+            .await
+            .map_err(|_| "background task failed".to_string())
+            .and_then(|r| r);
+        match created {
+            Ok(()) => {
+                tracing::info!(machine = %s.name, "created ~/.ssh/id_ed25519");
+                if current() {
+                    s.last_error.borrow_mut().take();
+                    s.retries.set(0);
+                    s.gave_up.set(false);
+                    start_session(ui.clone(), s.clone());
+                }
+            }
+            Err(why) => {
+                tracing::error!(machine = %s.name, error = %why, "ssh-keygen failed");
+                if current() {
+                    set_status(&ui, &s, &format!("Could not create SSH key: {why}"));
+                }
+            }
+        }
+    });
+}
+
+fn create_default_ssh_key() -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_string())?;
+    let ssh_dir = std::path::PathBuf::from(home).join(".ssh");
+    if !ssh_dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ssh_dir)
+            .map_err(|e| format!("create ~/.ssh: {e}"))?;
+    }
+    let key_path = ssh_dir.join("id_ed25519");
+    if key_path.is_file() {
+        return Ok(());
+    }
+    let out = std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&key_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("run ssh-keygen: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("ssh-keygen exited with {}", out.status)
+        } else {
+            err
+        });
+    }
+    Ok(())
+}
+
 fn offer_install(ui: Rc<App>, s: Rc<Session>, generation: u64) {
     let Endpoint::Ssh(target) = &s.endpoint else {
         return;
@@ -2469,6 +2557,16 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     show_disconnected(&ui, &s);
                     s.gave_up.set(true);
                     offer_install(ui.clone(), s.clone(), generation);
+                    return glib::ControlFlow::Break;
+                }
+                Status::SshKeyMissing => {
+                    let message = "No SSH key on this computer — create one to connect";
+                    *s.last_error.borrow_mut() = Some(message.into());
+                    tracing::warn!(machine = %s.name, "no local SSH key for publickey auth");
+                    set_status(&ui, &s, message);
+                    show_disconnected(&ui, &s);
+                    s.gave_up.set(true);
+                    offer_ssh_key_setup(ui.clone(), s.clone(), generation);
                     return glib::ControlFlow::Break;
                 }
                 Status::AuthFailed(why) => {

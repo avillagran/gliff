@@ -1014,6 +1014,7 @@ async fn session(
         child: _child,
         stdin,
         stdout,
+        ..
     } = spawn_ssh(target).context("start ssh")?;
     let mut reader = Framed::new(stdout);
     let mut writer = Framed::new(stdin);
