@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
             c.width, c.height, c.hot_x, c.hot_y
         ),
         Event::CursorHidden => println!("cursor hidden"),
+        Event::RustDeskDisplays { .. } => {}
         Event::NewCertificate(fp) => println!("new certificate {fp}"),
     };
     let session = gliff_foreign::run(
@@ -92,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if let (Some(path), Some((w, h, bgrx))) = (out, last) {
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for px in bgrx.as_chunks::<4>().0 {
+        for px in bgrx.chunks_exact(4) {
             ppm.extend_from_slice(&[px[2], px[1], px[0]]);
         }
         std::fs::write(&path, ppm)?;

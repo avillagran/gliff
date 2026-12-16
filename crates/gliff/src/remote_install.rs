@@ -23,8 +23,6 @@ const SCRIPT: &str = include_str!("remote_install.py");
 const TIMEOUT: Duration = Duration::from_secs(180);
 /// Asking a machine what its gliff-server can do.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Where gliff-server is uploaded to, in the remote home, for the script.
-const UPLOAD: &str = "~/.local/bin/.gliff-server.upload";
 /// Where the script puts gliff-server, as a command for the remote shell:
 /// the one to run when another comes first on that machine's PATH.
 pub const USER_SERVER: &str = "~/.local/bin/gliff-server";
@@ -132,10 +130,16 @@ pub async fn update_server(host: &str) -> Outcome {
         Ok(meta) => meta.len().to_string(),
         Err(e) => return Outcome::Failed(format!("Cannot read {}: {e}", server.display())),
     };
-    let command = format!("mkdir -p ~/.local/bin && cat > {UPLOAD}");
-    let argv = ssh_argv(host, &[], &[&command]);
+    // The same remote process receives, validates and adopts the binary.
+    // Encode the script as hex so no backslashes or nested quotes pass through
+    // the remote login shell (Fish interprets `\\` inside single quotes).
+    let remote = update_server_remote_command(&size);
+    let remote_refs: Vec<&str> = remote.iter().map(String::as_str).collect();
+    let argv = ssh_argv(host, &[], &remote_refs);
     let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
-    let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::STDERR_PIPE);
+    let launcher = gio::SubprocessLauncher::new(
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
+    );
     launcher.set_stdin_file_path(Some(&server));
     let process = match launcher.spawn(&argv) {
         Ok(p) => p,
@@ -143,19 +147,30 @@ pub async fn update_server(host: &str) -> Outcome {
     };
     let output = glib::future_with_timeout(TIMEOUT, process.communicate_utf8_future(None)).await;
     match output {
-        Ok(Ok((_, stderr))) if !process.is_successful() => {
-            let stderr = stderr.as_deref().unwrap_or("");
-            let why = stderr.lines().rev().find(|l| !l.trim().is_empty());
-            return Outcome::Failed(why.unwrap_or("The upload failed").trim().to_string());
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => return Outcome::Failed(format!("ssh failed: {e}")),
+        Ok(Ok((stdout, stderr))) => outcome(
+            stdout.as_deref().unwrap_or(""),
+            stderr.as_deref().unwrap_or(""),
+        ),
+        Ok(Err(e)) => Outcome::Failed(format!("ssh failed: {e}")),
         Err(_) => {
             process.force_exit();
-            return Outcome::Failed("The upload timed out".into());
+            Outcome::Failed("The upload timed out".into())
         }
     }
-    run_script(host, &[], &[&size]).await
+}
+
+/// Build the remote `python3` command for [`update_server`], passing the
+/// embedded script as hex so POSIX shells and Fish parse it identically.
+fn update_server_remote_command(size: &str) -> [String; 6] {
+    let hex: String = SCRIPT.bytes().map(|b| format!("{b:02x}")).collect();
+    [
+        "python3".into(),
+        "-I".into(),
+        "-c".into(),
+        "'import sys;exec(bytes.fromhex(sys.argv.pop(1)).decode())'".into(),
+        hex,
+        size.into(),
+    ]
 }
 
 /// What `uname -m` says on `host`.
@@ -312,8 +327,6 @@ mod tests {
     ) -> Outcome {
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let uploaded = bin.join(".gliff-server.upload");
-        std::fs::write(&uploaded, upload).unwrap();
         let dirs = first.iter().map(|p| p.to_path_buf());
         let path = std::env::join_paths(dirs.chain(with_bin.then_some(bin))).unwrap();
         // Found before PATH is narrowed to the test's directories.
@@ -322,7 +335,7 @@ mod tests {
             .find(|p| p.is_file())
             .expect("python3 on PATH");
         let mut python = Command::new(python)
-            .args(["-I", "-", &upload.len().to_string()])
+            .args(["-I", "-c", SCRIPT, &upload.len().to_string()])
             .env("HOME", home)
             .env("PATH", path)
             .stdin(Stdio::piped())
@@ -333,10 +346,21 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(SCRIPT.as_bytes())
+            .write_all(upload.as_bytes())
             .unwrap();
         let output = python.wait_with_output().unwrap();
-        assert!(!uploaded.exists(), "the upload is cleaned up");
+        assert!(
+            std::fs::read_dir(home.join(".local/bin"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".gliff-upload-")
+                }),
+            "the upload is cleaned up"
+        );
         outcome(&String::from_utf8_lossy(&output.stdout), "")
     }
 
@@ -432,6 +456,22 @@ mod tests {
         );
         let off_path = r#"{"ok":true,"status":"installed","version":"1","on_path":false}"#;
         assert!(matches!(outcome(off_path, ""), Outcome::Shadowed(_)));
+    }
+
+    #[test]
+    fn update_server_command_has_no_shell_escapes_and_decodes_script() {
+        let remote = update_server_remote_command("42");
+        assert!(
+            remote.iter().all(|arg| !arg.contains('\\')),
+            "shell command must not rely on backslash escaping"
+        );
+        let hex = &remote[4];
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let decoded: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(String::from_utf8(decoded).unwrap(), SCRIPT);
     }
 
     #[test]
