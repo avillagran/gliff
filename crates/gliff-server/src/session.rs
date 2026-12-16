@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::ops::{ControlFlow, Deref, DerefMut};
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1678,6 +1678,8 @@ struct SessionOutput {
     scale: f32,
     headless: Option<hypr_ipc::Instance>,
     awake: Option<KeepAwake>,
+    /// Keeps other sessions off a headless output's name until it is gone.
+    _claim: Option<std::fs::File>,
 }
 
 impl SessionOutput {
@@ -1751,37 +1753,64 @@ fn encoder_settings(
 }
 
 /// Pick the named output, or create a headless one sized to the client.
+/// In `auto` mode, falls back to a headless output when there is no enabled
+/// monitor to mirror.
 fn setup_output(
     instance: &hypr_ipc::Instance,
     cfg: &Config,
     caps: &ClientCaps,
 ) -> Result<SessionOutput> {
+    setup_output_with_locks(instance, cfg, caps, || {
+        Ok(hypr_ipc::runtime_dir()?.join("gliff"))
+    })
+}
+
+fn setup_output_with_locks(
+    instance: &hypr_ipc::Instance,
+    cfg: &Config,
+    caps: &ClientCaps,
+    locks_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<SessionOutput> {
     if let Some(name) = &cfg.output {
         let mons = instance.monitors()?;
-        let m = if name == "auto" {
-            main_monitor(&mons)
-        } else {
-            mons.iter().find(|m| &m.name == name)
+        let found = match name.as_str() {
+            "auto" => main_monitor(&mons),
+            _ => Some(
+                mons.iter()
+                    .find(|m| m.name == *name)
+                    .with_context(|| format!("no output {name}"))?,
+            ),
+        };
+        if let Some(m) = found {
+            return Ok(SessionOutput {
+                name: m.name.clone(),
+                width: if m.transform & 1 != 0 {
+                    m.height
+                } else {
+                    m.width
+                } & !1,
+                height: if m.transform & 1 != 0 {
+                    m.width
+                } else {
+                    m.height
+                } & !1,
+                scale: m.scale,
+                headless: None,
+                awake: None,
+                _claim: None,
+            });
         }
-        .with_context(|| format!("no output {name}"))?;
-        return Ok(SessionOutput {
-            name: m.name.clone(),
-            width: if m.transform & 1 != 0 {
-                m.height
-            } else {
-                m.width
-            } & !1,
-            height: if m.transform & 1 != 0 {
-                m.width
-            } else {
-                m.height
-            } & !1,
-            scale: m.scale,
-            headless: None,
-            awake: None,
-        });
+        tracing::info!("no enabled monitor to mirror; creating a headless output");
     }
-    let requested = format!("gliff-{}", std::process::id());
+    // Not in the instance's directory: a new file there makes it the newest,
+    // which is how a session with no signature picks its compositor.
+    let locks = locks_dir()?;
+    std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
+    let (requested, claim) = claim_output_name(&locks, &instance.signature, || {
+        instance
+            .monitors()
+            .map(|mons| mons.into_iter().map(|m| m.name).collect())
+    })?;
     let (wait, timed_out) = match instance.create_headless_output(&requested) {
         Ok(()) => (Duration::from_secs(1), None),
         Err(e) if creation_may_complete(&e) => {
@@ -1799,6 +1828,7 @@ fn setup_output(
         scale: 1.0,
         headless: Some(instance.clone()),
         awake: None,
+        _claim: Some(claim),
     };
     wait_for_output(&output.name, wait, || {
         instance
@@ -1840,6 +1870,37 @@ fn setup_output(
     Ok(output)
 }
 
+/// The lowest `gliff-N` no screen uses and no other session holds. A session
+/// started alone always gets the same name, so a monitor rule can name the
+/// output, and a desktop that remembers screens by name, such as Omarchy
+/// giving each one its own workspaces, sees the same screen come back rather
+/// than a new one each time. The lock on `<signature>-gliff-N.lock` holds the
+/// name until the session ends, even one that crashes, so a session whose
+/// request times out can only ever find its own output.
+fn claim_output_name(
+    dir: &Path,
+    signature: &str,
+    mut monitors: impl FnMut() -> hypr_ipc::Result<Vec<String>>,
+) -> Result<(String, std::fs::File)> {
+    for n in 1..=256 {
+        let name = format!("gliff-{n}");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{signature}-{name}.lock")))
+            .with_context(|| format!("claim headless output name {name}"))?;
+        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        // Under the lock, so an output its last holder left behind is listed.
+        if !monitors()?.contains(&name) {
+            return Ok((name, file));
+        }
+    }
+    anyhow::bail!("no free headless output name")
+}
+
 /// A timed-out request may still finish in the compositor. An explicit
 /// rejection must fail immediately instead of waiting for an unrelated output.
 fn creation_may_complete(error: &hypr_ipc::Error) -> bool {
@@ -1867,10 +1928,24 @@ fn wait_for_output(
     }
 }
 
+/// Whether `name` is one of gliff's own headless outputs (`gliff-1`, or
+/// `gliff-<pid>` from earlier versions).
+fn is_gliff_headless(name: &str) -> bool {
+    name.strip_prefix("gliff-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The screen the user is most likely looking at: the focused monitor, else
-/// the leftmost enabled one.
+/// the leftmost enabled one. Hyprland's internal `FALLBACK` placeholder
+/// (created when no real monitor is attached) and gliff's own `gliff-<n>`
+/// headless outputs are skipped so `--output auto` creates a dedicated
+/// headless output instead of mirroring a placeholder or another session's
+/// (or a stale reconnecting) private screen.
 fn main_monitor(mons: &[hypr_ipc::Monitor]) -> Option<&hypr_ipc::Monitor> {
-    let enabled = || mons.iter().filter(|m| !m.disabled);
+    let enabled = || {
+        mons.iter()
+            .filter(|m| !m.disabled && m.name != "FALLBACK" && !is_gliff_headless(&m.name))
+    };
     enabled()
         .find(|m| m.focused)
         .or_else(|| enabled().min_by_key(|m| (m.x, m.y)))
@@ -2072,6 +2147,29 @@ mod tests {
     }
 
     #[test]
+    fn each_session_claims_the_lowest_name_no_one_holds() {
+        let dir = std::env::temp_dir().join(format!("gliff-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let none = || Ok(Vec::new());
+        let (first, held) = claim_output_name(&dir, "sig", || Ok(vec!["eDP-1".into()])).unwrap();
+        assert_eq!(first, "gliff-1");
+        // Held by a session whose output is not up yet.
+        let (second, _second) = claim_output_name(&dir, "sig", none).unwrap();
+        assert_eq!(second, "gliff-2");
+        // Left behind by a session that crashed: in use, though no one holds it.
+        drop(held);
+        let (third, _third) =
+            claim_output_name(&dir, "sig", || Ok(vec!["gliff-1".into()])).unwrap();
+        assert_eq!(third, "gliff-3");
+        // Free again once both its output and its session are gone.
+        assert_eq!(claim_output_name(&dir, "sig", none).unwrap().0, "gliff-1");
+        for n in 1..=3 {
+            std::fs::remove_file(dir.join(format!("sig-gliff-{n}.lock"))).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn initial_stream_respects_client_limits_before_first_resize() {
         let caps = ClientCaps {
             max_width: 3840,
@@ -2170,5 +2268,228 @@ mod tests {
         assert_eq!(headless_target(16384, 16384, 1.0), (2880, 2880));
         assert_eq!(headless_target(u32::MAX, u32::MAX, 1.5), (2880, 2880));
         assert_eq!(headless_target(8192, 4608, 1.25), (3840, 2160));
+    }
+
+    fn monitor(name: &str, x: i32, focused: bool, disabled: bool) -> hypr_ipc::Monitor {
+        hypr_ipc::Monitor {
+            id: 1,
+            name: name.into(),
+            description: String::new(),
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60.0,
+            x,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            focused,
+            disabled,
+            dpms_status: true,
+        }
+    }
+
+    #[test]
+    fn main_monitor_skips_disabled_fallback_and_gliff_headless_outputs() {
+        for name in ["gliff-", "gliff-a", "gliff-1x", "xgliff-1", "HEADLESS-2"] {
+            assert!(!is_gliff_headless(name), "{name} should not match");
+        }
+        assert!(main_monitor(&[]).is_none());
+        assert!(main_monitor(&[monitor("eDP-1", 0, true, true)]).is_none());
+        assert!(main_monitor(&[monitor("FALLBACK", 0, true, false)]).is_none());
+        assert!(main_monitor(&[monitor("gliff-1", 0, true, false)]).is_none());
+        assert!(main_monitor(&[
+            monitor("FALLBACK", 0, false, false),
+            monitor("gliff-1", 0, true, false),
+            monitor("gliff-4140259", 1920, false, false),
+        ])
+        .is_none());
+
+        let mons = [
+            monitor("FALLBACK", 0, true, false),
+            monitor("gliff-1", 0, true, false),
+            monitor("DP-2", 2560, false, false),
+            monitor("DP-1", 0, false, false),
+        ];
+        assert_eq!(main_monitor(&mons).map(|m| m.name.as_str()), Some("DP-1"));
+
+        let mons = [
+            monitor("DP-1", 0, false, false),
+            monitor("DP-2", 2560, true, false),
+        ];
+        assert_eq!(main_monitor(&mons).map(|m| m.name.as_str()), Some("DP-2"));
+    }
+
+    #[derive(Debug)]
+    struct OutputSummary {
+        name: String,
+        headless: bool,
+        width: u32,
+        height: u32,
+    }
+
+    /// Run `setup_output_with_locks` against a mock Hyprland IPC socket and
+    /// return the commands sent to it along with whether the resulting output
+    /// is headless (and its name).
+    fn run_setup_against_mock(
+        initial_monitors_json: &str,
+        output_cfg: Option<&str>,
+    ) -> (Result<OutputSummary>, Vec<String>) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gs-{}-{id}", std::process::id()));
+        let inst_dir = root.join("h");
+        let locks_dir = root.join("l");
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        let instance = hypr_ipc::Instance {
+            signature: format!("sig-{id}"),
+            dir: inst_dir,
+        };
+        let listener = UnixListener::bind(instance.socket_path()).unwrap();
+        let initial = initial_monitors_json.to_string();
+        let server = std::thread::spawn(move || {
+            let mut commands = Vec::new();
+            let mut monitors_json = initial;
+            loop {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    return commands;
+                }
+                let cmd = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let reply = if cmd == "j/monitors all" {
+                    monitors_json.clone()
+                } else if let Some(name) = cmd.strip_prefix("output create headless ") {
+                    let entry = format!(
+                        r#"{{"id": 2, "name": "{name}", "width": 1920, "height": 1080, "scale": 1.0, "focused": true, "disabled": false, "dpmsStatus": true}}"#
+                    );
+                    monitors_json = if monitors_json == "[]" {
+                        format!("[{entry}]")
+                    } else {
+                        format!("{},{entry}]", monitors_json.trim_end_matches(']'))
+                    };
+                    "ok".into()
+                } else if cmd.starts_with("keyword monitor ") {
+                    "ok".into()
+                } else if let Some(name) = cmd.strip_prefix("output remove ") {
+                    if monitors_json.contains(name) {
+                        monitors_json = "[]".into();
+                    }
+                    "ok".into()
+                } else {
+                    "unexpected".into()
+                };
+                commands.push(cmd);
+                let _ = conn.write_all(reply.as_bytes());
+            }
+        });
+
+        let cfg = Config {
+            target: Target::default(),
+            output: output_cfg.map(str::to_owned),
+            render_node: PathBuf::from("/dev/dri/renderD128"),
+            low_bandwidth: false,
+            bitrate: None,
+            video: VideoMode::Cpu,
+            full_chroma: false,
+            capture: CaptureMode::Auto,
+        };
+        let caps = ClientCaps {
+            max_width: 1920,
+            max_height: 1080,
+            codecs: vec![Codec::H264],
+            chroma: vec![ChromaMode::Single420],
+            features: vec![],
+        };
+        let result =
+            setup_output_with_locks(&instance, &cfg, &caps, || Ok(locks_dir.clone())).map(|out| {
+                let summary = OutputSummary {
+                    name: out.name.clone(),
+                    headless: out.is_headless(),
+                    width: out.width,
+                    height: out.height,
+                };
+                // Drop here so `output remove` reaches the mock socket before shutdown.
+                drop(out);
+                summary
+            });
+        drop(UnixStream::connect(instance.socket_path()).unwrap());
+        let commands = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        (result, commands)
+    }
+
+    #[test]
+    fn auto_output_falls_back_to_headless_when_no_monitor_is_available() {
+        for initial in [
+            "[]",
+            r#"[{"id": 0, "name": "FALLBACK", "width": 1920, "height": 1080, "focused": true, "disabled": false}]"#,
+            r#"[{"id": 0, "name": "eDP-1", "width": 1920, "height": 1080, "focused": false, "disabled": true}]"#,
+        ] {
+            let (result, commands) = run_setup_against_mock(initial, Some("auto"));
+            let out = result.expect("should fall back to headless");
+            assert_eq!(out.name, "gliff-1");
+            assert!(out.headless);
+            assert_eq!((out.width, out.height), (1920, 1080));
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| c == "output create headless gliff-1"),
+                "expected headless creation, got {commands:?}"
+            );
+            assert!(
+                commands.iter().any(|c| c == "output remove gliff-1"),
+                "expected headless cleanup on drop, got {commands:?}"
+            );
+        }
+        // When only another session's `gliff-1` exists, auto mode creates a
+        // fresh `gliff-2` rather than mirroring it.
+        let existing_headless = r#"[{"id": 1, "name": "gliff-1", "width": 1920, "height": 1080, "focused": true, "disabled": false}]"#;
+        let (result, commands) = run_setup_against_mock(existing_headless, Some("auto"));
+        let out = result.expect("should create a fresh headless output");
+        assert_eq!(out.name, "gliff-2");
+        assert!(out.headless);
+        assert!(commands
+            .iter()
+            .any(|c| c == "output create headless gliff-2"));
+        assert!(commands.iter().any(|c| c == "output remove gliff-2"));
+    }
+
+    #[test]
+    fn auto_output_mirrors_enabled_monitor_without_creating_headless() {
+        let initial = r#"[{"id": 0, "name": "DP-1", "width": 2560, "height": 1440, "focused": true, "disabled": false}]"#;
+        let (result, commands) = run_setup_against_mock(initial, Some("auto"));
+        let out = result.expect("should mirror DP-1");
+        assert_eq!(out.name, "DP-1");
+        assert!(!out.headless);
+        assert_eq!((out.width, out.height), (2560, 1440));
+        assert!(
+            !commands.iter().any(|c| c.starts_with("output create")),
+            "unexpected headless creation: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_output_does_not_fall_back_to_headless() {
+        let (result, commands) = run_setup_against_mock("[]", Some("DP-1"));
+        let err = result.expect_err("explicit missing output must fail");
+        assert!(err.to_string().contains("no output DP-1"), "{err}");
+        assert!(!commands.iter().any(|c| c.starts_with("output create")));
+
+        // An explicit request for FALLBACK or gliff-1 still mirrors it when present.
+        for name in ["FALLBACK", "gliff-1"] {
+            let mons = format!(
+                r#"[{{"id": 0, "name": "{name}", "width": 1920, "height": 1080, "focused": true, "disabled": false}}]"#
+            );
+            let (result, commands) = run_setup_against_mock(&mons, Some(name));
+            let out = result.expect("explicit output mirrors");
+            assert_eq!(out.name, name);
+            assert!(!out.headless);
+            assert!(!commands.iter().any(|c| c.starts_with("output create")));
+        }
     }
 }

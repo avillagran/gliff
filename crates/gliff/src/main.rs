@@ -65,7 +65,12 @@ struct Cli {
     /// this window, instead of mirroring the remote's focused screen.
     #[arg(long, conflicts_with = "output")]
     headless: bool,
-    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused one.
+    /// Keep the local pointer visible on a headless screen. It moves with no
+    /// delay, and the remote pointer drawn into the picture trails it.
+    #[arg(long)]
+    show_local_pointer: bool,
+    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused
+    /// one (which falls back to a headless output when no monitor is active).
     #[arg(long)]
     output: Option<String>,
     /// Hotkey that releases captured shortcuts and hands the keyboard back to
@@ -1270,7 +1275,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
         &reconnect_status(s.last_error.borrow().as_deref(), n),
     );
     if n > MAX_RETRIES {
-        s.gave_up.set(true);
+        give_up(&ui, &s);
         return;
     }
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
@@ -1278,6 +1283,15 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
             start_session(ui, s);
         }
     });
+}
+
+/// Stop reconnecting on our own. A fullscreen window would otherwise keep the
+/// whole screen on a dead stream; a short drop that reconnects leaves it be.
+fn give_up(ui: &App, s: &Rc<Session>) {
+    s.gave_up.set(true);
+    if is_active(ui, s) {
+        ui.window.unfullscreen();
+    }
 }
 
 /// Keep the latest failure visible while a new connection attempt runs.
@@ -1435,7 +1449,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     // background session is resized when it is shown.
                     if is_active(&ui, &s) {
                         request_resize(&ui);
-                        if headless && s.cursor.borrow().is_none() {
+                        if headless && !ui.cli.show_local_pointer && s.cursor.borrow().is_none() {
                             let cursor = hidden_cursor();
                             ui.video.set_cursor(Some(&cursor));
                             *s.cursor.borrow_mut() = Some(cursor);
@@ -1531,7 +1545,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     tracing::error!(machine = %s.name, error = %message, "incompatible server");
                     set_status(&ui, &s, &message);
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
                     return glib::ControlFlow::Break;
                 }
                 Status::EndedByHost(message) => {
@@ -1543,7 +1557,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         "Disconnected by the host. Click the tab to reconnect.",
                     );
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
                     return glib::ControlFlow::Break;
                 }
                 Status::Closed => {
@@ -1562,9 +1576,11 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
 /// An image with no visible shape (fully transparent, or one flat colour as
 /// Hyprland sends when it has no cursor image to share) falls back to the
 /// default pointer — except on a headless session, whose frames already
-/// carry the compositor-drawn cursor and would show two pointers.
+/// carry the compositor-drawn cursor and would show two pointers, unless
+/// `--show-local-pointer` asks for both.
 fn set_remote_cursor(ui: &App, s: &Rc<Session>, image: CursorImage) {
-    let cursor = remote_cursor(image).or_else(|| s.headless.get().then(hidden_cursor));
+    let hide = s.headless.get() && !ui.cli.show_local_pointer;
+    let cursor = remote_cursor(image).or_else(|| hide.then(hidden_cursor));
     if is_active(ui, s) {
         ui.video.set_cursor(cursor.as_ref());
     }
