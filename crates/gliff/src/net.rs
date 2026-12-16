@@ -5,6 +5,7 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,10 @@ use gliff_proto::{
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
-use gliff_transport::{spawn_ssh, Framed, SshTarget};
+use gliff_transport::{
+    fallback_ssh_target, spawn_ssh, spawn_ssh_with_options, ssh_auth_probe, Framed, SshAuthInfo,
+    SshStream, SshTarget,
+};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
@@ -126,6 +130,9 @@ pub enum Status {
     /// ssh failed with `Permission denied (publickey)` and this computer has
     /// no local SSH key yet: offer to create `~/.ssh/id_ed25519` and retry.
     SshKeyMissing,
+    /// Terminal SSH error (key rejected, host-key failure) that should not
+    /// spam automatic reconnects.
+    SshFatal(String),
     /// The host ended the session on purpose, so it is not reconnected.
     EndedByHost(String),
     /// An RDP or RustDesk machine refused the login: ask for it again.
@@ -150,6 +157,11 @@ struct ServerMissing;
 #[error("no SSH key found on this computer")]
 struct SshKeyMissing;
 
+/// Terminal SSH error that should not be automatically retried.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct SshFatal(String);
+
 /// The exit status a POSIX shell gives a command it cannot find.
 const COMMAND_NOT_FOUND: i32 = 127;
 
@@ -157,61 +169,59 @@ const COMMAND_NOT_FOUND: i32 = 127;
 enum SshFailure {
     ServerMissing,
     KeyMissing,
-    Message(String),
+    Fatal(String),
+    Retryable(String),
 }
 
-fn has_local_ssh_key() -> bool {
-    if let Some(home) = std::env::var_os("HOME") {
-        let dir = std::path::PathBuf::from(home).join(".ssh");
-        for name in [
-            "id_ed25519",
-            "id_rsa",
-            "id_ecdsa",
-            "id_ed25519_sk",
-            "id_ecdsa_sk",
-            "id_mldsa44_ed25519",
-        ] {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
-    }
-    std::process::Command::new("ssh-add")
-        .arg("-L")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+fn is_connection_refused(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("connection refused")
 }
 
-fn diagnose_ssh_failure(stderr: &str, exit_code: Option<i32>, has_key: bool) -> Option<SshFailure> {
+fn diagnose_ssh_failure(
+    stderr: &str,
+    exit_code: Option<i32>,
+    host: &str,
+    fallback_tofu_blocked: bool,
+    probe_auth: impl FnOnce() -> SshAuthInfo,
+) -> Option<SshFailure> {
     if exit_code == Some(COMMAND_NOT_FOUND) {
         return Some(SshFailure::ServerMissing);
     }
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("permission denied") {
-        if lower.contains("publickey") && !has_key {
-            return Some(SshFailure::KeyMissing);
-        }
+    if lower.contains("is not recognized as an internal or external command") {
+        return Some(SshFailure::Fatal(format!(
+            "gliff-server is not installed on the remote machine \
+             (if it runs gliff-win alongside system SSH, connect to {host}:2222)"
+        )));
+    }
+    if lower.contains("permission denied (") {
         if lower.contains("publickey") {
-            return Some(SshFailure::Message(
+            let auth = probe_auth();
+            if !auth.has_any_key && auth.uses_default_ed25519 {
+                return Some(SshFailure::KeyMissing);
+            }
+            return Some(SshFailure::Fatal(
                 "SSH key rejected — approve this computer on the remote machine or add your key to its authorized_keys".into(),
             ));
         }
-        return Some(SshFailure::Message(
+        return Some(SshFailure::Fatal(
             "SSH authentication failed (check username and SSH keys)".into(),
         ));
     }
     if lower.contains("remote host identification has changed")
         || lower.contains("host key verification failed")
     {
-        return Some(SshFailure::Message(
+        if fallback_tofu_blocked {
+            return Some(SshFailure::Fatal(format!(
+                "Host answered on port 2222 with an unknown key — connect as {host}:2222 to trust it"
+            )));
+        }
+        return Some(SshFailure::Fatal(
             "SSH host key verification failed — check ~/.ssh/known_hosts".into(),
         ));
     }
     if lower.contains("connection refused") {
-        return Some(SshFailure::Message(
+        return Some(SshFailure::Retryable(
             "Connection refused (is gliff-server, gliff-win, or gliff-osx running?)".into(),
         ));
     }
@@ -219,13 +229,13 @@ fn diagnose_ssh_failure(stderr: &str, exit_code: Option<i32>, has_key: bool) -> 
         || lower.contains("name or service not known")
         || lower.contains("temporary failure in name resolution")
     {
-        return Some(SshFailure::Message("Could not resolve hostname".into()));
+        return Some(SshFailure::Retryable("Could not resolve hostname".into()));
     }
     if lower.contains("connection timed out")
         || lower.contains("no route to host")
         || lower.contains("network is unreachable")
     {
-        return Some(SshFailure::Message(
+        return Some(SshFailure::Retryable(
             "Could not reach host (check IP address and network)".into(),
         ));
     }
@@ -234,7 +244,7 @@ fn diagnose_ssh_failure(stderr: &str, exit_code: Option<i32>, has_key: bool) -> 
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))?;
-    Some(SshFailure::Message(line.to_owned()))
+    Some(SshFailure::Retryable(line.to_owned()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -258,8 +268,12 @@ fn error_status(e: anyhow::Error) -> Status {
     if e.is::<SshKeyMissing>() {
         return Status::SshKeyMissing;
     }
-    e.downcast::<Incompatible>()
-        .map(|Incompatible(message)| Status::Incompatible(message))
+    e.downcast::<SshFatal>()
+        .map(|SshFatal(message)| Status::SshFatal(message))
+        .or_else(|e| {
+            e.downcast::<Incompatible>()
+                .map(|Incompatible(message)| Status::Incompatible(message))
+        })
         .or_else(|e| {
             e.downcast::<EndedByHost>()
                 .map(|EndedByHost(message)| Status::EndedByHost(message))
@@ -555,16 +569,19 @@ impl Worker {
                     let stream = tokio::net::TcpStream::connect(addr).await?;
                     stream.set_nodelay(true)?;
                     let (rd, wr) = tokio::io::split(stream);
+                    let mut input = Some(self.input);
+                    let protocol_started = Rc::new(Cell::new(false));
                     session(
                         rd,
                         wr,
                         self.video,
                         self.frames,
                         self.status,
-                        self.input,
+                        &mut input,
                         self.keymap,
                         self.visible,
                         self.allow_hibernate.then_some(HIBERNATE_AFTER),
+                        protocol_started,
                     )
                     .await
                 }
@@ -574,61 +591,105 @@ impl Worker {
                         .unwrap()
                         .take()
                         .context("the --stdio stream was already used")?;
+                    let mut input = Some(self.input);
+                    let protocol_started = Rc::new(Cell::new(false));
                     session(
                         tokio::io::stdin(),
                         tokio::fs::File::from_std(std::fs::File::from(out)),
                         self.video,
                         self.frames,
                         self.status,
-                        self.input,
+                        &mut input,
                         self.keymap,
                         self.visible,
                         self.allow_hibernate.then_some(HIBERNATE_AFTER),
+                        protocol_started,
                     )
                     .await
                 }
                 Endpoint::Ssh(ref target) => {
-                    let gliff_transport::SshStream {
-                        mut child,
-                        stdin,
-                        stdout,
-                        stderr,
-                    } = spawn_ssh(target)?;
-                    let result = session(
-                        stdout,
-                        stdin,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                        self.visible,
-                        self.allow_hibernate.then_some(HIBERNATE_AFTER),
-                    )
-                    .await;
-                    if let Err(err) = result {
-                        if err.is::<Incompatible>() || err.is::<EndedByHost>() {
-                            return Err(err);
-                        }
-                        // ssh passes on the remote exit status; it has
-                        // usually exited by the time the stream ended.
-                        let exited =
-                            tokio::time::timeout(std::time::Duration::from_secs(1), child.wait())
+                    let mut input = Some(self.input);
+                    let mut active_target = target.clone();
+                    let mut fallback_tofu_blocked = false;
+                    let mut tried_fallback = false;
+                    let mut accept_new_keys = true;
+
+                    loop {
+                        let SshStream {
+                            mut child,
+                            stdin,
+                            stdout,
+                            stderr,
+                        } = if tried_fallback {
+                            spawn_ssh_with_options(&active_target, accept_new_keys)?
+                        } else {
+                            spawn_ssh(&active_target)?
+                        };
+                        let protocol_started = Rc::new(Cell::new(false));
+                        let result = session(
+                            stdout,
+                            stdin,
+                            self.video,
+                            self.frames.clone(),
+                            self.status.clone(),
+                            &mut input,
+                            self.keymap.clone(),
+                            self.visible,
+                            self.allow_hibernate.then_some(HIBERNATE_AFTER),
+                            protocol_started.clone(),
+                        )
+                        .await;
+                        match result {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                if protocol_started.get()
+                                    || err.is::<Incompatible>()
+                                    || err.is::<EndedByHost>()
+                                {
+                                    return Err(err);
+                                }
+                                let exited = tokio::time::timeout(
+                                    std::time::Duration::from_secs(1),
+                                    child.wait(),
+                                )
                                 .await;
-                        let exit_code = exited.ok().and_then(|r| r.ok()).and_then(|s| s.code());
-                        let stderr = stderr.collect().await;
-                        if let Some(failure) =
-                            diagnose_ssh_failure(&stderr, exit_code, has_local_ssh_key())
-                        {
-                            return match failure {
-                                SshFailure::ServerMissing => Err(ServerMissing.into()),
-                                SshFailure::KeyMissing => Err(SshKeyMissing.into()),
-                                SshFailure::Message(msg) => Err(anyhow::anyhow!(msg)),
-                            };
+                                let exit_code =
+                                    exited.ok().and_then(|r| r.ok()).and_then(|s| s.code());
+                                let stderr_text = stderr.collect().await;
+
+                                if !tried_fallback && is_connection_refused(&stderr_text) {
+                                    if let Some(fb) = fallback_ssh_target(&active_target) {
+                                        tracing::info!(
+                                            host = %target.host,
+                                            accept_new_host_keys = fb.accept_new_host_keys,
+                                            "port 22 refused; retrying on port 2222"
+                                        );
+                                        active_target = fb.target;
+                                        accept_new_keys = fb.accept_new_host_keys;
+                                        fallback_tofu_blocked = !fb.accept_new_host_keys;
+                                        tried_fallback = true;
+                                        continue;
+                                    }
+                                }
+
+                                if let Some(failure) = diagnose_ssh_failure(
+                                    &stderr_text,
+                                    exit_code,
+                                    &target.host,
+                                    fallback_tofu_blocked,
+                                    || ssh_auth_probe(&active_target),
+                                ) {
+                                    return match failure {
+                                        SshFailure::ServerMissing => Err(ServerMissing.into()),
+                                        SshFailure::KeyMissing => Err(SshKeyMissing.into()),
+                                        SshFailure::Fatal(msg) => Err(SshFatal(msg).into()),
+                                        SshFailure::Retryable(msg) => Err(anyhow::anyhow!(msg)),
+                                    };
+                                }
+                                return Err(err);
+                            }
                         }
-                        return Err(err);
                     }
-                    Ok(())
                 }
             }
         });
@@ -907,8 +968,7 @@ const HIBERNATE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Cached GPU decode availability so background tabs advertise the right
 /// chroma capabilities without opening their own Vulkan/VA-API devices.
-static GPU_DECODE_CAPABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static GPU_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GPU_DECODE_CAPABLE: Mutex<Option<bool>> = Mutex::new(None);
 
 /// Open the GPU for decoding, or `None` for the CPU tier. In `Gpu` mode a
 /// machine without Vulkan compute or a VA-API H.264 decoder, or whose
@@ -918,11 +978,6 @@ fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
         tracing::info!("using the CPU video pipeline as requested");
         return None;
     }
-    let _probe_guard = if GPU_DECODE_CAPABLE.get().is_none() {
-        Some(GPU_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
-    } else {
-        None
-    };
     let gpu = match Gpu::open(Some(&hypr_capture::render_node(None))) {
         Ok(gpu) if gpu.can_decode() => match gliff_vk::decode_import_supported(&gpu) {
             Ok(_) => Some(gpu),
@@ -940,7 +995,10 @@ fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
             None
         }
     };
-    let _ = GPU_DECODE_CAPABLE.set(gpu.is_some());
+    let mut cached = GPU_DECODE_CAPABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu.is_some() || cached.is_none() {
+        *cached = Some(gpu.is_some());
+    }
     gpu
 }
 
@@ -948,18 +1006,15 @@ fn supports_gpu_decode(mode: VideoMode) -> bool {
     if mode == VideoMode::Cpu {
         return false;
     }
-    if let Some(&capable) = GPU_DECODE_CAPABLE.get() {
-        return capable;
-    }
-    let _guard = GPU_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&capable) = GPU_DECODE_CAPABLE.get() {
+    let mut cached = GPU_DECODE_CAPABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(capable) = *cached {
         return capable;
     }
     let capable = match Gpu::open(Some(&hypr_capture::render_node(None))) {
         Ok(gpu) if gpu.can_decode() => gliff_vk::decode_import_supported(&gpu).is_ok(),
         _ => false,
     };
-    let _ = GPU_DECODE_CAPABLE.set(capable);
+    *cached = Some(capable);
     capable
 }
 
@@ -1014,10 +1069,11 @@ async fn session<R, W>(
     video: VideoMode,
     frames: SyncSender<Picture>,
     status: StdSender<Status>,
-    mut input: UnboundedReceiver<ToWorker>,
+    input: &mut Option<UnboundedReceiver<ToWorker>>,
     mut keymap: Keymap,
     initial_visible: bool,
     hibernate_after: Option<std::time::Duration>,
+    protocol_started: Rc<Cell<bool>>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -1067,7 +1123,9 @@ where
     let mut server_locks = false;
     let mut server_supports_pause = false;
     let (mut cfg, pipeline) = loop {
-        match reader.read_msg::<ServerMsg>().await? {
+        let msg = reader.read_msg::<ServerMsg>().await?;
+        protocol_started.set(true);
+        match msg {
             ServerMsg::HelloAck {
                 version,
                 features,
@@ -1127,6 +1185,7 @@ where
         fps_cap: cfg.fps_cap,
         headless,
     });
+    let mut input = input.take().expect("input receiver available on connect");
     let decode_on = match (&decoder, &gpu) {
         (Some(VideoDecoder::Gpu(_)), Some(g)) => g.name.as_str(),
         (None, _) => "hibernated",
@@ -1199,7 +1258,12 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
-                        Some(ToWorker::Send(m)) => m,
+                        Some(ToWorker::Send(m)) => {
+                            if matches!(m, ClientMsg::Key { .. } | ClientMsg::PointerButton { .. }) {
+                                let _ = vis_tx.send(true);
+                            }
+                            m
+                        }
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
                             continue;
@@ -1277,28 +1341,6 @@ where
                     }
                 } else {
                     hibernate_at = None;
-                    if decoder.is_none() {
-                        if gpu.is_none() {
-                            gpu = open_gpu(video);
-                        }
-                        let dec = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
-                        video_label = tier_label(pipeline_opt, &dec);
-                        decoder = Some(dec);
-                        in_decoder.clear();
-                        last_gpu_geometry = None;
-                        await_keyframe = true;
-                        skipped_while_hidden = false;
-                        let _ = status.send(Status::Connected {
-                            video: video_label.clone(),
-                            view_width: cfg.view.0,
-                            view_height: cfg.view.1,
-                            fps_cap: cfg.fps_cap,
-                            headless,
-                        });
-                    } else if skipped_while_hidden {
-                        await_keyframe = true;
-                        skipped_while_hidden = false;
-                    }
                     if server_supports_pause {
                         let _ = out_tx.send((
                             ClientMsg::SetStreaming { paused: false },
@@ -1306,6 +1348,34 @@ where
                         ));
                     } else {
                         let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                    }
+                    tokio::task::yield_now().await;
+                    if decoder.is_none() {
+                        if gpu.is_none() {
+                            gpu = open_gpu(video);
+                        }
+                        let dec = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
+                        let next_label = tier_label(pipeline_opt, &dec);
+                        let label_changed = next_label != video_label;
+                        video_label = next_label;
+                        decoder = Some(dec);
+                        zoom.asked_gpu = 1;
+                        in_decoder.clear();
+                        last_gpu_geometry = None;
+                        await_keyframe = true;
+                        skipped_while_hidden = false;
+                        if label_changed {
+                            let _ = status.send(Status::Connected {
+                                video: video_label.clone(),
+                                view_width: cfg.view.0,
+                                view_height: cfg.view.1,
+                                fps_cap: cfg.fps_cap,
+                                headless,
+                            });
+                        }
+                    } else if skipped_while_hidden {
+                        await_keyframe = true;
+                        skipped_while_hidden = false;
                     }
                 }
                 continue;
@@ -1320,6 +1390,7 @@ where
                     tracing::info!("hibernating hidden session GPU and decoder");
                     decoder = None;
                     gpu = None;
+                    zoom.asked_gpu = 1;
                     in_decoder.clear();
                     undelivered = None;
                     last_gpu_geometry = None;
@@ -1328,7 +1399,7 @@ where
                 continue;
             }
             Some(z) = zoom_rx.recv() => {
-                if !zoom.want(z) {
+                if !zoom.want(z) || !visible {
                     continue;
                 }
                 // A still screen sends no frame, so redraw the last picture
@@ -1485,14 +1556,6 @@ where
                     }
                     await_keyframe = false;
                 }
-                if decoder.is_none() {
-                    if gpu.is_none() {
-                        gpu = open_gpu(video);
-                    }
-                    let dec = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
-                    video_label = tier_label(pipeline_opt, &dec);
-                    decoder = Some(dec);
-                }
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 in_decoder.push_back(cfg.geometry());
                 let t0 = std::time::Instant::now();
@@ -1593,8 +1656,10 @@ where
                 // a coded-stream change does, and drops the frame waiting
                 // for the UI with it.
                 if cfg.update(next, &mut zoom) {
-                    if decoder.is_some() {
+                    if visible && decoder.is_some() {
                         decoder = Some(new_decoder(&gpu, chroma, width, height)?);
+                    } else {
+                        decoder = None;
                     }
                     undelivered = None;
                     in_decoder.clear();
@@ -2070,17 +2135,22 @@ mod session_tests {
             let (status_tx, status_rx) = std::sync::mpsc::channel();
             let (input_tx, input_rx) = unbounded_channel();
             let (keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
-            let mut worker = tokio::task::spawn_local(session(
-                crd,
-                cwr,
-                VideoMode::Cpu,
-                frames_tx,
-                status_tx,
-                input_rx,
-                keymap_rx,
-                initial_visible,
-                hibernate_after,
-            ));
+            let mut worker = tokio::task::spawn_local(async move {
+                let mut input = Some(input_rx);
+                session(
+                    crd,
+                    cwr,
+                    VideoMode::Cpu,
+                    frames_tx,
+                    status_tx,
+                    &mut input,
+                    keymap_rx,
+                    initial_visible,
+                    hibernate_after,
+                    Rc::new(Cell::new(false)),
+                )
+                .await
+            });
             let server = server(FakeServer {
                 rd: Framed::new(srd),
                 wr: Framed::new(swr),
@@ -2322,31 +2392,62 @@ mod session_tests {
 
     #[test]
     fn ssh_failure_diagnosis_detects_missing_key_and_common_errors() {
+        let no_key = || SshAuthInfo {
+            has_any_key: false,
+            uses_default_ed25519: true,
+        };
+        let has_key = || SshAuthInfo {
+            has_any_key: true,
+            uses_default_ed25519: true,
+        };
         assert_eq!(
-            diagnose_ssh_failure("", Some(127), true),
+            diagnose_ssh_failure("", Some(127), "h", false, has_key),
             Some(SshFailure::ServerMissing)
         );
         assert_eq!(
             diagnose_ssh_failure(
                 "mini@192.168.1.75: Permission denied (publickey).\n",
                 Some(255),
-                false
+                "mini@192.168.1.75",
+                false,
+                no_key,
             ),
             Some(SshFailure::KeyMissing)
         );
         assert!(matches!(
-            diagnose_ssh_failure("mini@192.168.1.75: Permission denied (publickey).\n", Some(255), true),
-            Some(SshFailure::Message(m)) if m.contains("SSH key rejected")
+            diagnose_ssh_failure(
+                "mini@192.168.1.75: Permission denied (publickey).\n",
+                Some(255),
+                "mini@192.168.1.75",
+                false,
+                has_key,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("SSH key rejected")
         ));
         assert!(matches!(
-            diagnose_ssh_failure("ssh: connect to host 192.168.1.75 port 2222: Connection refused\n", Some(255), true),
-            Some(SshFailure::Message(m)) if m.contains("Connection refused")
+            diagnose_ssh_failure(
+                "ssh: connect to host 192.168.1.75 port 2222: Connection refused\n",
+                Some(255),
+                "mini@192.168.1.75",
+                false,
+                has_key,
+            ),
+            Some(SshFailure::Retryable(m)) if m.contains("Connection refused")
         ));
         assert!(matches!(
-            diagnose_ssh_failure("ssh: Could not resolve hostname badhost: Name or service not known\n", Some(255), true),
-            Some(SshFailure::Message(m)) if m.contains("Could not resolve hostname")
+            diagnose_ssh_failure(
+                "ssh: Could not resolve hostname badhost: Name or service not known\n",
+                Some(255),
+                "badhost",
+                false,
+                has_key,
+            ),
+            Some(SshFailure::Retryable(m)) if m.contains("Could not resolve hostname")
         ));
-        assert_eq!(diagnose_ssh_failure("", Some(255), true), None);
+        assert_eq!(
+            diagnose_ssh_failure("", Some(255), "h", false, has_key),
+            None
+        );
     }
 
     #[test]

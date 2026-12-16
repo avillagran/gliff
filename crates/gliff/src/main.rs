@@ -208,6 +208,7 @@ struct App {
     /// True while the compositor marks the window suspended or minimized (e.g.
     /// on another workspace), so video streaming can pause until shown again.
     window_suspended: Cell<bool>,
+    ssh_key_prompt_open: Cell<bool>,
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
@@ -249,6 +250,7 @@ struct Session {
     last_error: RefCell<Option<String>>,
     /// Automatic reconnects have given up; selecting the tab tries again.
     gave_up: Cell<bool>,
+    needs_ssh_key: Cell<bool>,
     /// gliff is being installed on the machine; selecting the tab waits for
     /// it instead of connecting into a half-written install.
     installing: Cell<bool>,
@@ -280,6 +282,7 @@ struct Session {
     zoom: Cell<u32>,
     /// Last visibility state sent to the current worker (`true` = shown).
     visible_sent: Cell<bool>,
+    visibility_gen: Cell<u64>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -322,6 +325,7 @@ impl Session {
             retries: Cell::new(0),
             last_error: RefCell::new(None),
             gave_up: Cell::new(false),
+            needs_ssh_key: Cell::new(false),
             installing: Cell::new(false),
             remembered: Cell::new(false),
             connected: Cell::new(false),
@@ -335,6 +339,7 @@ impl Session {
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
             visible_sent: Cell::new(true),
+            visibility_gen: Cell::new(0),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -760,6 +765,7 @@ fn build_ui(
         released: Cell::new(false),
         monitor: RefCell::new(None),
         window_suspended: Cell::new(false),
+        ssh_key_prompt_open: Cell::new(false),
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
@@ -1061,10 +1067,7 @@ fn connect_from_address_bar(ui: &Rc<App>) {
     let machine = ui.protocol.address();
     ui.entry.set_text("");
     ui.protocol.reset();
-    match find_session(ui, &machine) {
-        Some(s) => show_session(ui, &s),
-        None => open_machine(ui, &machine),
-    }
+    select_tab(ui, &machine);
     show_address_bar(ui, false);
     if active(ui).is_some() {
         ui.video.grab_focus();
@@ -1110,6 +1113,8 @@ fn sync_visibility(ui: &Rc<App>) {
     for s in ui.sessions.borrow().iter() {
         let visible = session_visible(ui, s);
         if s.visible_sent.replace(visible) != visible {
+            let vgen = s.visibility_gen.get().wrapping_add(1);
+            s.visibility_gen.set(vgen);
             if let Some(tx) = s.input_tx.borrow().as_ref() {
                 let _ = tx.send(clipboard::ToWorker::SetVisible(visible));
             }
@@ -1118,8 +1123,11 @@ fn sync_visibility(ui: &Rc<App>) {
                 let weak_s = Rc::downgrade(s);
                 glib::timeout_add_local_once(Duration::from_secs(5), move || {
                     if let (Some(ui), Some(s)) = (weak_ui.upgrade(), weak_s.upgrade()) {
-                        if !session_visible(&ui, &s) {
+                        if s.visibility_gen.get() == vgen && !session_visible(&ui, &s) {
                             s.last_frame.borrow_mut().take();
+                            if is_active(&ui, &s) {
+                                ui.frame.clear();
+                            }
                         }
                     }
                 });
@@ -1131,6 +1139,13 @@ fn sync_visibility(ui: &Rc<App>) {
 /// Watch the toplevel surface state so windows moved to an inactive workspace
 /// or minimized pause streaming and resume cleanly when shown again.
 fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
+    let ui_active = ui.clone();
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() && ui_active.window_suspended.replace(false) {
+            tracing::debug!("window became active; resuming visibility");
+            sync_visibility(&ui_active);
+        }
+    });
     let ui = ui.clone();
     window.connect_realize(move |window| {
         let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
@@ -1138,6 +1153,7 @@ fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
         };
         let is_hidden = |state: gdk::ToplevelState| {
             state.intersects(gdk::ToplevelState::SUSPENDED | gdk::ToplevelState::MINIMIZED)
+                && !state.contains(gdk::ToplevelState::FOCUSED)
         };
         let suspended = is_hidden(toplevel.state());
         if ui.window_suspended.replace(suspended) != suspended {
@@ -1522,12 +1538,12 @@ fn select_tab(ui: &Rc<App>, name: &str) {
     }
     match find_session(ui, name) {
         Some(s) => {
+            show_session(ui, &s);
             if s.gave_up.get() && !s.installing.get() {
                 s.retries.set(0);
                 s.gave_up.set(false);
                 start_session(ui.clone(), s.clone());
             }
-            show_session(ui, &s);
         }
         None => open_machine(ui, name),
     }
@@ -1568,8 +1584,8 @@ fn show_controlling(ui: &Rc<App>, name: &str) {
 fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     let s = Rc::new(Session::new(endpoint));
     ui.sessions.borrow_mut().push(s.clone());
-    start_session(ui.clone(), s.clone());
     show_session(ui, &s);
+    start_session(ui.clone(), s.clone());
 }
 
 /// Open a second connection to the same machine while the source tab keeps streaming.
@@ -1906,6 +1922,12 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let visible = session_visible(&ui, &s);
     let allow_hibernate = !ui.cli.stdio;
     s.visible_sent.set(visible);
+    s.needs_ssh_key.set(false);
+    if is_active(&ui, &s) && !ui.cli.no_clipboard {
+        if let Some(watch) = ui.local_clipboard.borrow().as_ref() {
+            watch.reoffer();
+        }
+    }
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -2076,55 +2098,94 @@ fn probe_foreign(ui: Rc<App>, s: Rc<Session>) {
 
 /// Offer to install gliff on a session's machine, then connect again. Only
 /// for the default server: a custom `--server-bin` is the user's own setup.
-fn offer_ssh_key_setup(ui: Rc<App>, s: Rc<Session>, generation: u64) {
+fn offer_ssh_key_setup(ui: Rc<App>, s: Rc<Session>) {
     let Endpoint::Ssh(target) = &s.endpoint else {
         return;
     };
-    let host = target.host.clone();
+    if ui.ssh_key_prompt_open.replace(true) {
+        return;
+    }
+    let host = active(&ui)
+        .filter(|a| a.needs_ssh_key.get())
+        .and_then(|a| match &a.endpoint {
+            Endpoint::Ssh(t) => Some(t.host.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| target.host.clone());
     glib::spawn_future_local(async move {
         let dialog = adw::AlertDialog::new(
             Some("Create an SSH key to connect?"),
             Some(&format!(
                 "This computer has no SSH key yet, and {host} requires public-key \
                  authentication.\n\n\
-                 gliff can create ~/.ssh/id_ed25519 and reconnect automatically. \
-                 If {host} runs gliff-win or gliff-osx, approve the connection prompt \
-                 shown on that computer."
+                 gliff can create a passphrase-less key at ~/.ssh/id_ed25519 and \
+                 reconnect automatically. On gliff-win or gliff-osx, approve the \
+                 prompt shown on that computer; on Linux SSH servers, add \
+                 ~/.ssh/id_ed25519.pub to authorized_keys (e.g. via ssh-copy-id)."
             )),
         );
         dialog.add_responses(&[("cancel", "Cancel"), ("create", "Create Key & Connect")]);
         dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("create"));
         dialog.set_close_response("cancel");
-        if dialog.choose_future(Some(&ui.window)).await != "create" {
+        let response = dialog.choose_future(Some(&ui.window)).await;
+        ui.ssh_key_prompt_open.set(false);
+        if response != "create" {
+            let pending: Vec<Rc<Session>> = ui
+                .sessions
+                .borrow()
+                .iter()
+                .filter(|sess| sess.needs_ssh_key.get())
+                .cloned()
+                .collect();
+            for sess in pending {
+                set_status(
+                    &ui,
+                    &sess,
+                    "No SSH key on this computer — click the tab to create one or retry",
+                );
+            }
             return;
         }
-        let current = || {
-            s.generation.get() == generation
-                && find_session(&ui, &s.name).is_some_and(|open| Rc::ptr_eq(&open, &s))
-        };
-        if !current() {
-            return;
+        let pending_before: Vec<Rc<Session>> = ui
+            .sessions
+            .borrow()
+            .iter()
+            .filter(|sess| sess.needs_ssh_key.get())
+            .cloned()
+            .collect();
+        for sess in &pending_before {
+            sess.gave_up.set(false);
+            set_status(&ui, sess, "Creating ~/.ssh/id_ed25519…");
         }
-        set_status(&ui, &s, "Creating ~/.ssh/id_ed25519…");
         let created = gtk::gio::spawn_blocking(create_default_ssh_key)
             .await
             .map_err(|_| "background task failed".to_string())
             .and_then(|r| r);
+        let pending_after: Vec<Rc<Session>> = ui
+            .sessions
+            .borrow()
+            .iter()
+            .filter(|sess| sess.needs_ssh_key.get())
+            .cloned()
+            .collect();
         match created {
             Ok(()) => {
-                tracing::info!(machine = %s.name, "created ~/.ssh/id_ed25519");
-                if current() {
-                    s.last_error.borrow_mut().take();
-                    s.retries.set(0);
-                    s.gave_up.set(false);
-                    start_session(ui.clone(), s.clone());
+                tracing::info!("created ~/.ssh/id_ed25519");
+                for sess in pending_after {
+                    sess.last_error.borrow_mut().take();
+                    sess.retries.set(0);
+                    sess.gave_up.set(false);
+                    start_session(ui.clone(), sess);
                 }
             }
             Err(why) => {
-                tracing::error!(machine = %s.name, error = %why, "ssh-keygen failed");
-                if current() {
-                    set_status(&ui, &s, &format!("Could not create SSH key: {why}"));
+                tracing::error!(error = %why, "ssh-keygen failed");
+                let msg = format!("Could not create SSH key: {why}");
+                for sess in pending_after {
+                    *sess.last_error.borrow_mut() = Some(msg.clone());
+                    set_status(&ui, &sess, &msg);
+                    sess.gave_up.set(true);
                 }
             }
         }
@@ -2144,8 +2205,17 @@ fn create_default_ssh_key() -> Result<(), String> {
             .map_err(|e| format!("create ~/.ssh: {e}"))?;
     }
     let key_path = ssh_dir.join("id_ed25519");
-    if key_path.is_file() {
-        return Ok(());
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(meta) if meta.file_type().is_file() => return Ok(()),
+        Ok(_) if key_path.is_file() => return Ok(()),
+        Ok(_) => {
+            return Err(format!(
+                "{} already exists and is not a regular file",
+                key_path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect {}: {e}", key_path.display())),
     }
     let out = std::process::Command::new("ssh-keygen")
         .args(["-t", "ed25519", "-N", "", "-f"])
@@ -2562,11 +2632,20 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                 Status::SshKeyMissing => {
                     let message = "No SSH key on this computer — create one to connect";
                     *s.last_error.borrow_mut() = Some(message.into());
+                    s.needs_ssh_key.set(true);
                     tracing::warn!(machine = %s.name, "no local SSH key for publickey auth");
                     set_status(&ui, &s, message);
                     show_disconnected(&ui, &s);
                     s.gave_up.set(true);
-                    offer_ssh_key_setup(ui.clone(), s.clone(), generation);
+                    offer_ssh_key_setup(ui.clone(), s.clone());
+                    return glib::ControlFlow::Break;
+                }
+                Status::SshFatal(message) => {
+                    *s.last_error.borrow_mut() = Some(message.clone());
+                    tracing::error!(machine = %s.name, error = %message, "SSH connection failed");
+                    set_status(&ui, &s, &format!("{message}\nClick the tab to try again."));
+                    show_disconnected(&ui, &s);
+                    s.gave_up.set(true);
                     return glib::ControlFlow::Break;
                 }
                 Status::AuthFailed(why) => {

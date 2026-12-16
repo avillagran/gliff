@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
@@ -36,24 +37,57 @@ impl SshTarget {
     }
 }
 
-/// Maximum bytes of ssh stderr retained for error diagnosis.
+/// Maximum trailing bytes of ssh stderr retained for error diagnosis.
 const STDERR_CAPTURE_LIMIT: usize = 4096;
 
 /// Captured ssh stderr from [`spawn_ssh`].
-pub struct SshStderr(Option<tokio::task::JoinHandle<String>>);
+pub struct SshStderr {
+    buf: Option<Arc<Mutex<Vec<u8>>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
 
 impl SshStderr {
-    /// Collect captured ssh stderr, bounded by a short timeout so a lingering
-    /// grandchild cannot stall error reporting.
-    pub async fn collect(self) -> String {
-        let Some(handle) = self.0 else {
-            return String::new();
-        };
-        match tokio::time::timeout(Duration::from_millis(250), handle).await {
-            Ok(Ok(text)) => text,
-            _ => String::new(),
+    fn none() -> Self {
+        Self {
+            buf: None,
+            task: None,
         }
     }
+
+    /// Collect captured ssh stderr, bounded by a short timeout so a lingering
+    /// grandchild (such as a `ProxyCommand`) cannot stall error reporting.
+    /// Always returns whatever trailing bytes were captured so far.
+    pub async fn collect(self) -> String {
+        if let Some(mut task) = self.task {
+            if tokio::time::timeout(Duration::from_millis(250), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+        let Some(buf) = self.buf else {
+            return String::new();
+        };
+        let captured = buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+}
+
+/// A reactive fallback connection on port 2222 (`gliff-win`, `gliff-osx`),
+/// produced only after the default port 22 refused the connection.
+#[derive(Debug, Clone)]
+pub struct SshFallback {
+    pub target: SshTarget,
+    /// Disabled when `known_hosts` already has an entry for this host (on port 22).
+    pub accept_new_host_keys: bool,
+}
+
+/// Summary of local SSH keys that OpenSSH can offer for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshAuthInfo {
+    pub has_any_key: bool,
+    pub uses_default_ed25519: bool,
 }
 
 /// The spawned ssh process and its piped stdio, joined into one duplex stream.
@@ -65,25 +99,40 @@ pub struct SshStream {
 }
 
 /// Spawn ssh. Compression is off (video is already compressed), the socket
-/// asks for low-latency queuing, an inline port (`user@host:2222`) or a host
-/// whose port 22 refuses while port 2222 accepts (`gliff-win`, `gliff-osx`)
+/// asks for low-latency queuing, an inline port (`user@host:2222`, `[::1]:2222`)
 /// is translated to `-p`, and an unknown host key is accepted on first
 /// connect unless ssh config says otherwise. stderr is forwarded to the
-/// client's terminal and retained for human-readable connection errors.
+/// client's terminal and its trailing bytes are retained for error diagnosis.
 pub fn spawn_ssh(target: &SshTarget) -> io::Result<SshStream> {
-    spawn_piped_with_stderr(ssh_command(target))
+    spawn_ssh_with_options(target, true)
 }
 
-fn ssh_command(target: &SshTarget) -> Command {
-    let (host, port_args, _fallback) = resolve_ssh_destination(&target.host, &target.ssh_args);
-    let mut ssh_args = target.ssh_args.clone();
-    ssh_args.extend(port_args);
+/// Spawn ssh with explicit control over `StrictHostKeyChecking=accept-new`.
+pub fn spawn_ssh_with_options(
+    target: &SshTarget,
+    accept_new_host_keys: bool,
+) -> io::Result<SshStream> {
+    spawn_piped_with_stderr(ssh_command(target, accept_new_host_keys))
+}
+
+fn ssh_command(target: &SshTarget, accept_new_host_keys: bool) -> Command {
+    let (host, ssh_args) = target_with_inline_port(target);
     let mut cmd = Command::new("ssh");
-    cmd.args(base_args(&ssh_args, &host, true))
+    cmd.args(base_args(&ssh_args, &host, accept_new_host_keys))
         .arg(&target.server_bin)
         .arg("--stdio")
         .args(&target.server_args);
     cmd
+}
+
+fn target_with_inline_port(target: &SshTarget) -> (String, Vec<String>) {
+    let (host, inline_port) = split_host_port(&target.host);
+    let mut ssh_args = target.ssh_args.clone();
+    if let Some(port) = inline_port {
+        ssh_args.push("-p".into());
+        ssh_args.push(port.to_string());
+    }
+    (host, ssh_args)
 }
 
 fn spawn_piped(mut cmd: Command) -> io::Result<SshStream> {
@@ -98,7 +147,7 @@ fn spawn_piped(mut cmd: Command) -> io::Result<SshStream> {
         child,
         stdin,
         stdout,
-        stderr: SshStderr(None),
+        stderr: SshStderr::none(),
     })
 }
 
@@ -111,29 +160,46 @@ fn spawn_piped_with_stderr(mut cmd: Command) -> io::Result<SshStream> {
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_task = captured.clone();
     let stderr_task = tokio::spawn(async move {
         let mut stderr = stderr;
         let mut buf = [0u8; 1024];
-        let mut captured = Vec::new();
         while let Ok(n) = stderr.read(&mut buf).await {
             if n == 0 {
                 break;
             }
             let chunk = &buf[..n];
             let _ = io::Write::write_all(&mut io::stderr(), chunk);
-            if captured.len() < STDERR_CAPTURE_LIMIT {
-                let keep = n.min(STDERR_CAPTURE_LIMIT - captured.len());
-                captured.extend_from_slice(&chunk[..keep]);
-            }
+            let mut dst = captured_task.lock().unwrap_or_else(|e| e.into_inner());
+            append_bounded_tail(&mut dst, chunk, STDERR_CAPTURE_LIMIT);
         }
-        String::from_utf8_lossy(&captured).into_owned()
     });
     Ok(SshStream {
         child,
         stdin,
         stdout,
-        stderr: SshStderr(Some(stderr_task)),
+        stderr: SshStderr {
+            buf: Some(captured),
+            task: Some(stderr_task),
+        },
     })
+}
+
+fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if chunk.len() >= limit {
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    let overflow = (buf.len() + chunk.len()).saturating_sub(limit);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend_from_slice(chunk);
 }
 
 /// The ssh options every gliff connection uses, ending with `--` and the
@@ -160,29 +226,14 @@ fn base_args(ssh_args: &[String], host: &str, accept_new_keys: bool) -> Vec<OsSt
 /// How long `ssh -G` may run before it is killed.
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Effective configuration and debug trace from `ssh -G -v`.
-struct SshConfigOutput {
-    stdout: String,
-    stderr: String,
+struct CmdOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
-/// Whether ssh's effective StrictHostKeyChecking for this host is the default
-/// `ask`, i.e. neither ssh config nor ssh_args set it.
-fn host_key_checking_is_default(ssh_args: &[String], host: &str) -> bool {
-    ssh_config(ssh_args, host)
-        .is_some_and(|out| out.stdout.lines().any(|l| l == "stricthostkeychecking ask"))
-}
-
-/// `ssh -G -v`: the effective client configuration and matched config-file
-/// trace for `host`, bounded by [`SSH_CONFIG_TIMEOUT`], or `None` when ssh
-/// cannot be run or times out.
-fn ssh_config(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
-    let mut child = std::process::Command::new("ssh")
-        .arg("-G")
-        .arg("-v")
-        .args(ssh_args)
-        .arg("--")
-        .arg(host)
+fn run_cmd_with_timeout(mut cmd: std::process::Command, timeout: Duration) -> Option<CmdOutput> {
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -200,7 +251,8 @@ fn ssh_config(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
         let _ = stderr_pipe.read_to_end(&mut buf);
         buf
     });
-    let deadline = Instant::now() + SSH_CONFIG_TIMEOUT;
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -209,7 +261,10 @@ fn ssh_config(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(10);
+            }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -219,10 +274,260 @@ fn ssh_config(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
     };
     let stdout = out_reader.join().ok()?;
     let stderr = err_reader.join().ok()?;
-    status.filter(|s| s.success()).map(|_| SshConfigOutput {
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    status.map(|status| CmdOutput {
+        status,
+        stdout,
+        stderr,
     })
+}
+
+/// Effective configuration and debug trace from `ssh -G`.
+struct SshConfigOutput {
+    stdout: String,
+    stderr: String,
+}
+
+/// Whether ssh's effective StrictHostKeyChecking for this host is the default
+/// `ask`, i.e. neither ssh config nor ssh_args set it.
+fn host_key_checking_is_default(ssh_args: &[String], host: &str) -> bool {
+    ssh_config_brief(ssh_args, host)
+        .is_some_and(|out| out.stdout.lines().any(|l| l == "stricthostkeychecking ask"))
+}
+
+fn ssh_config_brief(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-G").args(ssh_args).arg("--").arg(host);
+    let out = run_cmd_with_timeout(cmd, SSH_CONFIG_TIMEOUT)?;
+    out.status.success().then(|| SshConfigOutput {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// `ssh -G -vvv -oLogLevel=DEBUG3`: the effective client configuration and
+/// matched `Host`/`Match` config-file trace for `host`, bounded by
+/// [`SSH_CONFIG_TIMEOUT`].
+fn ssh_config(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-G")
+        .arg("-vvv")
+        .arg("-oLogLevel=DEBUG3")
+        .args(ssh_args)
+        .arg("--")
+        .arg(host);
+    let out = run_cmd_with_timeout(cmd, SSH_CONFIG_TIMEOUT)?;
+    out.status.success().then(|| SshConfigOutput {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// Reactive port-2222 fallback for `gliff-win`/`gliff-osx` after port 22 refused.
+pub fn fallback_ssh_target(target: &SshTarget) -> Option<SshFallback> {
+    let (host, inline_port) = split_host_port(&target.host);
+    if inline_port.is_some() || ssh_uri_has_port(&target.host) || args_set_port(&target.ssh_args) {
+        return None;
+    }
+    let cfg = ssh_config(&target.ssh_args, &host)?;
+    let mut view = SshConfigView::parse(&cfg.stdout)?;
+    if view.port == 22 && config_sets_port(&cfg.stderr, |p| std::fs::read_to_string(p).ok()) {
+        view.explicit_port = true;
+    }
+    if view.proxied || view.explicit_port || view.port != 22 {
+        return None;
+    }
+    if probe_port_family(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family) != PortState::Open
+    {
+        return None;
+    }
+    let already_known = host_in_known_hosts(&view.hostname, &view.known_hosts_files);
+    let mut fallback = target.clone();
+    fallback.host = host;
+    fallback.ssh_args.push("-p".into());
+    fallback.ssh_args.push(GLIFF_ALT_SSH_PORT.to_string());
+    Some(SshFallback {
+        target: fallback,
+        accept_new_host_keys: !already_known,
+    })
+}
+
+/// Inspect OpenSSH's effective `IdentityFile`s and `IdentityAgent` for `target`.
+pub fn ssh_auth_probe(target: &SshTarget) -> SshAuthInfo {
+    let (host, ssh_args) = target_with_inline_port(target);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let default_ed25519 = home.as_ref().map(|h| h.join(".ssh").join("id_ed25519"));
+    if let Some(cfg) = ssh_config_brief(&ssh_args, &host) {
+        let mut identity_files = Vec::new();
+        let mut has_unexpandable = false;
+        let mut agent = Some(IdentityAgent::Env);
+        for line in cfg.stdout.lines() {
+            let Some((k, rest)) = line.split_once(' ') else {
+                continue;
+            };
+            let v = rest.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k {
+                "identityfile" if !v.eq_ignore_ascii_case("none") => {
+                    match expand_ssh_path(v, home.as_deref()) {
+                        ExpandedPath::Path(p) => identity_files.push(p),
+                        ExpandedPath::Unexpandable => has_unexpandable = true,
+                    }
+                }
+                "identityagent" => {
+                    if v.eq_ignore_ascii_case("none") {
+                        agent = Some(IdentityAgent::None);
+                    } else if v == "SSH_AUTH_SOCK" {
+                        agent = Some(IdentityAgent::Env);
+                    } else if let Some(var) = v.strip_prefix('$') {
+                        agent =
+                            std::env::var_os(var).map(|p| IdentityAgent::Path(PathBuf::from(p)));
+                    } else {
+                        agent = match expand_ssh_path(v, home.as_deref()) {
+                            ExpandedPath::Path(p) => Some(IdentityAgent::Path(p)),
+                            ExpandedPath::Unexpandable => None,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_file = has_unexpandable || identity_files.iter().any(|p| p.is_file());
+        let has_agent = has_ssh_agent_keys(agent.as_ref());
+        let uses_default_ed25519 = default_ed25519
+            .as_ref()
+            .is_some_and(|ed| identity_files.iter().any(|p| p == ed));
+        return SshAuthInfo {
+            has_any_key: has_file || has_agent,
+            uses_default_ed25519,
+        };
+    }
+    let has_default_file = home.as_ref().is_some_and(|h| {
+        let dir = h.join(".ssh");
+        [
+            "id_ed25519",
+            "id_rsa",
+            "id_ecdsa",
+            "id_ed25519_sk",
+            "id_ecdsa_sk",
+            "id_mldsa44_ed25519",
+        ]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+    });
+    SshAuthInfo {
+        has_any_key: has_default_file || has_ssh_agent_keys(Some(&IdentityAgent::Env)),
+        uses_default_ed25519: default_ed25519.is_some(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdentityAgent {
+    None,
+    Env,
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpandedPath {
+    Path(PathBuf),
+    Unexpandable,
+}
+
+fn expand_ssh_path(raw: &str, home: Option<&Path>) -> ExpandedPath {
+    let raw = raw.trim_matches('"');
+    let home_str = home.and_then(|h| h.to_str());
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    if let Some('~') = chars.peek().copied() {
+        chars.next();
+        match chars.peek().copied() {
+            Some('/') | None => {
+                let Some(h) = home_str else {
+                    return ExpandedPath::Unexpandable;
+                };
+                out.push_str(h);
+            }
+            Some(_) => return ExpandedPath::Unexpandable,
+        }
+    }
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('d') => {
+                    let Some(h) = home_str else {
+                        return ExpandedPath::Unexpandable;
+                    };
+                    out.push_str(h);
+                }
+                _ => return ExpandedPath::Unexpandable,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    ExpandedPath::Path(PathBuf::from(out))
+}
+
+fn has_ssh_agent_keys(agent: Option<&IdentityAgent>) -> bool {
+    let mut cmd = std::process::Command::new("ssh-add");
+    cmd.arg("-L");
+    match agent {
+        Some(IdentityAgent::None) | None => return false,
+        Some(IdentityAgent::Env) => {}
+        Some(IdentityAgent::Path(sock)) => {
+            cmd.env("SSH_AUTH_SOCK", sock);
+        }
+    }
+    run_cmd_with_timeout(cmd, Duration::from_secs(1))
+        .is_some_and(|out| out.status.success() && !out.stdout.is_empty())
+}
+
+fn host_in_known_hosts(hostname: &str, known_hosts_files: &[PathBuf]) -> bool {
+    if known_hosts_files.is_empty() {
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        cmd.arg("-F").arg(hostname);
+        return match run_cmd_with_timeout(cmd, SSH_CONFIG_TIMEOUT) {
+            Some(out) => out.status.success() && !out.stdout.is_empty(),
+            None => true,
+        };
+    }
+    for file in known_hosts_files {
+        if !file.is_file() {
+            continue;
+        }
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        cmd.arg("-F").arg(hostname).arg("-f").arg(file);
+        match run_cmd_with_timeout(cmd, SSH_CONFIG_TIMEOUT) {
+            Some(out) if out.status.success() && !out.stdout.is_empty() => return true,
+            Some(_) => {}
+            None => return true,
+        }
+    }
+    false
+}
+
+fn ssh_uri_has_port(destination: &str) -> bool {
+    let Some(rest) = destination.strip_prefix("ssh://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        bracketed
+            .split_once(']')
+            .and_then(|(_, tail)| tail.strip_prefix(':'))
+            .and_then(parse_port)
+            .is_some()
+    } else {
+        hostport
+            .split_once(':')
+            .filter(|(h, p)| !h.is_empty() && !p.contains(':'))
+            .and_then(|(_, p)| parse_port(p))
+            .is_some()
+    }
 }
 
 /// One command run on a host over ssh exec, such as
@@ -422,30 +727,35 @@ fn config_sets_port(stderr: &str, read_file: impl Fn(&Path) -> Option<String>) -
     let mut cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
     for raw_line in stderr.lines() {
         let line = raw_line.trim();
-        let (path, start_line) = if let Some(path) =
-            line.strip_prefix("debug1: Reading configuration data ")
-        {
-            (Path::new(path.trim()), 0usize)
-        } else {
-            let Some(rest) = line.strip_prefix("debug1: ") else {
-                continue;
+        let (path, start_line) =
+            if let Some(path) = line.strip_prefix("debug1: Reading configuration data ") {
+                (Path::new(path.trim()), 0usize)
+            } else {
+                let Some(rest) = line
+                    .strip_prefix("debug1: ")
+                    .or_else(|| line.strip_prefix("debug3: "))
+                else {
+                    continue;
+                };
+                let Some((path_str, after_line)) = rest.rsplit_once(" line ") else {
+                    continue;
+                };
+                let Some((num_str, action)) = after_line.split_once(": ") else {
+                    continue;
+                };
+                if !(action.starts_with("Applying options for ")
+                    || action.starts_with("Matched ")
+                    || action.starts_with("matched "))
+                {
+                    continue;
+                }
+                let Ok(line_no) = num_str.parse::<usize>() else {
+                    continue;
+                };
+                // `line_no` is 1-based and points at the `Host`/`Match` header;
+                // scan directives starting on the following line (`line_no`).
+                (Path::new(path_str.trim()), line_no)
             };
-            let Some((path_str, after_line)) = rest.rsplit_once(" line ") else {
-                continue;
-            };
-            let Some((num_str, action)) = after_line.split_once(": ") else {
-                continue;
-            };
-            if !(action.starts_with("Applying options for ") || action.starts_with("Matched ")) {
-                continue;
-            }
-            let Ok(line_no) = num_str.parse::<usize>() else {
-                continue;
-            };
-            // `line_no` is 1-based and points at the `Host`/`Match` header;
-            // scan directives starting on the following line (`line_no`).
-            (Path::new(path_str.trim()), line_no)
-        };
         let lines = cache.entry(path.to_path_buf()).or_insert_with(|| {
             read_file(path).map(|text| text.lines().map(str::to_owned).collect())
         });
@@ -479,6 +789,13 @@ fn args_set_port(args: &[String]) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressFamily {
+    Any,
+    Inet,
+    Inet6,
+}
+
 /// The parts of `ssh -G` output the port fallback looks at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SshConfigView {
@@ -489,11 +806,16 @@ struct SshConfigView {
     /// A ProxyJump or ProxyCommand is set: the host may not be reachable
     /// from here directly, so probing it means nothing.
     proxied: bool,
+    address_family: AddressFamily,
+    known_hosts_files: Vec<PathBuf>,
 }
 
 impl SshConfigView {
     fn parse(output: &str) -> Option<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         let (mut hostname, mut port, mut proxied) = (None, None, false);
+        let mut address_family = AddressFamily::Any;
+        let mut known_hosts_files = Vec::new();
         for line in output.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
@@ -503,6 +825,23 @@ impl SshConfigView {
                 "hostname" => hostname = Some(value.to_owned()),
                 "port" => port = value.parse().ok(),
                 "proxyjump" | "proxycommand" => proxied |= !value.eq_ignore_ascii_case("none"),
+                "addressfamily" => {
+                    address_family = match value {
+                        "inet" => AddressFamily::Inet,
+                        "inet6" => AddressFamily::Inet6,
+                        _ => AddressFamily::Any,
+                    };
+                }
+                "userknownhostsfile" | "globalknownhostsfile" => {
+                    for token in value.split_whitespace() {
+                        if token.eq_ignore_ascii_case("none") {
+                            continue;
+                        }
+                        if let ExpandedPath::Path(p) = expand_ssh_path(token, home.as_deref()) {
+                            known_hosts_files.push(p);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -511,6 +850,8 @@ impl SshConfigView {
             port: port?,
             explicit_port: false,
             proxied,
+            address_family,
+            known_hosts_files,
         })
     }
 }
@@ -533,12 +874,44 @@ fn fallback_port(view: &SshConfigView, probe: impl Fn(&str, u16) -> PortState) -
     (probe(&view.hostname, GLIFF_ALT_SSH_PORT) == PortState::Open).then_some(GLIFF_ALT_SSH_PORT)
 }
 
-/// TCP-connect to `host:port`, trying at most two of its addresses.
+fn select_probe_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    family: AddressFamily,
+) -> Vec<SocketAddr> {
+    match family {
+        AddressFamily::Inet => addrs.into_iter().filter(|a| a.is_ipv4()).take(2).collect(),
+        AddressFamily::Inet6 => addrs.into_iter().filter(|a| a.is_ipv6()).take(2).collect(),
+        AddressFamily::Any => {
+            let mut first_v4 = None;
+            let mut first_v6 = None;
+            let mut order = Vec::with_capacity(2);
+            for addr in addrs {
+                if addr.is_ipv4() && first_v4.is_none() {
+                    first_v4 = Some(addr);
+                    order.push(addr);
+                } else if addr.is_ipv6() && first_v6.is_none() {
+                    first_v6 = Some(addr);
+                    order.push(addr);
+                }
+                if first_v4.is_some() && first_v6.is_some() {
+                    break;
+                }
+            }
+            order
+        }
+    }
+}
+
+/// TCP-connect to `host:port`, trying at most one IPv6 and one IPv4 address.
 fn probe_port(host: &str, port: u16) -> PortState {
+    probe_port_family(host, port, AddressFamily::Any)
+}
+
+fn probe_port_family(host: &str, port: u16, family: AddressFamily) -> PortState {
     let Ok(addrs) = (host, port).to_socket_addrs() else {
         return PortState::Unknown;
     };
-    let addrs: Vec<SocketAddr> = addrs.take(2).collect();
+    let addrs = select_probe_addrs(addrs, family);
     probe_addrs(&addrs, PORT_PROBE_TIMEOUT)
 }
 
@@ -560,7 +933,7 @@ mod tests {
     #[test]
     fn host_cannot_supply_ssh_options() {
         let target = SshTarget::new("-oProxyCommand=touch /tmp/unwanted");
-        let cmd = ssh_command(&target);
+        let cmd = ssh_command(&target, true);
         let args: Vec<_> = cmd
             .as_std()
             .get_args()
@@ -687,6 +1060,8 @@ mod tests {
                 port: 22,
                 explicit_port: false,
                 proxied: false,
+                address_family: AddressFamily::Any,
+                known_hosts_files: Vec::new(),
             })
         );
         let jumped = "hostname 10.0.0.2\nport 22\nproxyjump bastion\n";
@@ -701,6 +1076,8 @@ mod tests {
             port,
             explicit_port: false,
             proxied,
+            address_family: AddressFamily::Any,
+            known_hosts_files: Vec::new(),
         }
     }
 
@@ -801,7 +1178,7 @@ debug1: /tmp/ssh_config line 7: Applying options for *
 
     #[test]
     fn ssh_command_translates_inline_port_for_gliff_sessions() {
-        let cmd = ssh_command(&SshTarget::new("2@192.168.1.75:2222"));
+        let cmd = ssh_command(&SshTarget::new("2@192.168.1.75:2222"), false);
         let args: Vec<String> = cmd
             .as_std()
             .get_args()

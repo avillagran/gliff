@@ -783,14 +783,11 @@ impl Session {
                         self.wake_capture();
                         self.want_keyframe = true;
                         self.next_send_at = now;
-                        if self.pending.is_none() {
-                            if self.has_still_frame() {
-                                self.refines = 0;
-                                self.next_refine_at = now;
-                            } else {
-                                self.capturer().recapture().ok();
-                                self.capture_asked = true;
-                            }
+                        self.pending = None;
+                        self.capture_asked = self.capturer().recapture().is_ok();
+                        if self.has_still_frame() {
+                            self.refines = 0;
+                            self.next_refine_at = now + Duration::from_millis(100);
                         }
                     }
                 }
