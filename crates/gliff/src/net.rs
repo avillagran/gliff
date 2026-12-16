@@ -5,6 +5,7 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -14,8 +15,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE,
-    FEATURE_STREAM_PAUSE, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_CLIENT_REPEAT,
+    FEATURE_LOCK_STATE, FEATURE_STREAM_PAUSE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -509,6 +510,17 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     tier_label_str(pipeline, decoder.label())
 }
 
+/// Track held keys for an older server without `client-repeat`, returning true
+/// for auto-repeat presses that should be dropped.
+fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) -> bool {
+    if pressed {
+        !held_keys.insert(keycode)
+    } else {
+        held_keys.remove(&keycode);
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session<R, W>(
     rd: R,
@@ -568,6 +580,7 @@ where
     let mut headless = false;
     let mut server_supports_pause = false;
     let mut server_locks = false;
+    let mut server_client_repeat = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -584,6 +597,7 @@ where
                 tracing::debug!(?features, "server features");
                 server_supports_pause = features.iter().any(|f| f == FEATURE_STREAM_PAUSE);
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -687,6 +701,7 @@ where
         let clipboard = clipboard.clone();
         tokio::task::spawn_local(async move {
             let mut follow_keymap = true;
+            let mut held_keys: BTreeSet<u32> = BTreeSet::new();
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -701,6 +716,12 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
+                        Some(ToWorker::Send(ClientMsg::Key { keycode, pressed }))
+                            if !server_client_repeat
+                                && is_legacy_repeat(&mut held_keys, keycode, pressed) =>
+                        {
+                            continue;
+                        }
                         Some(ToWorker::Send(m)) => {
                             // Safety net: if user keyboard/button input arrives while
                             // a compositor failed to clear SUSPENDED, wake immediately.
@@ -1940,5 +1961,14 @@ mod session_tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn is_legacy_repeat_drops_only_repeated_presses() {
+        let mut held = BTreeSet::new();
+        assert!(!is_legacy_repeat(&mut held, 31, true));
+        assert!(is_legacy_repeat(&mut held, 31, true));
+        assert!(!is_legacy_repeat(&mut held, 31, false));
+        assert!(!is_legacy_repeat(&mut held, 31, true));
     }
 }
