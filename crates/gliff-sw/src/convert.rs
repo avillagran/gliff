@@ -245,20 +245,18 @@ pub fn i420_to_bgra(
     );
     let (sy, su, sv) = strides;
     let mut out = vec![0u8; width * height * 4];
-    conv_pool().install(|| {
-        out.par_chunks_mut(width * 4)
-            .enumerate()
-            .for_each(|(row, line)| {
-                let cw = width / 2;
-                row_bgra(
-                    &y[row * sy..][..width],
-                    &u[row / 2 * su..][..cw],
-                    &v[row / 2 * sv..][..cw],
-                    line,
-                    true,
-                );
-            });
-    });
+    out.par_chunks_mut(width * 4)
+        .enumerate()
+        .for_each(|(row, line)| {
+            let cw = width / 2;
+            row_bgra(
+                &y[row * sy..][..width],
+                &u[row / 2 * su..][..cw],
+                &v[row / 2 * sv..][..cw],
+                line,
+                true,
+            );
+        });
     out
 }
 
@@ -266,20 +264,18 @@ pub fn i420_to_bgra(
 pub fn yuv444_to_bgra(src: &Yuv444) -> Vec<u8> {
     let w = src.width;
     let mut out = vec![0u8; w * src.height * 4];
-    conv_pool().install(|| {
-        out.par_chunks_mut(w * 4)
-            .enumerate()
-            .for_each(|(row, line)| {
-                let at = row * w..row * w + w;
-                row_bgra(
-                    &src.y[at.clone()],
-                    &src.u[at.clone()],
-                    &src.v[at],
-                    line,
-                    false,
-                );
-            });
-    });
+    out.par_chunks_mut(w * 4)
+        .enumerate()
+        .for_each(|(row, line)| {
+            let at = row * w..row * w + w;
+            row_bgra(
+                &src.y[at.clone()],
+                &src.u[at.clone()],
+                &src.v[at],
+                line,
+                false,
+            );
+        });
     out
 }
 

@@ -34,6 +34,9 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional feature advertised when the server honors
 /// [`ClientMsg::SetStreaming`] to pause and resume video capture/encoding.
+/// Servers advertising this feature must emit a fresh keyframe when resumed
+/// (`paused: false`), because clients rely on it instead of sending a separate
+/// `RequestKeyframe`.
 pub const FEATURE_STREAM_PAUSE: &str = "stream-pause";
 
 /// Optional behaviours this build supports, exchanged in the handshake. A

@@ -647,9 +647,14 @@ impl Session {
                         tracing::debug!("resuming video stream");
                         self.want_keyframe = true;
                         self.next_send_at = now;
-                        if self.pending.is_none() && self.last_frame.is_some() {
+                        // Discard any frame captured at the start of the pause
+                        // and force a full-damage capture so the resumed tab
+                        // sees live screen contents (including after a resize).
+                        self.pending = None;
+                        self.capture_asked = self.capturer().recapture().is_ok();
+                        if self.last_frame.is_some() {
                             self.refines = 0;
-                            self.next_refine_at = now;
+                            self.next_refine_at = now + Duration::from_millis(100);
                         }
                     }
                 }
@@ -881,9 +886,9 @@ impl Session {
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
                 }
-                // Retain the latest captured frame even while paused so resume
-                // encodes current screen contents instead of a stale last_frame.
-                self.pending = Some(image);
+                if !self.paused {
+                    self.pending = Some(image);
+                }
                 self.capture_asked = false;
                 self.blocked_noted = false;
             }

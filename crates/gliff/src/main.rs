@@ -198,6 +198,9 @@ struct Session {
     zoom: Cell<u32>,
     /// Last visibility state sent to the current worker (`true` = shown).
     visible_sent: Cell<bool>,
+    /// Bumped on every visibility transition so an earlier hide timer never
+    /// clears `last_frame` after the tab was shown and hidden again.
+    visibility_gen: Cell<u64>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -233,6 +236,7 @@ impl Session {
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
             visible_sent: Cell::new(true),
+            visibility_gen: Cell::new(0),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -533,12 +537,17 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     // closed, then any named on the command line, which is shown first.
     let config = Config::load(&ui.config_path);
     let from_cli = endpoints_from_cli(cli);
+    let mut deferred_starts: Vec<Rc<Session>> = Vec::new();
     for machine in &config.open {
-        open_session(&ui, ssh_endpoint(cli, machine));
+        let s = Rc::new(Session::new(ssh_endpoint(cli, machine)));
+        ui.sessions.borrow_mut().push(s.clone());
+        deferred_starts.push(s);
     }
     for endpoint in from_cli.iter().cloned() {
         if find_session(&ui, machine_name(&endpoint)).is_none() {
-            open_session(&ui, endpoint);
+            let s = Rc::new(Session::new(endpoint));
+            ui.sessions.borrow_mut().push(s.clone());
+            deferred_starts.push(s);
         }
     }
     // The address bar showed for the empty tabs; with sessions open it
@@ -551,7 +560,17 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .and_then(|name| find_session(&ui, &name))
         .or_else(|| ui.sessions.borrow().first().cloned());
     match first {
-        Some(first) => show_session(&ui, &first),
+        Some(first) => {
+            show_session(&ui, &first);
+            // Start the active tab first so it opens the single GPU context
+            // while background tabs connect hibernated (zero GPU/decoder RAM).
+            start_session(ui.clone(), first.clone());
+            for s in deferred_starts {
+                if !Rc::ptr_eq(&s, &first) {
+                    start_session(ui.clone(), s);
+                }
+            }
+        }
         None if ui.tabs.first_child().is_none() => {
             entry.grab_focus();
         }
@@ -679,13 +698,30 @@ fn session_visible(ui: &App, s: &Rc<Session>) -> bool {
 }
 
 /// Notify any worker whose visibility changed so background tabs and windows
-/// on hidden workspaces pause video streaming.
-fn sync_visibility(ui: &App) {
+/// on hidden workspaces pause video streaming, and release cached dmabuf
+/// textures once a background tab has stayed hidden past the grace period.
+fn sync_visibility(ui: &Rc<App>) {
     for s in ui.sessions.borrow().iter() {
         let visible = session_visible(ui, s);
         if s.visible_sent.replace(visible) != visible {
+            let vgen = s.visibility_gen.get().wrapping_add(1);
+            s.visibility_gen.set(vgen);
             if let Some(tx) = s.input_tx.borrow().as_ref() {
                 let _ = tx.send(clipboard::ToWorker::SetVisible(visible));
+            }
+            if !visible {
+                let weak_ui = Rc::downgrade(ui);
+                let weak_s = Rc::downgrade(s);
+                glib::timeout_add_local_once(Duration::from_secs(5), move || {
+                    if let (Some(ui), Some(s)) = (weak_ui.upgrade(), weak_s.upgrade()) {
+                        if s.visibility_gen.get() == vgen && !session_visible(&ui, &s) {
+                            s.last_frame.borrow_mut().take();
+                            if is_active(&ui, &s) {
+                                ui.frame.clear();
+                            }
+                        }
+                    }
+                });
             }
         }
     }
@@ -694,6 +730,13 @@ fn sync_visibility(ui: &App) {
 /// Watch the toplevel surface state so windows moved to an inactive workspace
 /// or minimized pause streaming and resume cleanly when shown again.
 fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
+    let ui_active = ui.clone();
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() && ui_active.window_suspended.replace(false) {
+            tracing::debug!("window became active; resuming visibility");
+            sync_visibility(&ui_active);
+        }
+    });
     let ui = ui.clone();
     window.connect_realize(move |window| {
         let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
@@ -701,6 +744,7 @@ fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
         };
         let is_hidden = |state: gdk::ToplevelState| {
             state.intersects(gdk::ToplevelState::SUSPENDED | gdk::ToplevelState::MINIMIZED)
+                && !state.contains(gdk::ToplevelState::FOCUSED)
         };
         let suspended = is_hidden(toplevel.state());
         if ui.window_suspended.replace(suspended) != suspended {
@@ -1012,12 +1056,12 @@ fn machine_tab(ui: &Rc<App>, name: &str) -> gtk::Box {
 fn select_tab(ui: &Rc<App>, name: &str) {
     match find_session(ui, name) {
         Some(s) => {
+            show_session(ui, &s);
             if s.gave_up.get() {
                 s.retries.set(0);
                 s.gave_up.set(false);
                 start_session(ui.clone(), s.clone());
             }
-            show_session(ui, &s);
         }
         None => open_session(ui, ssh_endpoint(&ui.cli, name)),
     }
@@ -1027,8 +1071,8 @@ fn select_tab(ui: &Rc<App>, name: &str) {
 fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     let s = Rc::new(Session::new(endpoint));
     ui.sessions.borrow_mut().push(s.clone());
-    start_session(ui.clone(), s.clone());
     show_session(ui, &s);
+    start_session(ui.clone(), s.clone());
 }
 
 /// Make `s` the session the window shows and sends input to.
@@ -1224,6 +1268,11 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let keymap = ui.keymap.clone();
     let visible = session_visible(&ui, &s);
     s.visible_sent.set(visible);
+    if is_active(&ui, &s) && !ui.cli.no_clipboard {
+        if let Some(watch) = ui.local_clipboard.borrow().as_ref() {
+            watch.reoffer();
+        }
+    }
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -1317,7 +1366,8 @@ fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
 }
 
 /// Pull decoded frames on the GTK main loop, latest-wins. The shown session
-/// paints them; every session keeps its latest for when its tab is shown.
+/// paints them; hidden sessions keep their latest briefly before releasing it
+/// once hibernated.
 fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u64) {
     glib::timeout_add_local(Duration::from_millis(8), move || {
         if s.generation.get() != generation {

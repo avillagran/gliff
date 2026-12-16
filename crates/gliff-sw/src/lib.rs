@@ -479,30 +479,6 @@ impl Decoder {
         Ok(Some(frame))
     }
 
-    /// Feed one access unit pair into OpenH264 so the DPB reference state stays
-    /// valid, without running YUV-to-BGRA colour conversion or allocating a
-    /// display buffer. Returns `true` when a decoded picture was discarded, so
-    /// callers tracking buffered access units stay in lockstep.
-    pub fn decode_discard(&mut self, main: &[u8], aux: &[u8]) -> Result<bool> {
-        self.held += 1;
-        let ready = match &mut self.aux {
-            Some(dec) => match (self.main.decode(main)?, dec.decode(aux)?) {
-                (Some(_), Some(_)) => true,
-                (None, None) => false,
-                _ => {
-                    return Err(Error::Unsupported(
-                        "main and aux streams fell out of step".into(),
-                    ))
-                }
-            },
-            None => self.main.decode(main)?.is_some(),
-        };
-        if ready {
-            self.held = self.held.saturating_sub(1);
-        }
-        Ok(ready)
-    }
-
     /// Drain the picture still buffered in the decoders, to put it on screen
     /// when the stream goes quiet. Call it rarely: each OpenH264 flush leaks
     /// one picture slot until the next IDR, and the fourth in a row fails
@@ -784,41 +760,6 @@ mod tests {
             px.copy_from_slice(&[v, v, v, 255]);
         }
         out
-    }
-
-    #[test]
-    fn decode_discard_keeps_dpb_valid_for_following_p_frame() {
-        let (w, h) = (64, 64);
-        let settings = EncoderSettings {
-            width: w,
-            height: h,
-            bitrate: 2_000_000,
-            framerate: 30,
-        };
-        let mut enc = Encoder::new(settings, true).unwrap();
-        let mut dec = Decoder::new(true, w, h).unwrap();
-        let f0 = enc
-            .encode_bgra(&synthetic_bgra(w as usize, h as usize, 0), true)
-            .unwrap();
-        let f1 = enc
-            .encode_bgra(&synthetic_bgra(w as usize, h as usize, 1), false)
-            .unwrap();
-        let f2 = enc
-            .encode_bgra(&synthetic_bgra(w as usize, h as usize, 2), false)
-            .unwrap();
-
-        let _ = dec
-            .decode_discard(&f0.main, f0.aux.as_deref().unwrap())
-            .unwrap();
-        let _ = dec
-            .decode_discard(&f1.main, f1.aux.as_deref().unwrap())
-            .unwrap();
-        let out = dec
-            .decode(&f2.main, f2.aux.as_deref().unwrap())
-            .unwrap()
-            .or_else(|| dec.flush().unwrap())
-            .expect("P-frame decoded after discard");
-        assert_eq!((out.width, out.height), (w, h));
     }
 
     fn rgb_channels(bgra: &[u8]) -> Vec<u8> {

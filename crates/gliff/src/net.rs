@@ -372,6 +372,7 @@ impl Worker {
                         self.input,
                         self.keymap,
                         self.visible,
+                        Some(HIBERNATE_AFTER),
                     )
                     .await
                 }
@@ -386,6 +387,7 @@ impl Worker {
                         self.input,
                         self.keymap,
                         self.visible,
+                        Some(HIBERNATE_AFTER),
                     )
                     .await
                 }
@@ -406,6 +408,15 @@ enum VideoDecoder {
     Cpu(Box<gliff_sw::Decoder>),
 }
 
+/// How long a hidden tab keeps its GPU context and decoder warm before
+/// releasing them to reclaim Vulkan, VA-API, and dmabuf memory.
+const HIBERNATE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cached GPU decode availability so background tabs advertise the right
+/// chroma capabilities without opening their own Vulkan/VA-API devices.
+/// Protected by a mutex so a transient failure heals if `open_gpu` later succeeds.
+static GPU_DECODE_CAPABLE: Mutex<Option<bool>> = Mutex::new(None);
+
 /// Open the GPU for decoding, or `None` for the CPU tier. In `Gpu` mode a
 /// machine without Vulkan compute or a VA-API H.264 decoder, or whose
 /// decoded pictures Vulkan cannot import, falls back to the CPU.
@@ -414,7 +425,7 @@ fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
         tracing::info!("using the CPU video pipeline as requested");
         return None;
     }
-    match Gpu::open(Some(&hypr_capture::render_node(None))) {
+    let gpu = match Gpu::open(Some(&hypr_capture::render_node(None))) {
         Ok(gpu) if gpu.can_decode() => match gliff_vk::decode_import_supported(&gpu) {
             Ok(_) => Some(gpu),
             Err(e) => {
@@ -430,7 +441,28 @@ fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
             tracing::warn!(error = %e, "no usable GPU; falling back to the CPU pipeline");
             None
         }
+    };
+    let mut cached = GPU_DECODE_CAPABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu.is_some() || cached.is_none() {
+        *cached = Some(gpu.is_some());
     }
+    gpu
+}
+
+fn supports_gpu_decode(mode: VideoMode) -> bool {
+    if mode == VideoMode::Cpu {
+        return false;
+    }
+    let mut cached = GPU_DECODE_CAPABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(capable) = *cached {
+        return capable;
+    }
+    let capable = match Gpu::open(Some(&hypr_capture::render_node(None))) {
+        Ok(gpu) if gpu.can_decode() => gliff_vk::decode_import_supported(&gpu).is_ok(),
+        _ => false,
+    };
+    *cached = Some(capable);
+    capable
 }
 
 fn new_decoder(
@@ -463,14 +495,18 @@ impl VideoDecoder {
     }
 }
 
-/// The tiers in use, server then client, as the stats line shows them:
-/// "GPU→GPU".
-fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String {
+fn tier_label_str(pipeline: Option<VideoPipeline>, client: &str) -> String {
     let server = pipeline.map_or("?", |p| match p {
         VideoPipeline::Gpu => "GPU",
         VideoPipeline::Cpu => "CPU",
     });
-    format!("{server}→{}", decoder.label())
+    format!("{server}→{client}")
+}
+
+/// The tiers in use, server then client, as the stats line shows them:
+/// "GPU→GPU".
+fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String {
+    tier_label_str(pipeline, decoder.label())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,6 +519,7 @@ async fn session<R, W>(
     mut input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
     initial_visible: bool,
+    hibernate_after: Option<std::time::Duration>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin + 'static,
@@ -491,14 +528,19 @@ where
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
 
-    let gpu = open_gpu(video);
+    let mut gpu = if initial_visible {
+        open_gpu(video)
+    } else {
+        None
+    };
+    let gpu_capable = gpu.is_some() || supports_gpu_decode(video);
     let caps = ClientCaps {
         codecs: vec![Codec::H264],
         max_width: MAX_STREAM.0,
         max_height: MAX_STREAM.1,
         // The CPU tier asks for one 4:2:0 stream so it decodes one stream,
         // not two; the recombine also costs CPU on this side.
-        chroma: if gpu.is_some() {
+        chroma: if gpu_capable {
             vec![ChromaMode::Dual420, ChromaMode::Single420]
         } else {
             vec![ChromaMode::Single420]
@@ -570,8 +612,16 @@ where
             other => anyhow::bail!("unexpected message before StreamConfig: {other:?}"),
         }
     };
-    let mut decoder = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
-    let mut video_label = tier_label(pipeline, &decoder);
+    let mut pipeline_opt = pipeline;
+    let mut decoder: Option<VideoDecoder> = if initial_visible {
+        Some(new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?)
+    } else {
+        None
+    };
+    let mut video_label = match &decoder {
+        Some(d) => tier_label(pipeline_opt, d),
+        None => tier_label_str(pipeline_opt, if gpu_capable { "GPU" } else { "CPU" }),
+    };
     let _ = status.send(Status::Connected {
         video: video_label.clone(),
         view_width: cfg.view.0,
@@ -580,7 +630,8 @@ where
         headless,
     });
     let decode_on = match (&decoder, &gpu) {
-        (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
+        (Some(VideoDecoder::Gpu(_)), Some(g)) => g.name.as_str(),
+        (None, _) => "hibernated",
         _ => "cpu",
     };
     let ((width, height), scale_milli) = (cfg.stream, cfg.scale_milli);
@@ -650,7 +701,14 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
-                        Some(ToWorker::Send(m)) => m,
+                        Some(ToWorker::Send(m)) => {
+                            // Safety net: if user keyboard/button input arrives while
+                            // a compositor failed to clear SUSPENDED, wake immediately.
+                            if matches!(m, ClientMsg::Key { .. } | ClientMsg::PointerButton { .. }) {
+                                let _ = vis_tx.send(true);
+                            }
+                            m
+                        }
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
                             continue;
@@ -699,6 +757,9 @@ where
     // Geometry of the picture the GPU decoder holds, for a redraw: a
     // geometry-only StreamConfig may have moved `view` on since.
     let mut last_gpu_geometry: Option<Geometry> = None;
+    let mut hibernate_at: Option<tokio::time::Instant> = None;
+    let mut await_keyframe = !initial_visible;
+    let mut skipped_while_hidden = false;
     loop {
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
@@ -712,26 +773,87 @@ where
                 visible = v;
                 if !visible {
                     undelivered = None;
+                    if server_supports_pause {
+                        let _ = out_tx.send((
+                            ClientMsg::SetStreaming { paused: true },
+                            Bytes::new(),
+                        ));
+                    }
+                    if let Some(delay) = hibernate_after {
+                        if decoder.is_some() || gpu.is_some() {
+                            hibernate_at = Some(tokio::time::Instant::now() + delay);
+                        }
+                    }
+                } else {
+                    hibernate_at = None;
+                    // Ask the server to resume before reopening local GPU/decoder
+                    // state so remote keyframe capture overlaps local init.
+                    if server_supports_pause {
+                        let _ = out_tx.send((
+                            ClientMsg::SetStreaming { paused: false },
+                            Bytes::new(),
+                        ));
+                    } else {
+                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                    }
+                    tokio::task::yield_now().await;
+                    if decoder.is_none() {
+                        if gpu.is_none() {
+                            gpu = open_gpu(video);
+                        }
+                        let dec = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
+                        let next_label = tier_label(pipeline_opt, &dec);
+                        let label_changed = next_label != video_label;
+                        video_label = next_label;
+                        decoder = Some(dec);
+                        zoom.asked_gpu = 1;
+                        in_decoder.clear();
+                        last_gpu_geometry = None;
+                        await_keyframe = true;
+                        skipped_while_hidden = false;
+                        if label_changed {
+                            let _ = status.send(Status::Connected {
+                                video: video_label.clone(),
+                                view_width: cfg.view.0,
+                                view_height: cfg.view.1,
+                                fps_cap: cfg.fps_cap,
+                                headless,
+                            });
+                        }
+                    } else if skipped_while_hidden {
+                        await_keyframe = true;
+                        skipped_while_hidden = false;
+                    }
                 }
-                if server_supports_pause {
-                    let _ = out_tx.send((
-                        ClientMsg::SetStreaming { paused: !visible },
-                        Bytes::new(),
-                    ));
-                } else if visible {
-                    let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                continue;
+            }
+            _ = async {
+                if let Some(at) = hibernate_at {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if hibernate_at.is_some() && !visible => {
+                hibernate_at = None;
+                if decoder.is_some() || gpu.is_some() {
+                    tracing::info!("hibernating hidden session GPU and decoder");
+                    decoder = None;
+                    gpu = None;
+                    zoom.asked_gpu = 1;
+                    in_decoder.clear();
+                    undelivered = None;
+                    last_gpu_geometry = None;
+                    await_keyframe = true;
                 }
                 continue;
             }
             Some(z) = zoom_rx.recv() => {
-                if !zoom.want(z) {
+                if !zoom.want(z) || !visible {
                     continue;
                 }
                 // A still screen sends no frame, so redraw the last picture
                 // at the new zoom now. The CPU tier has no copy to redraw
                 // and asks for a keyframe instead.
-                let redrawn = match &mut decoder {
-                    VideoDecoder::Gpu(d) => match zoom.sync_gpu(d.as_mut(), cfg.stream) {
+                let redrawn = match decoder.as_mut() {
+                    Some(VideoDecoder::Gpu(d)) => match zoom.sync_gpu(d.as_mut(), cfg.stream) {
                         None => None,
                         Some(set) => match set.and_then(|_| d.redraw()) {
                             Ok(frame) => {
@@ -744,10 +866,11 @@ where
                             }
                         },
                     },
-                    VideoDecoder::Cpu(_) => {
+                    Some(VideoDecoder::Cpu(_)) => {
                         let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
                         None
                     }
+                    None => None,
                 };
                 if let Some(frame) = redrawn {
                     let (stream, view, scale_milli) =
@@ -790,13 +913,13 @@ where
             _ = tokio::time::sleep_until(drain_at),
                 if visible
                     && (undelivered.is_some()
-                        || matches!(&decoder, VideoDecoder::Cpu(d) if d.has_pending())) =>
+                        || matches!(&decoder, Some(VideoDecoder::Cpu(d)) if d.has_pending())) =>
             {
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 let picture = match undelivered.take() {
                     Some(picture) => Some(picture),
-                    None => match &mut decoder {
-                        VideoDecoder::Cpu(d) => match d.flush() {
+                    None => match decoder.as_mut() {
+                        Some(VideoDecoder::Cpu(d)) => match d.flush() {
                             Ok(frame) => frame.map(|f| {
                                 let (stream, view, scale_milli) = in_decoder
                                     .pop_front()
@@ -817,7 +940,7 @@ where
                                 None
                             }
                         },
-                        VideoDecoder::Gpu(_) => None,
+                        Some(VideoDecoder::Gpu(_)) | None => None,
                     },
                 };
                 if let Some(picture) = picture {
@@ -838,7 +961,7 @@ where
         match msg {
             ServerMsg::VideoFrame {
                 frame_id,
-                keyframe: _,
+                keyframe,
                 data_len,
                 aux_len,
                 ..
@@ -850,24 +973,12 @@ where
                     bytes::Bytes::new()
                 };
                 bytes_since += (data_len + aux_len) as u64;
-                drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
-                in_decoder.push_back(cfg.geometry());
                 if !visible {
-                    // Tab or window is hidden: keep the decoder DPB in sync for
-                    // older servers that do not pause, without spending CPU on
-                    // colour conversion or uploading textures to GTK.
-                    let discard_res = match &mut decoder {
-                        VideoDecoder::Gpu(d) => d
-                            .decode(&main, &aux)
-                            .map(|f| {
-                                drop(f);
-                                true
-                            })
-                            .map_err(anyhow::Error::from),
-                        VideoDecoder::Cpu(d) => {
-                            d.decode_discard(&main, &aux).map_err(anyhow::Error::from)
-                        }
-                    };
+                    // Tab or window is hidden: skip decoding completely (even
+                    // against older servers that do not support stream-pause)
+                    // and ack immediately so the link stays responsive. Resume
+                    // requests a fresh keyframe.
+                    skipped_while_hidden = true;
                     let _ = out_tx.send((
                         ClientMsg::FrameAck {
                             frame_id,
@@ -875,22 +986,25 @@ where
                         },
                         Bytes::new(),
                     ));
-                    match discard_res {
-                        Ok(ready) => {
-                            if ready {
-                                in_decoder.pop_front();
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "hidden decode error; requesting keyframe");
-                            in_decoder.clear();
-                            let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
-                        }
-                    }
                     continue;
                 }
+                if await_keyframe {
+                    if !keyframe {
+                        let _ = out_tx.send((
+                            ClientMsg::FrameAck {
+                                frame_id,
+                                decoded_at_ms: now_ms(),
+                            },
+                            Bytes::new(),
+                        ));
+                        continue;
+                    }
+                    await_keyframe = false;
+                }
+                drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
+                in_decoder.push_back(cfg.geometry());
                 let t0 = std::time::Instant::now();
-                let decoded = match &mut decoder {
+                let decoded = match decoder.as_mut().expect("decoder initialized") {
                     VideoDecoder::Gpu(d) => {
                         if let Some(Err(e)) = zoom.sync_gpu(d.as_mut(), cfg.stream) {
                             tracing::warn!(error = %e, "could not change the output zoom");
@@ -952,7 +1066,7 @@ where
                         // picture means this access unit produced none, so
                         // its geometry entry goes with it. The CPU decoder
                         // holds it (drained later or by the next decode).
-                        if matches!(decoder, VideoDecoder::Gpu(_)) {
+                        if matches!(decoder, Some(VideoDecoder::Gpu(_))) {
                             in_decoder.pop_front();
                         }
                     }
@@ -974,6 +1088,7 @@ where
                 fps_cap,
                 ..
             } => {
+                pipeline_opt = pipeline;
                 let next = Config::new(
                     (width, height),
                     chroma,
@@ -985,11 +1100,19 @@ where
                 // a coded-stream change does, and drops the frame waiting
                 // for the UI with it.
                 if cfg.update(next, &mut zoom) {
-                    decoder = new_decoder(&gpu, chroma, width, height)?;
+                    if visible && decoder.is_some() {
+                        decoder = Some(new_decoder(&gpu, chroma, width, height)?);
+                    } else {
+                        decoder = None;
+                    }
                     undelivered = None;
                     in_decoder.clear();
+                    last_gpu_geometry = None;
                 }
-                video_label = tier_label(pipeline, &decoder);
+                video_label = match &decoder {
+                    Some(d) => tier_label(pipeline_opt, d),
+                    None => tier_label_str(pipeline_opt, if gpu_capable { "GPU" } else { "CPU" }),
+                };
                 let _ = status.send(Status::Connected {
                     video: video_label.clone(),
                     view_width,
@@ -1432,6 +1555,18 @@ mod session_tests {
         F: FnOnce(FakeServer) -> Fut,
         Fut: Future<Output = ()>,
     {
+        with_session_opts(true, Some(Duration::from_millis(50)), server)
+    }
+
+    fn with_session_opts<F, Fut>(
+        initial_visible: bool,
+        hibernate_after: Option<Duration>,
+        server: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce(FakeServer) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1452,7 +1587,8 @@ mod session_tests {
                 status_tx,
                 input_rx,
                 keymap_rx,
-                true,
+                initial_visible,
+                hibernate_after,
             ));
             let server = server(FakeServer {
                 rd: Framed::new(srd),
@@ -1741,5 +1877,68 @@ mod session_tests {
         assert!(matches!(status(ERROR_VERSION), Status::Incompatible(m) if m == "m"));
         assert!(matches!(status(ERROR_ENDED_BY_HOST), Status::EndedByHost(m) if m == "m"));
         assert!(matches!(status(ERROR_SETUP), Status::Error(m) if m == "server error 256: m"));
+    }
+
+    #[test]
+    fn hidden_session_skips_decode_and_resumes_after_hibernation() {
+        with_session_opts(
+            false,
+            Some(Duration::from_millis(20)),
+            |mut server| async move {
+                server.handshake(config((64, 64), (64, 64))).await;
+                server
+                    .statuses_until(|s| matches!(s, Status::Connected { .. }))
+                    .await;
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
+                    .await;
+                let dummy = vec![0u8; 16];
+                server
+                    .wr
+                    .write_msg_with_payloads(
+                        &ServerMsg::VideoFrame {
+                            frame_id: 1,
+                            keyframe: false,
+                            data_len: dummy.len() as u32,
+                            aux_len: 0,
+                            pts_us: 0,
+                            damage: Vec::new(),
+                        },
+                        &[&dummy],
+                    )
+                    .await
+                    .unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::FrameAck { frame_id: 1, .. }))
+                    .await;
+                assert!(server.frames.try_recv().is_err());
+
+                server.input.send(ToWorker::SetVisible(true)).unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
+                    .await;
+
+                // Hiding again schedules hibernation; after it fires, zoom
+                // requests while hidden must not ask for a keyframe, and user
+                // input while hidden wakes streaming as a safety net.
+                server.input.send(ToWorker::SetVisible(false)).unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: true }))
+                    .await;
+                server.input.send(ToWorker::Zoom(2)).unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                server
+                    .input
+                    .send(ToWorker::Send(ClientMsg::Key {
+                        keycode: 30,
+                        pressed: true,
+                    }))
+                    .unwrap();
+                server
+                    .expect(|m| matches!(m, ClientMsg::SetStreaming { paused: false }))
+                    .await;
+            },
+        )
+        .unwrap();
     }
 }
