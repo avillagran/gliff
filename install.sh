@@ -104,7 +104,7 @@ stock_matches_pacman() {
   local pkg_ver
   pkg_ver=$(pacman -Q gliff | awk '{print $2}')
   case "$pkg_ver" in
-    0.5.0-*|0.5.1-*) ;;
+    0.4.*|0.5.0-*|0.5.1-*) ;;
     *) return 1 ;;
   esac
   # Verify installed /usr/bin/gliff* files are unmodified package files.
@@ -198,7 +198,7 @@ if [[ "$mode" == "check" ]]; then
     hint_gen7
     exit 0
   else
-    die "unsupported or locally modified gliff installation (expected unmodified gliff 0.5.0/0.5.1 package)"
+    die "unsupported or locally modified gliff installation (expected unmodified gliff 0.4.x/0.5.x package)"
   fi
 fi
 
@@ -242,7 +242,7 @@ upgrading=0
 if has_valid_backup; then
   upgrading=1
 elif ! stock_matches_pacman; then
-  die "refusing to overwrite unknown or locally edited /usr/bin/gliff* (expected unmodified gliff 0.5.0/0.5.1 pacman package)"
+  die "refusing to overwrite unknown or locally edited /usr/bin/gliff* (expected unmodified gliff 0.4.x/0.5.x pacman package)"
 fi
 
 missing_pkgs=()
