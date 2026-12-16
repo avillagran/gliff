@@ -933,12 +933,22 @@ fn build_ui(
         Config::load(&ui.config_path)
     };
     let from_cli = endpoints_from_cli(cli);
+    let mut deferred_starts: Vec<Rc<Session>> = Vec::new();
     for machine in &config.open {
-        open_machine(&ui, machine);
+        match endpoint_for(&ui.cli, machine) {
+            Ok(endpoint) => {
+                let s = Rc::new(Session::new(endpoint));
+                ui.sessions.borrow_mut().push(s.clone());
+                deferred_starts.push(s);
+            }
+            Err(why) => show_hint(&ui, &format!("Cannot connect to {machine}: {why}")),
+        }
     }
     for endpoint in from_cli.iter().cloned() {
         if find_session(&ui, machine_name(&endpoint)).is_none() {
-            open_session(&ui, endpoint);
+            let s = Rc::new(Session::new(endpoint));
+            ui.sessions.borrow_mut().push(s.clone());
+            deferred_starts.push(s);
         }
     }
     // The address bar showed for the empty tabs; with sessions open it
@@ -951,7 +961,17 @@ fn build_ui(
         .and_then(|name| find_session(&ui, &name))
         .or_else(|| ui.sessions.borrow().first().cloned());
     match first {
-        Some(first) => show_session(&ui, &first),
+        Some(first) => {
+            show_session(&ui, &first);
+            // Start the active tab first so it opens the single GPU context
+            // while background tabs connect hibernated (zero GPU/decoder RAM).
+            start_session(ui.clone(), first.clone());
+            for s in deferred_starts {
+                if !Rc::ptr_eq(&s, &first) {
+                    start_session(ui.clone(), s);
+                }
+            }
+        }
         None if ui.tabs.first_child().is_none() => {
             entry.grab_focus();
         }
@@ -1084,13 +1104,25 @@ fn session_visible(ui: &App, s: &Rc<Session>) -> bool {
 }
 
 /// Notify any worker whose visibility changed so background tabs and windows
-/// on hidden workspaces pause video streaming.
-fn sync_visibility(ui: &App) {
+/// on hidden workspaces pause video streaming, and release cached dmabuf
+/// textures once a background tab has stayed hidden past the grace period.
+fn sync_visibility(ui: &Rc<App>) {
     for s in ui.sessions.borrow().iter() {
         let visible = session_visible(ui, s);
         if s.visible_sent.replace(visible) != visible {
             if let Some(tx) = s.input_tx.borrow().as_ref() {
                 let _ = tx.send(clipboard::ToWorker::SetVisible(visible));
+            }
+            if !visible && !ui.cli.stdio {
+                let weak_ui = Rc::downgrade(ui);
+                let weak_s = Rc::downgrade(s);
+                glib::timeout_add_local_once(Duration::from_secs(5), move || {
+                    if let (Some(ui), Some(s)) = (weak_ui.upgrade(), weak_s.upgrade()) {
+                        if !session_visible(&ui, &s) {
+                            s.last_frame.borrow_mut().take();
+                        }
+                    }
+                });
             }
         }
     }
@@ -1872,6 +1904,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
     let visible = session_visible(&ui, &s);
+    let allow_hibernate = !ui.cli.stdio;
     s.visible_sent.set(visible);
     std::thread::Builder::new()
         .name("gliff-net".into())
@@ -1885,6 +1918,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 keymap,
                 login,
                 visible,
+                allow_hibernate,
             }
             .run();
         })
