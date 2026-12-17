@@ -1101,9 +1101,9 @@ fn is_active(ui: &App, s: &Rc<Session>) -> bool {
 }
 
 /// Whether `s` is currently visible on screen: it is the active tab and the
-/// window is neither suspended nor minimized by the compositor.
+/// window is mapped and neither suspended nor minimized by the compositor.
 fn session_visible(ui: &App, s: &Rc<Session>) -> bool {
-    is_active(ui, s) && !ui.window_suspended.get()
+    is_active(ui, s) && !ui.window_suspended.get() && ui.window.is_visible()
 }
 
 /// Notify any worker whose visibility changed so background tabs and windows
@@ -1128,6 +1128,7 @@ fn sync_visibility(ui: &Rc<App>) {
                             if is_active(&ui, &s) {
                                 ui.frame.clear();
                             }
+                            net::trim_allocator();
                         }
                     }
                 });
@@ -1136,9 +1137,14 @@ fn sync_visibility(ui: &Rc<App>) {
     }
 }
 
-/// Watch the toplevel surface state so windows moved to an inactive workspace
-/// or minimized pause streaming and resume cleanly when shown again.
+/// Watch the toplevel surface state so windows moved to an inactive workspace,
+/// minimized, or hidden to the tray pause streaming and resume cleanly when
+/// shown again.
 fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
+    let ui_vis = ui.clone();
+    window.connect_visible_notify(move |_| {
+        sync_visibility(&ui_vis);
+    });
     let ui_active = ui.clone();
     window.connect_is_active_notify(move |w| {
         if w.is_active() && ui_active.window_suspended.replace(false) {

@@ -443,7 +443,10 @@ impl Controller {
                 return;
             }
         }
+        ui.frame.clear();
         ui.window.set_visible(false);
+        gtk::prelude::WidgetExt::unrealize(&ui.window);
+        crate::net::trim_allocator();
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(150), move || {
             let Some(c) = weak.upgrade() else {

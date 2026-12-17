@@ -129,25 +129,51 @@ pub struct BgraFrame {
     pub pixels: Vec<u8>,
 }
 
+struct PoolState {
+    free: Vec<Vec<u8>>,
+    /// While false (hibernated), returning frames are dropped instead of
+    /// cached so hidden tabs do not retain large zoomed BGRA buffers.
+    retaining: bool,
+}
+
+impl Default for PoolState {
+    fn default() -> Self {
+        Self {
+            free: Vec::new(),
+            retaining: true,
+        }
+    }
+}
+
 /// Recycles the large buffers the zoomed CPU frames are written into. A
 /// fresh 60 MB allocation per frame costs more in page faults than the
 /// copy itself; a buffer that comes back from the display side is mapped
 /// already.
 #[derive(Clone, Default)]
-pub struct PixelPool(Arc<Mutex<Vec<Vec<u8>>>>);
+pub struct PixelPool(Arc<Mutex<PoolState>>);
 
 /// Buffers kept in a [`PixelPool`]: the one being written, one on screen,
 /// one in transit.
 const POOL_KEEP: usize = 3;
 
 impl PixelPool {
+    /// Drop every cached buffer and stop retaining frames returned while the
+    /// session is hidden. The next [`take`](Self::take) resumes pooling.
+    pub fn hibernate(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.retaining = false;
+        state.free.clear();
+        state.free.shrink_to_fit();
+    }
+
     /// A buffer of exactly `len` bytes: a free one with the capacity when
     /// there is one, so its pages are mapped already, else a new one.
     /// `None` when the allocation fails, which a frame survives unzoomed.
     fn take(&self, len: usize) -> Option<Vec<u8>> {
-        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut buf = match free.iter().position(|b| b.capacity() >= len) {
-            Some(i) => free.swap_remove(i),
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.retaining = true;
+        let mut buf = match state.free.iter().position(|b| b.capacity() >= len) {
+            Some(i) => state.free.swap_remove(i),
             None => {
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(len).ok()?;
@@ -162,28 +188,31 @@ impl PixelPool {
     /// replaces the smallest one, so the big zoomed buffers are the ones
     /// that stay when the zoom changes.
     fn give(&self, buf: Vec<u8>) {
-        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if free.len() < POOL_KEEP {
-            free.push(buf);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.retaining {
             return;
         }
-        if let Some(i) = (0..free.len()).min_by_key(|&i| free[i].capacity()) {
-            if free[i].capacity() < buf.capacity() {
-                free[i] = buf;
+        if state.free.len() < POOL_KEEP {
+            state.free.push(buf);
+            return;
+        }
+        if let Some(i) = (0..state.free.len()).min_by_key(|&i| state.free[i].capacity()) {
+            if state.free[i].capacity() < buf.capacity() {
+                state.free[i] = buf;
             }
         }
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.0.lock().unwrap().free.len()
     }
 }
 
 /// Pixels borrowed from a [`PixelPool`]; dropping them returns the buffer.
 pub struct PooledPixels {
     buf: Vec<u8>,
-    pool: PixelPool,
+    pool: Option<PixelPool>,
 }
 
 impl AsRef<[u8]> for PooledPixels {
@@ -194,7 +223,9 @@ impl AsRef<[u8]> for PooledPixels {
 
 impl Drop for PooledPixels {
     fn drop(&mut self) {
-        self.pool.give(std::mem::take(&mut self.buf));
+        if let Some(pool) = self.pool.take() {
+            pool.give(std::mem::take(&mut self.buf));
+        }
     }
 }
 
@@ -230,7 +261,7 @@ impl BgraFrame {
                 height: self.height,
                 pixels: PooledPixels {
                     buf: self.pixels,
-                    pool,
+                    pool: None,
                 },
             };
         };
@@ -254,7 +285,10 @@ impl BgraFrame {
         PooledFrame {
             width,
             height,
-            pixels: PooledPixels { buf, pool },
+            pixels: PooledPixels {
+                buf,
+                pool: Some(pool),
+            },
         }
     }
 }
@@ -1035,9 +1069,50 @@ mod tests {
         pool.give(vec![0; 8]);
         pool.give(vec![0; 4]);
         assert!(
-            pool.0.lock().unwrap().iter().all(|b| b.capacity() >= 8),
+            pool.0
+                .lock()
+                .unwrap()
+                .free
+                .iter()
+                .all(|b| b.capacity() >= 8),
             "a smaller one is dropped"
         );
+    }
+
+    #[test]
+    fn zoom_one_does_not_populate_pool() {
+        let pool = PixelPool::default();
+        let frame = BgraFrame {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 16],
+        };
+        let z = frame.zoomed(1, &pool);
+        drop(z);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn hibernated_pool_drops_cached_and_returning_buffers() {
+        let pool = PixelPool::default();
+        let frame = || BgraFrame {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 16],
+        };
+        let z1 = frame().zoomed(2, &pool);
+        let z2 = frame().zoomed(2, &pool);
+        drop(z1);
+        assert_eq!(pool.len(), 1);
+        pool.hibernate();
+        assert_eq!(pool.len(), 0);
+        // Frames still held on the UI thread drop instead of re-populating the pool.
+        drop(z2);
+        assert_eq!(pool.len(), 0);
+        // Resuming via `take` re-enables pooling.
+        let z3 = frame().zoomed(2, &pool);
+        drop(z3);
+        assert_eq!(pool.len(), 1);
     }
 
     use super::*;

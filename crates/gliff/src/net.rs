@@ -560,6 +560,7 @@ impl Worker {
                 }
                 Err(gliff_foreign::Error::Other(e)) => Status::Error(format!("{e:#}")),
             });
+            trim_allocator();
             return;
         }
         let result: anyhow::Result<()> = local.block_on(&rt, async move {
@@ -698,6 +699,23 @@ impl Worker {
         } else {
             let _ = status.send(Status::Closed);
         }
+        trim_allocator();
+    }
+}
+
+/// Ask glibc to return freed heap pages (such as OpenH264 reference buffers and
+/// zoomed CPU frame buffers) back to the OS after hibernating or ending a
+/// session.
+pub(crate) fn trim_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no preconditions.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 
@@ -717,10 +735,12 @@ async fn foreign_session(
     use std::time::{Duration, Instant};
 
     let zoom = Rc::new(Cell::new(1u32));
+    let pool = gliff_sw::PixelPool::default();
     let (tx, mut rx) = unbounded_channel::<ClientMsg>();
     let (commands, mut command_rx) = unbounded_channel();
     let forward = {
         let zoom = zoom.clone();
+        let pool = pool.clone();
         let commands = commands.clone();
         async move {
             while let Some(msg) = input.recv().await {
@@ -729,6 +749,10 @@ async fn foreign_session(
                         let _ = tx.send(m);
                     }
                     ToWorker::Zoom(z) => zoom.set(z),
+                    ToWorker::SetVisible(false) => {
+                        pool.hibernate();
+                        trim_allocator();
+                    }
                     ToWorker::SelectRustDeskDisplay(index) => {
                         let _ = commands.send(RustDeskCommand::Display(index));
                     }
@@ -742,7 +766,6 @@ async fn foreign_session(
             // Dropping `tx` ends the session.
         }
     };
-    let pool = gliff_sw::PixelPool::default();
     let cursor = LatestCursor::default();
     let mut video = String::from("RDP");
     let mut counted = (Instant::now(), 0u32);
@@ -1396,6 +1419,8 @@ where
                     last_gpu_geometry = None;
                     await_keyframe = true;
                 }
+                pool.hibernate();
+                trim_allocator();
                 continue;
             }
             Some(z) = zoom_rx.recv() => {
