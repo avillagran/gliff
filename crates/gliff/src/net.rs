@@ -399,6 +399,23 @@ impl Worker {
         } else {
             let _ = status.send(Status::Closed);
         }
+        trim_allocator();
+    }
+}
+
+/// Ask glibc to return freed heap pages (such as OpenH264 reference buffers and
+/// zoomed CPU frame buffers) back to the OS after hibernating or ending a
+/// session.
+pub(crate) fn trim_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no preconditions.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 
@@ -864,6 +881,8 @@ where
                     last_gpu_geometry = None;
                     await_keyframe = true;
                 }
+                pool.hibernate();
+                trim_allocator();
                 continue;
             }
             Some(z) = zoom_rx.recv() => {
