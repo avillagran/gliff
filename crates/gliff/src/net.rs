@@ -1282,7 +1282,11 @@ where
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
                         Some(ToWorker::Send(m)) => {
-                            if matches!(m, ClientMsg::Key { .. } | ClientMsg::PointerButton { .. }) {
+                            if matches!(
+                                m,
+                                ClientMsg::Key { pressed: true, .. }
+                                    | ClientMsg::PointerButton { pressed: true, .. }
+                            ) {
                                 let _ = vis_tx.send(true);
                             }
                             m
