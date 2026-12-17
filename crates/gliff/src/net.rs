@@ -742,7 +742,11 @@ where
                         Some(ToWorker::Send(m)) => {
                             // Safety net: if user keyboard/button input arrives while
                             // a compositor failed to clear SUSPENDED, wake immediately.
-                            if matches!(m, ClientMsg::Key { .. } | ClientMsg::PointerButton { .. }) {
+                            if matches!(
+                                m,
+                                ClientMsg::Key { pressed: true, .. }
+                                    | ClientMsg::PointerButton { pressed: true, .. }
+                            ) {
                                 let _ = vis_tx.send(true);
                             }
                             m

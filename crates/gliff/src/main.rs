@@ -728,6 +728,15 @@ fn sync_visibility(ui: &Rc<App>) {
     }
 }
 
+/// Clear a stuck `SUSPENDED` state when real user input arrives inside a
+/// visible window so both the worker and `poll_frames` resume together.
+fn wake_on_user_input(ui: &Rc<App>) {
+    if ui.window.is_visible() && ui.window_suspended.replace(false) {
+        tracing::debug!("user input arrived while suspended; resuming visibility");
+        sync_visibility(ui);
+    }
+}
+
 /// Watch the toplevel surface state so windows moved to an inactive workspace,
 /// minimized, or hidden pause streaming and resume cleanly when shown again.
 fn install_visibility_handler(ui: &Rc<App>, window: &adw::ApplicationWindow) {
@@ -2046,6 +2055,7 @@ fn install_input_handlers(
             }
             let code = keycode.saturating_sub(8);
             tracing::debug!(code, "key pressed");
+            wake_on_user_input(&ui);
             if track_key(&ui, code, true) {
                 send(
                     &ui,
@@ -2145,6 +2155,7 @@ fn install_input_handlers(
                 gdk::EventType::ButtonPress | gdk::EventType::TouchBegin
             );
             if pressed {
+                wake_on_user_input(&ui);
                 ui.released.set(false);
                 video.grab_focus();
             }
