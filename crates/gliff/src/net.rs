@@ -55,6 +55,7 @@ const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(2
 /// never paints a frame with another configuration's view or scale (frames
 /// and statuses travel on separate channels).
 pub struct Picture {
+    pub rustdesk_display: Option<i32>,
     pub frame: Frame,
     /// Stream size in physical pixels.
     pub stream: (u32, u32),
@@ -68,6 +69,11 @@ pub struct Picture {
 /// is deliberately absent: it travels with each `Picture`, so the UI never
 /// maps clicks against a configuration whose frame is not on screen yet.
 pub enum Status {
+    RustDeskDisplays {
+        displays: Vec<gliff_foreign::RemoteDisplay>,
+        active: i32,
+        switch_failed: bool,
+    },
     Connected {
         /// "server tier→client tier", e.g. "GPU→CPU".
         video: String,
@@ -526,11 +532,13 @@ async fn foreign_session(
     mut input: UnboundedReceiver<ToWorker>,
 ) -> Result<(), gliff_foreign::Error> {
     use gliff_foreign::{Event, Purpose};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::TrySendError;
     use std::time::{Duration, Instant};
 
     let zoom = Rc::new(Cell::new(1u32));
     let (tx, mut rx) = unbounded_channel::<ClientMsg>();
+    let (display_tx, mut display_rx) = unbounded_channel();
     let forward = {
         let zoom = zoom.clone();
         async move {
@@ -543,6 +551,9 @@ async fn foreign_session(
                         let _ = tx.send(m);
                     }
                     ToWorker::Zoom(z) => zoom.set(z),
+                    ToWorker::SelectRustDeskDisplay(index) => {
+                        let _ = display_tx.send(index);
+                    }
                     // The clipboard is not shared with these machines.
                     _ => {}
                 }
@@ -551,11 +562,35 @@ async fn foreign_session(
         }
     };
     let pool = gliff_sw::PixelPool::default();
-    let frame_relay = LatestFrameRelay::start(frames.clone());
     let cursor = LatestCursor::default();
     let mut video = String::from("RDP");
     let mut counted = (Instant::now(), 0u32);
+    let mut active_display = None;
+    let pending_picture = RefCell::new(None);
+    let frame_waiting = tokio::sync::Notify::new();
+    let send_picture = |picture| {
+        let deferred = match frames.try_send(picture) {
+            Err(TrySendError::Full(picture)) => Some(picture),
+            _ => None,
+        };
+        *pending_picture.borrow_mut() = deferred;
+        if pending_picture.borrow().is_some() {
+            frame_waiting.notify_one();
+        }
+    };
     let mut events = |e: Event| match e {
+        Event::RustDeskDisplays {
+            displays,
+            active,
+            switch_failed,
+        } => {
+            active_display = Some(active);
+            let _ = status.send(Status::RustDeskDisplays {
+                displays,
+                active,
+                switch_failed,
+            });
+        }
         Event::Connected {
             width,
             height,
@@ -590,10 +625,10 @@ async fn foreign_session(
                 pixels: bgrx,
             }
             .zoomed(clamp_zoom(zoom.get(), (width, height)), &pool);
-            // Latest wins without dropping the final update: keep the newest
-            // picture in a 1-slot relay so it is delivered as soon as the UI
-            // drains `frames`.
-            frame_relay.push(Picture {
+            // The first picture after a switch may be the only one the peer
+            // sends until its desktop changes. Keep it if the queue is full.
+            send_picture(Picture {
+                rustdesk_display: active_display,
                 frame: Frame::Bgra(frame),
                 stream: (width, height),
                 view: (width, height),
@@ -642,76 +677,52 @@ async fn foreign_session(
         width: login.size.0,
         height: login.size.1,
     };
-    let run = gliff_foreign::run(
-        &target,
-        &login.credentials,
-        purpose,
-        login.known_certificate.as_deref(),
-        &mut rx,
-        &mut events,
-    );
-    tokio::pin!(run);
-    tokio::select! {
-        ended = &mut run => ended,
-        () = forward => run.await,
-    }
-}
-
-/// Non-blocking latest-wins frame relay for foreign sessions: overwrites any
-/// undelivered intermediate frame without stalling the protocol loop, and
-/// delivers the final frame once the bounded UI channel has room.
-struct LatestFrameRelay {
-    shared: Arc<(std::sync::Mutex<LatestFrameSlot>, std::sync::Condvar)>,
-}
-
-#[derive(Default)]
-struct LatestFrameSlot {
-    pending: Option<Picture>,
-    closed: bool,
-}
-
-impl LatestFrameRelay {
-    fn start(frames: SyncSender<Picture>) -> Self {
-        let shared = Arc::new((
-            std::sync::Mutex::new(LatestFrameSlot::default()),
-            std::sync::Condvar::new(),
-        ));
-        let worker = shared.clone();
-        std::thread::spawn(move || {
-            let (lock, cv) = &*worker;
-            loop {
-                let pic = {
-                    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while slot.pending.is_none() && !slot.closed {
-                        slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
-                    }
-                    match slot.pending.take() {
-                        Some(pic) => pic,
-                        None => return,
-                    }
-                };
-                if frames.send(pic).is_err() {
-                    return;
+    let run = async {
+        if target.kind == gliff_foreign::Kind::RustDesk {
+            gliff_foreign::view_rustdesk(
+                &target,
+                &login.credentials,
+                purpose,
+                &mut rx,
+                &mut display_rx,
+                &mut events,
+            )
+            .await
+        } else {
+            gliff_foreign::run(
+                &target,
+                &login.credentials,
+                purpose,
+                login.known_certificate.as_deref(),
+                &mut rx,
+                &mut events,
+            )
+            .await
+        }
+    };
+    let flush_frames = async {
+        loop {
+            frame_waiting.notified().await;
+            while pending_picture.borrow().is_some() {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                let picture = pending_picture.borrow_mut().take();
+                if let Some(picture) = picture {
+                    *pending_picture.borrow_mut() = match frames.try_send(picture) {
+                        Err(TrySendError::Full(picture)) => Some(picture),
+                        _ => None,
+                    };
                 }
             }
-        });
-        Self { shared }
-    }
-
-    fn push(&self, pic: Picture) {
-        let (lock, cv) = &*self.shared;
-        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        slot.pending = Some(pic);
-        cv.notify_one();
-    }
-}
-
-impl Drop for LatestFrameRelay {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.shared;
-        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        slot.closed = true;
-        cv.notify_one();
+        }
+    };
+    tokio::pin!(run, flush_frames);
+    tokio::select! {
+        ended = &mut run => ended,
+        () = forward => tokio::select! {
+            ended = &mut run => ended,
+            () = &mut flush_frames => unreachable!("frame delivery runs until the session ends"),
+        },
+        () = &mut flush_frames => unreachable!("frame delivery runs until the session ends"),
     }
 }
 
@@ -1057,6 +1068,7 @@ where
                     let (stream, view, scale_milli) =
                         last_gpu_geometry.unwrap_or(cfg.geometry());
                     let picture = Picture {
+                        rustdesk_display: None,
                         frame,
                         stream,
                         view,
@@ -1105,6 +1117,7 @@ where
                                     .pop_front()
                                     .unwrap_or(cfg.geometry());
                                 Picture {
+                                    rustdesk_display: None,
                                     frame: Frame::Bgra(zoom.cpu_frame(f, &pool)),
                                     stream,
                                     view,
@@ -1198,6 +1211,7 @@ where
                             last_gpu_geometry = Some((stream, pic_view, pic_scale));
                         }
                         let picture = Picture {
+                            rustdesk_display: None,
                             frame,
                             stream,
                             view: pic_view,
@@ -1965,40 +1979,5 @@ mod session_tests {
         assert!(is_legacy_repeat(&mut held, 31, true));
         assert!(!is_legacy_repeat(&mut held, 31, false));
         assert!(!is_legacy_repeat(&mut held, 31, true));
-    }
-
-    #[test]
-    fn latest_frame_relay_keeps_final_frame_when_channel_is_full() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        let relay = LatestFrameRelay::start(tx);
-        let pool = gliff_sw::PixelPool::default();
-        let pic = |w: u32| Picture {
-            frame: Frame::Bgra(
-                gliff_sw::BgraFrame {
-                    width: w,
-                    height: 2,
-                    pixels: vec![0; (w * 2 * 4) as usize],
-                }
-                .zoomed(1, &pool),
-            ),
-            stream: (w, 2),
-            view: (w, 2),
-            scale_milli: 1000,
-        };
-        // Fill channel + overwrite multiple intermediate frames before UI drains.
-        for w in [10, 20, 30, 40, 50] {
-            relay.push(pic(w));
-            if w <= 20 {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        let mut seen = Vec::new();
-        while let Ok(p) = rx.recv_timeout(Duration::from_millis(100)) {
-            seen.push(p.stream.0);
-            if p.stream.0 == 50 {
-                break;
-            }
-        }
-        assert_eq!(seen.last().copied(), Some(50));
     }
 }
