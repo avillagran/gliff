@@ -613,7 +613,18 @@ impl Dispatch<WlKeyboard, ()> for State {
                 locked: mods_locked,
                 group,
             }),
-            wl_keyboard::Event::Enter { .. } => tracing::debug!("keyboard focus here"),
+            wl_keyboard::Event::Enter { keys, .. } => {
+                tracing::debug!("keyboard focus here");
+                if state.capture.is_some() {
+                    let held: Vec<u32> = keys
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    if !held.is_empty() {
+                        state.emit(EdgeEvent::HeldKeys(held));
+                    }
+                }
+            }
             wl_keyboard::Event::Leave { .. } => tracing::debug!("keyboard focus gone"),
             wl_keyboard::Event::Key {
                 key,

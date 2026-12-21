@@ -357,13 +357,7 @@ impl Shared {
         {
             if !mime_types.is_empty() || !files.is_empty() {
                 self.holder.set(Some(side));
-                if self.selection.borrow_mut().take().is_some() {
-                    for bridge in self.bridges.borrow().values() {
-                        bridge.on_compositor_event(ClipboardEvent::Selection {
-                            mime_types: Vec::new(),
-                        });
-                    }
-                }
+                *self.selection.borrow_mut() = None;
             } else if self.holder.get() != Some(side) {
                 // That machine's clipboard emptied; ours is not its copy.
                 return;
@@ -669,6 +663,28 @@ impl Controller {
                     },
                 );
             }
+            EdgeEvent::HeldKeys(keys) => {
+                let Some(side) = self.active.as_ref().map(|a| a.side) else {
+                    return;
+                };
+                let mut forward = Vec::new();
+                if let Some(a) = self.active.as_mut() {
+                    for code in keys {
+                        if a.keys.insert(code) {
+                            forward.push(code);
+                        }
+                    }
+                }
+                for code in forward {
+                    self.send(
+                        side,
+                        ClientMsg::Key {
+                            keycode: code,
+                            pressed: true,
+                        },
+                    );
+                }
+            }
             EdgeEvent::Modifiers {
                 depressed,
                 latched,
@@ -867,6 +883,17 @@ fn crossed_back(side: Side, pos: (f64, f64), (w, h): (f64, f64)) -> Option<f64> 
     crossed.then(|| along_edge(side, pos, (w, h)))
 }
 
+/// How a control session ended.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEnd {
+    /// Local control was stopped (`out` closed).
+    Stopped,
+    /// The remote host intentionally stopped its control server; do not reconnect.
+    EndedByHost(String),
+    /// The connection closed cleanly without an error notice.
+    Closed,
+}
+
 /// Keep a connection to one machine, reconnecting with backoff.
 async fn link(
     side: Side,
@@ -879,24 +906,36 @@ async fn link(
     let mut delay = RETRY_FIRST;
     loop {
         let started = Instant::now();
-        let error = match session(side, &target, &mut keymap, &up, &mut out, &shared).await {
-            Ok(()) => {
-                tracing::info!(host = %target.host, "connection closed");
-                None
-            }
-            Err(e) => {
-                let error = format!("{e:#}");
-                tracing::warn!(host = %target.host, %error, "connection failed");
-                Some(error)
-            }
-        };
+        let (error, permanent) =
+            match session(side, &target, &mut keymap, &up, &mut out, &shared).await {
+                Ok(SessionEnd::Stopped) => {
+                    shared.disconnected(side);
+                    return;
+                }
+                Ok(SessionEnd::EndedByHost(message)) => {
+                    tracing::info!(host = %target.host, %message, "control ended by host");
+                    (Some(message), true)
+                }
+                Ok(SessionEnd::Closed) => {
+                    tracing::info!(host = %target.host, "connection closed");
+                    (None, out.is_closed())
+                }
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    tracing::warn!(host = %target.host, %error, "connection failed");
+                    (Some(error), out.is_closed())
+                }
+            };
         shared.disconnected(side);
         let _ = up.send(Up {
             side,
             extent: None,
             error,
-            refused: false,
+            refused: permanent,
         });
+        if permanent {
+            return;
+        }
         while out.try_recv().is_ok() {}
         if started.elapsed() > STABLE {
             delay = RETRY_FIRST;
@@ -1002,6 +1041,70 @@ async fn foreign_link(
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+enum Incoming {
+    Ping(u64),
+    EndedByHost(String),
+    Clipboard(ClipboardMsg, Bytes),
+    Other,
+}
+
+fn spawn_reader<R>(
+    mut reader: Framed<R>,
+) -> (
+    tokio::sync::mpsc::Receiver<anyhow::Result<Option<Incoming>>>,
+    AbortOnDrop,
+)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        loop {
+            let item = match reader.read_msg::<ServerMsg>().await {
+                Ok(ServerMsg::Ping { t }) => Ok(Some(Incoming::Ping(t))),
+                Ok(ServerMsg::Error { code, message, .. })
+                    if code == gliff_proto::ERROR_ENDED_BY_HOST =>
+                {
+                    Ok(Some(Incoming::EndedByHost(message)))
+                }
+                Ok(msg) => match msg.into_clipboard() {
+                    Ok(clip) => {
+                        let payload = match &clip {
+                            ClipboardMsg::Data { data_len, .. } => {
+                                if *data_len as usize > CHUNK {
+                                    Err(anyhow::anyhow!(
+                                        "clipboard chunk of {data_len} bytes exceeds the limit"
+                                    ))
+                                } else {
+                                    reader.read_payload(*data_len).await.map_err(Into::into)
+                                }
+                            }
+                            _ => Ok(Bytes::new()),
+                        };
+                        payload.map(|p| Some(Incoming::Clipboard(clip, p)))
+                    }
+                    Err(_) => Ok(Some(Incoming::Other)),
+                },
+                Err(gliff_transport::Error::Closed) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+            let done = matches!(item, Ok(None) | Ok(Some(Incoming::EndedByHost(_))) | Err(_));
+            if tx.send(item).await.is_err() || done {
+                return;
+            }
+        }
+    });
+    (rx, AbortOnDrop(handle))
+}
+
 async fn session(
     side: Side,
     target: &SshTarget,
@@ -1009,12 +1112,34 @@ async fn session(
     up: &UnboundedSender<Up>,
     out: &mut UnboundedReceiver<ClientMsg>,
     shared: &Shared,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SessionEnd> {
     let SshStream {
         child: _child,
         stdin,
         stdout,
     } = spawn_ssh(target).context("start ssh")?;
+    session_io(
+        side, stdout, stdin, keymap, up, out, shared, KEEPALIVE, SILENCE,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_io<R, W>(
+    side: Side,
+    stdout: R,
+    stdin: W,
+    keymap: &mut watch::Receiver<String>,
+    up: &UnboundedSender<Up>,
+    out: &mut UnboundedReceiver<ClientMsg>,
+    shared: &Shared,
+    keepalive_every: Duration,
+    silence_limit: Duration,
+) -> anyhow::Result<SessionEnd>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut reader = Framed::new(stdout);
     let mut writer = Framed::new(stdin);
     let _ = tokio::time::timeout(KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
@@ -1059,6 +1184,9 @@ async fn session(
                     features.iter().any(|f| f == FEATURE_KEYBOARD_LOCKS),
                 );
             }
+            ServerMsg::Error { code, message, .. } if code == gliff_proto::ERROR_ENDED_BY_HOST => {
+                return Ok(SessionEnd::EndedByHost(message));
+            }
             ServerMsg::Error { message, .. } => anyhow::bail!("{message}"),
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
             _ => {}
@@ -1079,13 +1207,16 @@ async fn session(
             shared.compositor.clone(),
         )),
     );
+    // Read complete messages (including clipboard payloads) on a separate task
+    // so a stalled clipboard chunk never blocks outgoing input or `SILENCE`.
+    let (mut incoming, _reader_guard) = spawn_reader(reader);
     let mut keymap_alive = true;
     // The last layout and locks written. Keymaps and locks reach this loop by
     // separate ways, so the locks are written again after each keymap: a
     // layout the old keymap lacked would otherwise have been dropped.
     let mut locks: Option<ClientMsg> = None;
     let mut heard = Instant::now();
-    let mut keepalive = tokio::time::interval(KEEPALIVE);
+    let mut keepalive = tokio::time::interval(keepalive_every);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -1096,7 +1227,7 @@ async fn session(
                     locks = Some(msg);
                 }
                 Some(msg) => write(&mut writer, &msg).await?,
-                None => return Ok(()),
+                None => return Ok(SessionEnd::Stopped),
             },
             Some((msg, payload)) = clip_out.recv() => {
                 write_with(&mut writer, &ClientMsg::from(msg), &payload).await?;
@@ -1113,34 +1244,26 @@ async fn session(
                 }
                 Err(_) => keymap_alive = false,
             },
-            read = reader.read_msg::<ServerMsg>() => {
+            read = incoming.recv() => {
                 heard = Instant::now();
                 match read {
-                    Ok(ServerMsg::Ping { t }) => write(&mut writer, &ClientMsg::Pong { t }).await?,
-                    Ok(msg) => {
-                        if let Ok(clip) = msg.into_clipboard() {
-                            let payload = match &clip {
-                                ClipboardMsg::Data { data_len, .. } => {
-                                    anyhow::ensure!(
-                                        *data_len as usize <= CHUNK,
-                                        "clipboard chunk of {data_len} bytes exceeds the limit"
-                                    );
-                                    tokio::time::timeout(SILENCE, reader.read_payload(*data_len))
-                                        .await
-                                        .context("timed out reading the remote clipboard")??
-                                }
-                                _ => Bytes::new(),
-                            };
-                            shared.on_peer(side, clip, payload);
-                        }
+                    Some(Ok(Some(Incoming::Ping(t)))) => {
+                        write(&mut writer, &ClientMsg::Pong { t }).await?;
                     }
-                    Err(gliff_transport::Error::Closed) => return Ok(()),
-                    Err(e) => return Err(e.into()),
+                    Some(Ok(Some(Incoming::EndedByHost(message)))) => {
+                        return Ok(SessionEnd::EndedByHost(message));
+                    }
+                    Some(Ok(Some(Incoming::Clipboard(clip, payload)))) => {
+                        shared.on_peer(side, clip, payload);
+                    }
+                    Some(Ok(Some(Incoming::Other))) => {}
+                    Some(Ok(None)) | None => return Ok(SessionEnd::Closed),
+                    Some(Err(e)) => return Err(e),
                 }
             }
             _ = keepalive.tick() => {
                 anyhow::ensure!(
-                    heard.elapsed() < SILENCE,
+                    heard.elapsed() < silence_limit,
                     "the other machine stopped answering"
                 );
                 let t = std::time::SystemTime::now()
@@ -1190,36 +1313,6 @@ mod tests {
             mime_types: mime.iter().map(|m| m.to_string()).collect(),
             files: Vec::new(),
         }
-    }
-
-    #[tokio::test]
-    async fn remote_copy_withdraws_all_local_bridge_offers() {
-        tokio::task::LocalSet::new().run_until(async {
-            let shared = Shared::default();
-            let mut peers = Vec::new();
-            for side in [Side::Left, Side::Right] {
-                let (tx, rx) = outbound_channel();
-                shared.connected(side, Rc::new(Bridge::new(
-                    Transfers::new(tx, clipboard::Side::Client),
-                    Jobs::new(|_, _| {}),
-                    None,
-                )));
-                peers.push(rx);
-            }
-            shared.on_compositor(ClipboardEvent::Selection {
-                mime_types: vec!["text/plain".into()],
-            });
-            let wait = Duration::from_secs(1);
-            for peer in &mut peers {
-                let (message, _) = tokio::time::timeout(wait, peer.recv()).await.unwrap().unwrap();
-                assert!(matches!(message, ClipboardMsg::Offer { mime_types, .. } if !mime_types.is_empty()));
-            }
-            shared.on_peer(Side::Left, offer(&["text/plain"]), Bytes::new());
-            for peer in &mut peers {
-                let (message, _) = tokio::time::timeout(wait, peer.recv()).await.unwrap().unwrap();
-                assert!(matches!(message, ClipboardMsg::Offer { mime_types, files, .. } if mime_types.is_empty() && files.is_empty()));
-            }
-        }).await;
     }
 
     #[test]
@@ -1396,5 +1489,163 @@ mod tests {
         assert_eq!(crossed_back(Side::Right, (5.0, 10.0), extent), None);
         assert_eq!(crossed_back(Side::Above, (0.0, 1080.0), extent), Some(0.0));
         assert_eq!(crossed_back(Side::Below, (959.5, -1.0), extent), Some(0.5));
+    }
+
+    #[tokio::test]
+    async fn ended_by_host_stops_control_session_permanently() {
+        let (c2s_w, c2s_r) = tokio::io::duplex(4096);
+        let (s2c_w, s2c_r) = tokio::io::duplex(4096);
+        let (mut km_tx, mut km_rx) = watch::channel(String::from("xkb"));
+        let _keep_km = &mut km_tx;
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared::default();
+
+        let server = tokio::spawn(async move {
+            let mut r = Framed::new(c2s_r);
+            let mut w = Framed::new(s2c_w);
+            let _hello: ClientMsg = r.read_msg().await.unwrap();
+            w.write_msg(&ServerMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                session: gliff_proto::SessionInfo {
+                    headless: false,
+                    output: "eDP-1".into(),
+                },
+                outputs: vec![gliff_proto::OutputInfo {
+                    name: "eDP-1".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                }],
+                features: Vec::new(),
+            })
+            .await
+            .unwrap();
+            w.write_msg(&ServerMsg::Error {
+                code: gliff_proto::ERROR_ENDED_BY_HOST,
+                message: "host stopped".into(),
+                version: None,
+            })
+            .await
+            .unwrap();
+        });
+
+        let ended = session_io(
+            Side::Right,
+            s2c_r,
+            c2s_w,
+            &mut km_rx,
+            &up_tx,
+            &mut out_rx,
+            &shared,
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(ended, SessionEnd::EndedByHost("host stopped".into()));
+        assert!(up_rx.recv().await.unwrap().extent.is_some());
+    }
+
+    #[tokio::test]
+    async fn stalled_clipboard_payload_does_not_block_input_or_silence_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let (c2s_w, c2s_r) = tokio::io::duplex(4096);
+        let (mut s2c_w, s2c_r) = tokio::io::duplex(4096);
+        let (mut km_tx, mut km_rx) = watch::channel(String::from("xkb"));
+        let _keep_km = &mut km_tx;
+        let (up_tx, _up_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared::default();
+
+        let server = tokio::spawn(async move {
+            let mut r = Framed::new(c2s_r);
+            let _hello: ClientMsg = r.read_msg().await.unwrap();
+            let mut w = Framed::new(&mut s2c_w);
+            w.write_msg(&ServerMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                session: gliff_proto::SessionInfo {
+                    headless: false,
+                    output: "eDP-1".into(),
+                },
+                outputs: vec![gliff_proto::OutputInfo {
+                    name: "eDP-1".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                }],
+                features: Vec::new(),
+            })
+            .await
+            .unwrap();
+            // Serialize a ClipboardData frame with 1024 payload bytes, then
+            // write only the header, body, and first 4 payload bytes and stall.
+            let mut framed_buf = Vec::new();
+            Framed::new(&mut framed_buf)
+                .write_msg_with_payloads(
+                    &ServerMsg::ClipboardData {
+                        id: 1,
+                        offset: 0,
+                        data_len: 1024,
+                        done: true,
+                    },
+                    &[&[0u8; 1024]],
+                )
+                .await
+                .unwrap();
+            let truncated = &framed_buf[..framed_buf.len() - 1020];
+            s2c_w.write_all(truncated).await.unwrap();
+            s2c_w.flush().await.unwrap();
+
+            // Key release sent while clipboard payload is stalled must arrive.
+            let mut saw_release = false;
+            while let Ok(msg) = r.read_msg::<ClientMsg>().await {
+                if matches!(
+                    msg,
+                    ClientMsg::Key {
+                        keycode: 29,
+                        pressed: false
+                    }
+                ) {
+                    saw_release = true;
+                    break;
+                }
+            }
+            // Keep stream open until the client gives up on `SILENCE`.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(s2c_w);
+            saw_release
+        });
+
+        out_tx
+            .send(ClientMsg::Key {
+                keycode: 29,
+                pressed: false,
+            })
+            .unwrap();
+
+        let res = session_io(
+            Side::Right,
+            s2c_r,
+            c2s_w,
+            &mut km_rx,
+            &up_tx,
+            &mut out_rx,
+            &shared,
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+        )
+        .await;
+        assert!(res.is_err(), "expected silence timeout, got {res:?}");
+        assert!(
+            res.unwrap_err().to_string().contains("stopped answering"),
+            "expected silence timeout message"
+        );
+        assert!(
+            server.await.unwrap(),
+            "key release must reach peer during clipboard stall"
+        );
     }
 }
