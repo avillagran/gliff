@@ -65,12 +65,12 @@ impl Protocol {
 /// The protocol named by `text`'s scheme, and the rest of it; `None` when
 /// it has none gliff knows.
 fn split_scheme(text: &str) -> Option<(Protocol, &str)> {
+    let (scheme, rest) = text.split_once("://")?;
     ALL.into_iter().find_map(|p| {
         let Protocol::Foreign(k) = p else {
             return None;
         };
-        let rest = text.strip_prefix(k.scheme())?.strip_prefix("://")?;
-        Some((p, rest))
+        scheme.eq_ignore_ascii_case(k.scheme()).then_some((p, rest))
     })
 }
 
@@ -215,6 +215,11 @@ mod tests {
     fn a_typed_scheme_wins() {
         assert_eq!(address(Protocol::Ssh, "rdp://ann@pc"), "rdp://ann@pc");
         assert_eq!(address(RDP, "rustdesk://pc"), "rustdesk://pc");
+        assert_eq!(address(RDP, "RDP://pc"), "RDP://pc");
+        assert_eq!(
+            address(RUSTDESK, "RustDesk://10.0.0.5"),
+            "RustDesk://10.0.0.5"
+        );
     }
 
     #[test]
@@ -224,7 +229,7 @@ mod tests {
             Some("rustdesk://pc:3390")
         );
         assert_eq!(
-            rewrite(Protocol::Ssh, "rdp://ann@pc").as_deref(),
+            rewrite(Protocol::Ssh, "RDP://ann@pc").as_deref(),
             Some("ann@pc")
         );
         assert_eq!(
