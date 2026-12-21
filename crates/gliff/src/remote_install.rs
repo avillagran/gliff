@@ -16,18 +16,28 @@ use gtk4 as gtk;
 use libadwaita as adw;
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCRIPT: &str = include_str!("remote_install.py");
 /// Downloading and checking a few megabytes on a slow link.
 const TIMEOUT: Duration = Duration::from_secs(180);
 /// Asking a machine what its gliff-server can do.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Where gliff-server is uploaded to, in the remote home, for the script.
-const UPLOAD: &str = "~/.local/bin/.gliff-server.upload";
+/// Prefix for temporary server uploads in `~/.local/bin/` on the remote host.
+const UPLOAD_PREFIX: &str = ".gliff-server.upload";
 /// Where the script puts gliff-server, as a command for the remote shell:
 /// the one to run when another comes first on that machine's PATH.
 pub const USER_SERVER: &str = "~/.local/bin/gliff-server";
+
+fn unique_upload_name() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{UPLOAD_PREFIX}.{}.{seq}.{nanos}", std::process::id())
+}
 
 /// What the remote script reports, as one JSON line.
 #[derive(Debug, Deserialize, PartialEq)]
@@ -132,7 +142,10 @@ pub async fn update_server(host: &str) -> Outcome {
         Ok(meta) => meta.len().to_string(),
         Err(e) => return Outcome::Failed(format!("Cannot read {}: {e}", server.display())),
     };
-    let command = format!("mkdir -p ~/.local/bin && cat > {UPLOAD}");
+    let upload_name = unique_upload_name();
+    let command = format!(
+        "mkdir -p ~/.local/bin && cat > ~/.local/bin/{upload_name} || {{ rm -f ~/.local/bin/{upload_name}; exit 1; }}"
+    );
     let argv = ssh_argv(host, &[], &[&command]);
     let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
     let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::STDERR_PIPE);
@@ -155,7 +168,7 @@ pub async fn update_server(host: &str) -> Outcome {
             return Outcome::Failed("The upload timed out".into());
         }
     }
-    run_script(host, &[], &[&size]).await
+    run_script(host, &[], &[&size, &upload_name]).await
 }
 
 /// What `uname -m` says on `host`.
@@ -312,7 +325,8 @@ mod tests {
     ) -> Outcome {
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let uploaded = bin.join(".gliff-server.upload");
+        let upload_name = unique_upload_name();
+        let uploaded = bin.join(&upload_name);
         std::fs::write(&uploaded, upload).unwrap();
         let dirs = first.iter().map(|p| p.to_path_buf());
         let path = std::env::join_paths(dirs.chain(with_bin.then_some(bin))).unwrap();
@@ -322,7 +336,7 @@ mod tests {
             .find(|p| p.is_file())
             .expect("python3 on PATH");
         let mut python = Command::new(python)
-            .args(["-I", "-", &upload.len().to_string()])
+            .args(["-I", "-", &upload.len().to_string(), &upload_name])
             .env("HOME", home)
             .env("PATH", path)
             .stdin(Stdio::piped())
@@ -338,6 +352,24 @@ mod tests {
         let output = python.wait_with_output().unwrap();
         assert!(!uploaded.exists(), "the upload is cleaned up");
         outcome(&String::from_utf8_lossy(&output.stdout), "")
+    }
+
+    #[test]
+    fn concurrent_adopts_do_not_clobber_each_other() {
+        let home = std::env::temp_dir().join(format!("gliff-adopt-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let a = "#!/bin/sh\necho --control; echo gliff-server 9.1\n";
+        let b = "#!/bin/sh\necho --control; echo gliff-server 9.2\n";
+        let (o1, o2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| adopt(&home, a, &[], true));
+            let h2 = s.spawn(|| adopt(&home, b, &[], true));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(matches!(o1, Outcome::Ready(_)), "{o1:?}");
+        assert!(matches!(o2, Outcome::Ready(_)), "{o2:?}");
+        let installed = std::fs::read_to_string(home.join(".local/bin/gliff-server")).unwrap();
+        assert!(installed == a || installed == b, "{installed:?}");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

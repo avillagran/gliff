@@ -551,6 +551,7 @@ async fn foreign_session(
         }
     };
     let pool = gliff_sw::PixelPool::default();
+    let frame_relay = LatestFrameRelay::start(frames.clone());
     let cursor = LatestCursor::default();
     let mut video = String::from("RDP");
     let mut counted = (Instant::now(), 0u32);
@@ -589,8 +590,10 @@ async fn foreign_session(
                 pixels: bgrx,
             }
             .zoomed(clamp_zoom(zoom.get(), (width, height)), &pool);
-            // Latest wins: a full channel drops this picture, not the UI.
-            let _ = frames.try_send(Picture {
+            // Latest wins without dropping the final update: keep the newest
+            // picture in a 1-slot relay so it is delivered as soon as the UI
+            // drains `frames`.
+            frame_relay.push(Picture {
                 frame: Frame::Bgra(frame),
                 stream: (width, height),
                 view: (width, height),
@@ -651,6 +654,64 @@ async fn foreign_session(
     tokio::select! {
         ended = &mut run => ended,
         () = forward => run.await,
+    }
+}
+
+/// Non-blocking latest-wins frame relay for foreign sessions: overwrites any
+/// undelivered intermediate frame without stalling the protocol loop, and
+/// delivers the final frame once the bounded UI channel has room.
+struct LatestFrameRelay {
+    shared: Arc<(std::sync::Mutex<LatestFrameSlot>, std::sync::Condvar)>,
+}
+
+#[derive(Default)]
+struct LatestFrameSlot {
+    pending: Option<Picture>,
+    closed: bool,
+}
+
+impl LatestFrameRelay {
+    fn start(frames: SyncSender<Picture>) -> Self {
+        let shared = Arc::new((
+            std::sync::Mutex::new(LatestFrameSlot::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            let (lock, cv) = &*worker;
+            loop {
+                let pic = {
+                    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while slot.pending.is_none() && !slot.closed {
+                        slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    }
+                    match slot.pending.take() {
+                        Some(pic) => pic,
+                        None => return,
+                    }
+                };
+                if frames.send(pic).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { shared }
+    }
+
+    fn push(&self, pic: Picture) {
+        let (lock, cv) = &*self.shared;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.pending = Some(pic);
+        cv.notify_one();
+    }
+}
+
+impl Drop for LatestFrameRelay {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.closed = true;
+        cv.notify_one();
     }
 }
 
@@ -1904,5 +1965,40 @@ mod session_tests {
         assert!(is_legacy_repeat(&mut held, 31, true));
         assert!(!is_legacy_repeat(&mut held, 31, false));
         assert!(!is_legacy_repeat(&mut held, 31, true));
+    }
+
+    #[test]
+    fn latest_frame_relay_keeps_final_frame_when_channel_is_full() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let relay = LatestFrameRelay::start(tx);
+        let pool = gliff_sw::PixelPool::default();
+        let pic = |w: u32| Picture {
+            frame: Frame::Bgra(
+                gliff_sw::BgraFrame {
+                    width: w,
+                    height: 2,
+                    pixels: vec![0; (w * 2 * 4) as usize],
+                }
+                .zoomed(1, &pool),
+            ),
+            stream: (w, 2),
+            view: (w, 2),
+            scale_milli: 1000,
+        };
+        // Fill channel + overwrite multiple intermediate frames before UI drains.
+        for w in [10, 20, 30, 40, 50] {
+            relay.push(pic(w));
+            if w <= 20 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let mut seen = Vec::new();
+        while let Ok(p) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen.push(p.stream.0);
+            if p.stream.0 == 50 {
+                break;
+            }
+        }
+        assert_eq!(seen.last().copied(), Some(50));
     }
 }

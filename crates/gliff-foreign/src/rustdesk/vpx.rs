@@ -299,7 +299,7 @@ impl Planes<'_> {
             let y = &self.y[row * self.strides[0]..];
             let u = &self.u[(row >> sy) * self.strides[1]..];
             let v = &self.v[(row >> sy) * self.strides[2]..];
-            for (col, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for (col, px) in line.chunks_exact_mut(4).enumerate() {
                 px.copy_from_slice(&m.pixel(y[col], u[col >> sx], v[col >> sx]));
             }
         }
@@ -359,7 +359,7 @@ mod tests {
         let p = d.decode(frame).unwrap().expect("a picture");
         assert_eq!((p.width, p.height), (64, 48));
         assert_eq!(p.bgrx.len(), 64 * 48 * 4);
-        for px in p.bgrx.as_chunks::<4>().0 {
+        for px in p.bgrx.chunks_exact(4) {
             let [b, g, r, x] = [px[0], px[1], px[2], px[3]];
             assert!(r >= 250 && g <= 5 && b <= 5 && x == 255, "{r} {g} {b}");
         }

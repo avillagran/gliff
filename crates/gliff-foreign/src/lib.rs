@@ -474,7 +474,10 @@ impl Scroll {
 pub(crate) async fn reach(target: &Target) -> Result<TcpStream, Error> {
     let address = target.address();
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&address)).await {
-        Ok(Ok(stream)) => Ok(stream),
+        Ok(Ok(stream)) => {
+            configure_keepalive(&stream);
+            Ok(stream)
+        }
         Ok(Err(e)) => Err(Error::other(format!("connect to {address}: {e}"))),
         Err(_) => Err(Error::other(format!(
             "{address} did not answer within {}s; is the {} server running and the port open?",
@@ -483,6 +486,63 @@ pub(crate) async fn reach(target: &Target) -> Result<TcpStream, Error> {
         ))),
     }
 }
+
+/// Enable TCP keepalive and user timeout so a silently lost network path
+/// fails reads and small buffered writes within ~15 s instead of leaving
+/// edge control holding the pointer indefinitely.
+#[cfg(target_os = "linux")]
+fn configure_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    const SOL_SOCKET: i32 = 1;
+    const SO_KEEPALIVE: i32 = 9;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_KEEPIDLE: i32 = 4;
+    const TCP_KEEPINTVL: i32 = 5;
+    const TCP_KEEPCNT: i32 = 6;
+    const TCP_USER_TIMEOUT: i32 = 18;
+
+    extern "C" {
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            name: i32,
+            value: *const std::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+    }
+
+    let fd = stream.as_raw_fd();
+    let set_i32 = |level: i32, opt: i32, val: i32| {
+        // SAFETY: `fd` is an open TCP socket owned by `stream`, and `val` is a
+        // valid stack `i32` whose byte length matches `size_of::<i32>()`.
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                level,
+                opt,
+                (&val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if rc != 0 {
+            tracing::debug!(
+                level,
+                opt,
+                error = %std::io::Error::last_os_error(),
+                "could not set TCP liveness option"
+            );
+        }
+    };
+    set_i32(SOL_SOCKET, SO_KEEPALIVE, 1);
+    set_i32(IPPROTO_TCP, TCP_KEEPIDLE, 5);
+    set_i32(IPPROTO_TCP, TCP_KEEPINTVL, 3);
+    set_i32(IPPROTO_TCP, TCP_KEEPCNT, 3);
+    set_i32(IPPROTO_TCP, TCP_USER_TIMEOUT, 15_000);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_keepalive(_stream: &TcpStream) {}
 
 /// `setup`, a connection's login, given up after `limit`, or dropped when
 /// `input` closes because the tab or the control stopped: `Ok(None)` then.
@@ -538,6 +598,45 @@ async fn probe_one(host: &str, kind: Kind) -> Option<Kind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reach_enables_tcp_keepalive_and_user_timeout() {
+        use std::os::fd::AsRawFd;
+
+        extern "C" {
+            fn getsockopt(
+                socket: i32,
+                level: i32,
+                name: i32,
+                value: *mut std::ffi::c_void,
+                option_len: *mut u32,
+            ) -> i32;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = Target {
+            kind: Kind::Rdp,
+            user: None,
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        };
+        let (client, _server) = tokio::join!(reach(&target), listener.accept());
+        let stream = client.unwrap();
+        let fd = stream.as_raw_fd();
+        let get_i32 = |level: i32, opt: i32| {
+            let mut val: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as u32;
+            // SAFETY: `fd` is an open TCP socket owned by `stream`, and `val` / `len` are valid stack pointers.
+            let rc = unsafe { getsockopt(fd, level, opt, (&mut val as *mut i32).cast(), &mut len) };
+            assert_eq!(rc, 0, "getsockopt({level}, {opt}) failed");
+            val
+        };
+        assert_ne!(get_i32(1, 9), 0, "SO_KEEPALIVE");
+        assert_eq!(get_i32(6, 4), 5, "TCP_KEEPIDLE");
+        assert_eq!(get_i32(6, 18), 15_000, "TCP_USER_TIMEOUT");
+    }
 
     #[tokio::test]
     async fn a_login_stops_with_its_tab_or_its_deadline() {
