@@ -357,10 +357,15 @@ impl Controller {
             }
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                // A click, or the icon gone with its thread: without the
-                // icon, the window is the only way to stop what runs.
-                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(()) => {
                     c.show_window();
+                    glib::ControlFlow::Break
+                }
+                // The icon's thread ended (the tray watcher left the bus):
+                // without an icon, the window is the only way to stop what runs.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    c.show_window();
+                    c.note("The tray went away, so the window is back.");
                     glib::ControlFlow::Break
                 }
             }
@@ -911,9 +916,19 @@ impl Controller {
             }
             Report::LoginRefused { error, .. } => {
                 self.stop_control(name);
-                if let Some(settings) = self.saved(name).filter(Settings::valid) {
-                    self.start_control_after(name.to_string(), &settings, Some(error));
+                if gliff_foreign::Target::parse(name).is_some() {
+                    if let Some(settings) = self.saved(name).filter(Settings::valid) {
+                        self.start_control_after(name.to_string(), &settings, Some(error));
+                    }
+                } else {
+                    self.note(&format!("Cannot control {name}: {error}"));
                 }
+                return false;
+            }
+            Report::EndedByHost { message, .. } => {
+                tracing::info!(machine = %name, %message, "control ended by the host");
+                self.stop_control(name);
+                self.note(&format!("{name} ended the control."));
                 return false;
             }
             Report::Ended { error } => {
