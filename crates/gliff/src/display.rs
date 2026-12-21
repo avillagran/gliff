@@ -20,8 +20,9 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::glib;
 
@@ -66,17 +67,9 @@ impl Display {
             .spawn()?;
         let to_server = server.stdin.take().expect("piped stdin");
         let from_server = server.stdout.take().expect("piped stdout");
-        let mut ssh_cmd = Command::new("ssh");
+        let accept_new = gliff_transport::host_key_checking_is_default(&target.host, &[]);
+        let mut ssh_cmd = ssh_command(target, accept_new);
         ssh_cmd
-            .args(["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"])
-            .arg("--")
-            .arg(&target.host)
-            // The remote shell joins these words and parses them again: the
-            // script is quoted for it, the gliff path is left to it, as
-            // `--server-bin` is, and the name is a plain word.
-            .args(["sh", "-c", &format!("'{REMOTE_SCRIPT}'"), "gliff"])
-            .arg(&target.remote_bin)
-            .arg(this_machine())
             .stdin(Stdio::from(from_server))
             .stdout(Stdio::from(to_server))
             .stderr(Stdio::piped());
@@ -93,6 +86,7 @@ impl Display {
         };
         // The last lines ssh and the other gliff wrote, to explain a failure.
         let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
         if let Some(stderr) = ssh.stderr.take() {
             let said = said.clone();
             std::thread::spawn(move || {
@@ -106,7 +100,10 @@ impl Display {
                         said.push(line);
                     }
                 }
+                let _ = stderr_done_tx.send(());
             });
+        } else {
+            let _ = stderr_done_tx.send(());
         }
         let pid = glib::Pid(ssh.id() as i32);
         let display = Rc::new(RefCell::new(Some(Display {
@@ -117,15 +114,15 @@ impl Display {
         let watched = Rc::downgrade(&display);
         let host = target.host.clone();
         let mut ended = Some(ended);
+        let mut stderr_done_rx = Some(stderr_done_rx);
         glib::child_watch_add_local(pid, move |_, status| {
             // glib reaped ssh; let the server finish its own cleanup.
             if let Some(mut d) = watched.upgrade().and_then(|d| d.borrow_mut().take()) {
                 d.ssh_reaped = true;
                 d.finish_server();
             }
-            let why = failure(&host, status, &said.lock().unwrap());
-            if let Some(ended) = ended.take() {
-                ended(why);
+            if let (Some(ended), Some(done_rx)) = (ended.take(), stderr_done_rx.take()) {
+                finish_after_stderr(host.clone(), status, said.clone(), done_rx, ended);
             }
         });
         Ok(display)
@@ -238,6 +235,52 @@ fn this_machine() -> String {
 
 /// How many of the last stderr lines are kept to explain a failure.
 const STDERR_LINES: usize = 16;
+
+/// How long to wait on the main loop for the stderr reader thread to finish
+/// draining after ssh exits, in case a stray descendant still holds stderr.
+const STDERR_DRAIN_WAIT: Duration = Duration::from_secs(2);
+
+/// Build the ssh command that starts the remote screen window.
+fn ssh_command(target: &Target, accept_new_host_key: bool) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"]);
+    if accept_new_host_key {
+        cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    }
+    cmd.arg("--")
+        .arg(&target.host)
+        // The remote shell joins these words and parses them again: the
+        // script is quoted for it, the gliff path is left to it, as
+        // `--server-bin` is, and the name is a plain word.
+        .args(["sh", "-c", &format!("'{REMOTE_SCRIPT}'"), "gliff"])
+        .arg(&target.remote_bin)
+        .arg(this_machine());
+    cmd
+}
+
+/// Report the screen's exit reason once the stderr reader thread has finished
+/// saving its final lines, without blocking the UI thread.
+fn finish_after_stderr(
+    host: String,
+    status: i32,
+    said: Arc<Mutex<Vec<String>>>,
+    done_rx: mpsc::Receiver<()>,
+    ended: impl FnOnce(Option<String>) + 'static,
+) {
+    if !matches!(done_rx.try_recv(), Err(TryRecvError::Empty)) {
+        let why = failure(&host, status, &said.lock().unwrap());
+        ended(why);
+        return;
+    }
+    glib::MainContext::ref_thread_default().spawn_local(async move {
+        let deadline = Instant::now() + STDERR_DRAIN_WAIT;
+        while matches!(done_rx.try_recv(), Err(TryRecvError::Empty)) && Instant::now() < deadline {
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+        let why = failure(&host, status, &said.lock().unwrap());
+        ended(why);
+    });
+}
 
 /// Ask the kernel to kill `cmd` if the spawning thread exits, so a crash of
 /// this process closes `gliff-server`'s stdin and lets it remove its output.
@@ -443,6 +486,69 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
         assert_eq!(
             status.signal(),
             Some(rustix::process::Signal::KILL.as_raw())
+        );
+    }
+
+    #[test]
+    fn ssh_command_adds_accept_new_only_when_policy_is_default() {
+        let target = Target {
+            host: "new-host".into(),
+            remote_bin: "gliff".into(),
+        };
+        let with_default: Vec<_> = ssh_command(&target, true)
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        let host_pos = with_default.iter().position(|a| a == "new-host").unwrap();
+        assert_eq!(with_default[host_pos - 1], "--");
+        assert!(with_default[..host_pos]
+            .windows(2)
+            .any(|w| w == ["-o", "StrictHostKeyChecking=accept-new"]));
+
+        let with_override: Vec<_> = ssh_command(&target, false)
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        assert!(!with_override
+            .iter()
+            .any(|a| a.contains("StrictHostKeyChecking")));
+    }
+
+    #[test]
+    fn finish_after_stderr_waits_for_final_lines_on_main_loop() {
+        let main_ctx = glib::MainContext::new();
+        let main_loop = glib::MainLoop::new(Some(&main_ctx), false);
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (tx, rx) = mpsc::channel::<()>();
+        let got = Rc::new(RefCell::new(None::<Option<String>>));
+
+        let said_writer = said.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            said_writer
+                .lock()
+                .unwrap()
+                .push("error: unexpected argument '--headless' found".into());
+            let _ = tx.send(());
+        });
+
+        let got_cb = got.clone();
+        let loop_cb = main_loop.clone();
+        main_ctx
+            .with_thread_default(|| {
+                finish_after_stderr("h".into(), 2 << 8, said, rx, move |why| {
+                    *got_cb.borrow_mut() = Some(why);
+                    loop_cb.quit();
+                });
+                main_loop.run();
+            })
+            .unwrap();
+
+        assert_eq!(
+            got.borrow().as_ref(),
+            Some(&Some(
+                "gliff on h is too old to show another machine's screen".into()
+            ))
         );
     }
 }
