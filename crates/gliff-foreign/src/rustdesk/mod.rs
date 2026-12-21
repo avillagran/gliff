@@ -405,10 +405,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 
     async fn run(
+        self,
+        input: &mut UnboundedReceiver<ClientMsg>,
+        commands: Option<&mut UnboundedReceiver<RustDeskCommand>>,
+        events: &mut dyn FnMut(Event),
+    ) -> Result<(), Error> {
+        const KEEPALIVE: Duration = Duration::from_secs(5);
+        const SILENCE: Duration = Duration::from_secs(15);
+        self.run_with_watchdog(input, commands, events, KEEPALIVE, SILENCE)
+            .await
+    }
+
+    async fn run_with_watchdog(
         mut self,
         input: &mut UnboundedReceiver<ClientMsg>,
         mut commands: Option<&mut UnboundedReceiver<RustDeskCommand>>,
         events: &mut dyn FnMut(Event),
+        keepalive_every: Duration,
+        silence_limit: Duration,
     ) -> Result<(), Error> {
         events(Event::Connected {
             width: self.screen.width,
@@ -420,12 +434,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             events(Event::RustDeskAudio(RustDeskAudio::Permission(false)));
         }
         let mut input = crate::InputQueue::new(input);
+        let mut heard = tokio::time::Instant::now();
+        let mut keepalive = tokio::time::interval(keepalive_every);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so probes start after `keepalive_every`.
+        keepalive.tick().await;
         loop {
             enum Step {
                 Remote(anyhow::Result<Message>),
                 Local(Option<ClientMsg>),
                 Command(Option<RustDeskCommand>),
                 Deadline,
+                Keepalive,
             }
             let deadline = self.pending_display.map(|(_, deadline)| deadline);
             let step = tokio::select! {
@@ -443,9 +463,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         None => std::future::pending().await,
                     }
                 } => Step::Deadline,
+                _ = keepalive.tick() => Step::Keepalive,
             };
             match step {
                 Step::Remote(m) => {
+                    heard = tokio::time::Instant::now();
                     if input
                         .run_or_stop(self.on_message(m?, events))
                         .await?
@@ -485,6 +507,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     return Err(Error::other(
                         "RustDesk did not send a picture of the selected monitor",
                     ));
+                }
+                Step::Keepalive => {
+                    if heard.elapsed() >= silence_limit {
+                        return Err(Error::other("the other machine stopped answering"));
+                    }
+                    let time = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    let probe = msg(Union::TestDelay(proto::TestDelay {
+                        time,
+                        from_client: true,
+                        last_delay: 0,
+                        target_bitrate: 0,
+                    }));
+                    if input
+                        .run_or_stop(async { self.s.send(&probe).await.map_err(Error::from) })
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }

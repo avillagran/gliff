@@ -288,6 +288,29 @@ impl Controller {
         crate::tab_names(&ui).contains(&name).then_some(name)
     }
 
+    /// Raw selected tab name without calling back into [`crate::tab_names`].
+    pub fn chosen_name(&self) -> Option<String> {
+        self.chosen.borrow().clone()
+    }
+
+    /// The machine whose screen is currently in use, if any.
+    pub fn running_name(&self) -> Option<String> {
+        self.running.borrow().as_ref().map(|(n, _)| n.clone())
+    }
+
+    /// The machines currently driven from this computer's edges.
+    pub fn driven_names(&self) -> Vec<String> {
+        self.driven.borrow().keys().cloned().collect()
+    }
+
+    /// Forget `name` if its tab was kept selected.
+    pub fn forget(&self, name: &str) {
+        let mut chosen = self.chosen.borrow_mut();
+        if chosen.as_deref() == Some(name) {
+            *chosen = None;
+        }
+    }
+
     /// `name`'s tab is selected without its session shown.
     pub fn choose(&self, name: &str) {
         *self.chosen.borrow_mut() = Some(name.to_owned());

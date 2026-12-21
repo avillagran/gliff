@@ -110,6 +110,8 @@ pub enum EdgeEvent {
         code: u32,
         pressed: bool,
     },
+    /// Evdev key codes already held when keyboard focus entered the edge.
+    HeldKeys(Vec<u32>),
     /// The keyboard's modifier and layout state, as `wl_keyboard` sends it.
     Modifiers {
         depressed: u32,

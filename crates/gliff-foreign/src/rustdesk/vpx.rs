@@ -359,7 +359,7 @@ mod tests {
         let p = d.decode(frame).unwrap().expect("a picture");
         assert_eq!((p.width, p.height), (64, 48));
         assert_eq!(p.bgrx.len(), 64 * 48 * 4);
-        for px in p.bgrx.as_chunks::<4>().0 {
+        for px in p.bgrx.chunks_exact(4) {
             let [b, g, r, x] = [px[0], px[1], px[2], px[3]];
             assert!(r >= 250 && g <= 5 && b <= 5 && x == 255, "{r} {g} {b}");
         }
