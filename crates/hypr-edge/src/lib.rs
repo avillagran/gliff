@@ -110,7 +110,9 @@ pub enum EdgeEvent {
         code: u32,
         pressed: bool,
     },
-    /// Evdev key codes already held when keyboard focus entered the edge.
+    /// Evdev key codes the compositor listed as down when keyboard focus
+    /// entered the edge. May include stale codes not physically held, so
+    /// callers reconcile against the following [`Self::Modifiers`] event.
     HeldKeys(Vec<u32>),
     /// The keyboard's modifier and layout state, as `wl_keyboard` sends it.
     Modifiers {

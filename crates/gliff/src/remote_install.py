@@ -176,9 +176,39 @@ def write_manifest(manifest):
     write_atomic(MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 
 
+def mapping(manifest, key):
+    value = manifest.get(key)
+    return (
+        {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str) and v}
+        if isinstance(value, dict)
+        else {}
+    )
+
+
 def owned_hashes(manifest, dest):
     """The contents gliff may have left at `dest`, finished or not."""
-    return {h for h in (manifest.get("files", {}).get(dest), manifest.get("pending", {}).get(dest)) if h}
+    return {
+        h
+        for h in (mapping(manifest, "files").get(dest), mapping(manifest, "pending").get(dest))
+        if h
+    }
+
+
+def verify_owned_file(manifest, dest):
+    """Return the digest of an existing gliff-owned file at `dest`, None if
+    absent, or raise Refused('conflict', ...) if a foreign file is there."""
+    target = HOME / dest
+    if not os.path.lexists(target):
+        return None
+    meta = target.lstat()
+    current = (
+        digest(target)
+        if stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+        else None
+    )
+    if current is None or current not in owned_hashes(manifest, dest):
+        raise Refused("conflict", f"~/{dest} already exists and was not installed by gliff")
+    return current
 
 
 def unfinished(manifest):
@@ -203,17 +233,27 @@ def install(staged, version):
     gliff-server is written last, so until it is in place the client keeps
     offering that retry."""
     manifest = read_manifest()
+    files = mapping(manifest, "files")
+    pending = mapping(manifest, "pending")
     for dest in FILES.values():
-        target = HOME / dest
-        if not os.path.lexists(target):
-            continue
-        meta = target.lstat()
-        ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                and digest(target) in owned_hashes(manifest, dest))
-        if not ours:
-            raise Refused("conflict", f"~/{dest} already exists and was not installed by gliff")
-    manifest = {"version": version, "complete": False,
-                "files": dict(manifest.get("files", {})), "pending": {}}
+        current = verify_owned_file(manifest, dest)
+        if current is not None:
+            files[dest] = current
+        else:
+            pending.pop(dest, None)
+    for dest in list(pending):
+        if dest not in FILES.values():
+            target = HOME / dest
+            if os.path.lexists(target):
+                meta = target.lstat()
+                if (
+                    stat.S_ISREG(meta.st_mode)
+                    and meta.st_uid == os.getuid()
+                    and digest(target) == pending[dest]
+                ):
+                    files[dest] = pending[dest]
+            del pending[dest]
+    manifest = {"version": version, "complete": False, "files": files, "pending": pending}
     for source, dest in FILES.items():
         data = (staged / source).read_bytes()
         if source.endswith(".desktop"):
@@ -229,7 +269,7 @@ def install(staged, version):
         manifest["files"][dest] = manifest["pending"].pop(dest)
         write_manifest(manifest)
     manifest["complete"] = True
-    del manifest["pending"]
+    manifest.pop("pending", None)
     write_manifest(manifest)
 
 
@@ -283,20 +323,28 @@ def install_lock():
 
 def adopt_verified(upload, version):
     manifest = read_manifest()
+    files = mapping(manifest, "files")
+    pending = mapping(manifest, "pending")
+    current = verify_owned_file(manifest, SERVER)
+    if current is not None:
+        files[SERVER] = current
+    else:
+        pending.pop(SERVER, None)
     target = HOME / SERVER
-    if os.path.lexists(target):
-        meta = target.lstat()
-        ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                and digest(target) in owned_hashes(manifest, SERVER))
-        if not ours:
-            raise Refused("conflict", f"~/{SERVER} already exists and was not installed by gliff")
     data = upload.read_bytes()
-    files = dict(manifest.get("files", {}))
-    pending = {SERVER: hashlib.sha256(data).hexdigest()}
+    pending[SERVER] = hashlib.sha256(data).hexdigest()
     write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
     write_atomic(target, data, 0o755)
-    files[SERVER] = pending[SERVER]
-    write_manifest({"version": version, "complete": True, "files": files})
+    files[SERVER] = pending.pop(SERVER)
+    complete = not pending and (
+        manifest.get("complete", True)
+        or set(files) == {SERVER}
+        or all(d in files for d in FILES.values())
+    )
+    done = {"version": version, "complete": complete, "files": files}
+    if pending:
+        done["pending"] = pending
+    write_manifest(done)
 
 
 def interrupted_upload(_signal, _frame):
