@@ -27,6 +27,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// the one to run when another comes first on that machine's PATH.
 pub const USER_SERVER: &str = "~/.local/bin/gliff-server";
 
+fn probe_supports_control(exit_status: Option<i32>, stdout: &str) -> Option<bool> {
+    match exit_status {
+        None | Some(255) => None,
+        Some(0) => Some(stdout.contains("--control")),
+        Some(_) => Some(false),
+    }
+}
 /// What the remote script reports, as one JSON line.
 #[derive(Debug, Deserialize, PartialEq)]
 struct Reply {
@@ -105,9 +112,8 @@ pub async fn supports_control(host: &str, server_bin: &str) -> Option<bool> {
         process.force_exit();
         return None;
     };
-    process
-        .is_successful()
-        .then(|| stdout.as_deref().unwrap_or("").contains("--control"))
+    let status = process.has_exited().then(|| process.exit_status());
+    probe_supports_control(status, stdout.as_deref().unwrap_or(""))
 }
 
 /// Run the installer on `host` with the session's extra ssh options.
@@ -319,7 +325,7 @@ mod tests {
 
     /// The script's answer to adopting `upload`, with `home` as its home
     /// and `first` before `~/.local/bin` on PATH, or alone on it.
-    fn adopt(
+    fn adopt_raw(
         home: &std::path::Path,
         upload: &str,
         first: &[&std::path::Path],
@@ -349,6 +355,16 @@ mod tests {
             .write_all(upload.as_bytes())
             .unwrap();
         let output = python.wait_with_output().unwrap();
+        outcome(&String::from_utf8_lossy(&output.stdout), "")
+    }
+
+    fn adopt(
+        home: &std::path::Path,
+        upload: &str,
+        first: &[&std::path::Path],
+        with_bin: bool,
+    ) -> Outcome {
+        let res = adopt_raw(home, upload, first, with_bin);
         assert!(
             std::fs::read_dir(home.join(".local/bin"))
                 .unwrap()
@@ -361,7 +377,7 @@ mod tests {
                 }),
             "the upload is cleaned up"
         );
-        outcome(&String::from_utf8_lossy(&output.stdout), "")
+        res
     }
 
     #[test]
@@ -487,5 +503,148 @@ mod tests {
             ),
             Outcome::Failed("ssh: connect to host h port 22: No route to host".into())
         );
+    }
+
+    #[test]
+    fn concurrent_adopts_do_not_clobber_each_other() {
+        let home = std::env::temp_dir().join(format!("gliff-adopt-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let a = "#!/bin/sh\necho --control; echo gliff-server 9.1\n";
+        let b = "#!/bin/sh\necho --control; echo gliff-server 9.2\n";
+        let (o1, o2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| adopt_raw(&home, a, &[], true));
+            let h2 = s.spawn(|| adopt_raw(&home, b, &[], true));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(matches!(o1, Outcome::Ready(_)), "{o1:?}");
+        assert!(matches!(o2, Outcome::Ready(_)), "{o2:?}");
+        assert!(
+            std::fs::read_dir(home.join(".local/bin"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".gliff-upload-")
+                }),
+            "all concurrent uploads are cleaned up"
+        );
+        let installed = std::fs::read_to_string(home.join(".local/bin/gliff-server")).unwrap();
+        assert!(installed == a || installed == b, "{installed:?}");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn probe_distinguishes_ssh_failure_from_missing_or_old_server() {
+        assert_eq!(probe_supports_control(None, "--control"), None);
+        assert_eq!(probe_supports_control(Some(255), "--control"), None);
+        assert_eq!(probe_supports_control(Some(127), ""), Some(false));
+        assert_eq!(probe_supports_control(Some(126), ""), Some(false));
+        assert_eq!(probe_supports_control(Some(2), ""), Some(false));
+        assert_eq!(
+            probe_supports_control(Some(0), "Usage: gliff-server"),
+            Some(false)
+        );
+        assert_eq!(
+            probe_supports_control(Some(0), "Usage: gliff-server --control"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn interrupted_install_preserves_pending_hashes_across_failed_retries() {
+        let home = std::env::temp_dir().join(format!("gliff-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let driver = r##"
+import hashlib, json, os, pathlib, sys, types
+
+mod = types.ModuleType("ri")
+exec(sys.stdin.read(), mod.__dict__)
+
+home = pathlib.Path(os.environ["HOME"])
+staged = home / "staged"
+for src, body in [
+    ("usr/bin/gliff", b"gliff-v2"),
+    ("usr/share/applications/gliff.desktop", b"[Desktop Entry]\nExec=gliff\n"),
+    ("usr/share/icons/hicolor/scalable/apps/gliff.svg", b"<svg/>"),
+    ("usr/bin/gliff-server", b"#!/bin/sh\necho --control; echo gliff-server 2.0\n"),
+]:
+    p = staged / src
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(body)
+
+# Seed interrupted v1 install: gliff in files, desktop only in pending, plus a stale extra pending entry.
+(home / ".local/bin").mkdir(parents=True, exist_ok=True)
+(home / ".local/share/applications").mkdir(parents=True, exist_ok=True)
+(home / ".local/bin/gliff").write_bytes(b"gliff-v1")
+(home / ".local/share/applications/gliff.desktop").write_bytes(b"desktop-v1")
+(home / ".local/share/old-extra").write_bytes(b"extra-v1")
+mod.write_manifest({
+    "version": "1.0",
+    "complete": False,
+    "files": {".local/bin/gliff": hashlib.sha256(b"gliff-v1").hexdigest()},
+    "pending": {
+        ".local/share/applications/gliff.desktop": hashlib.sha256(b"desktop-v1").hexdigest(),
+        ".local/share/old-extra": hashlib.sha256(b"extra-v1").hexdigest(),
+        ".local/share/never-written": hashlib.sha256(b"nope").hexdigest(),
+    },
+})
+
+# Attempt 2 fails while writing the first file (before reaching gliff.desktop).
+orig_write_atomic = mod.write_atomic
+def fail_on_gliff(target, data, mode):
+    if target.name == "gliff":
+        raise OSError("disk full")
+    return orig_write_atomic(target, data, mode)
+mod.write_atomic = fail_on_gliff
+try:
+    mod.install(staged, "2.0")
+    raise AssertionError("expected Refused")
+except mod.Refused as e:
+    assert e.code == "write", e.code
+
+# Attempt 3 fails on gliff.desktop before os.replace (different v2 hash).
+def fail_on_desktop(target, data, mode):
+    if target.name == "gliff.desktop":
+        raise OSError("interrupted")
+    return orig_write_atomic(target, data, mode)
+mod.write_atomic = fail_on_desktop
+try:
+    mod.install(staged, "2.0")
+    raise AssertionError("expected Refused")
+except mod.Refused as e:
+    assert e.code == "write", e.code
+
+# Attempt 4 succeeds without false conflict, promotes old-extra, drops never-written.
+mod.write_atomic = orig_write_atomic
+mod.install(staged, "2.0")
+m = mod.read_manifest()
+assert m["complete"] is True, m
+assert "pending" not in m, m
+assert ".local/share/old-extra" in m["files"], m
+assert ".local/share/never-written" not in m["files"], m
+"##;
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", driver])
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(SCRIPT.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "python test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

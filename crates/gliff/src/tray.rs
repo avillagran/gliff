@@ -7,8 +7,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use dbus::arg::{RefArg, Variant};
 use dbus::blocking::Connection;
@@ -23,6 +23,55 @@ const PATH: &str = "/StatusNotifierItem";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(200);
+/// How long to wait for a restarting bar to put `StatusNotifierWatcher` back
+/// on the bus before giving up and bringing the hidden window back.
+const WATCHER_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watcher {
+    Told,
+    Gone { since: Instant, back: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Wait,
+    Register,
+    GiveUp,
+}
+
+impl Watcher {
+    fn owner_changed(&mut self, new_owner: &str, now: Instant) {
+        let since = match *self {
+            Self::Told => now,
+            Self::Gone { since, .. } => since,
+        };
+        *self = Self::Gone {
+            since,
+            back: !new_owner.is_empty(),
+        };
+    }
+
+    fn step(&self, now: Instant) -> Step {
+        match *self {
+            Self::Told => Step::Wait,
+            Self::Gone { back: true, .. } => Step::Register,
+            Self::Gone { since, back: false }
+                if now.saturating_duration_since(since) >= WATCHER_GRACE =>
+            {
+                Step::GiveUp
+            }
+            Self::Gone { back: false, .. } => Step::Wait,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        match *self {
+            Self::Told => false,
+            Self::Gone { since, .. } => now.saturating_duration_since(since) >= WATCHER_GRACE,
+        }
+    }
+}
 
 /// The icon, shown while this lives.
 pub struct Tray {
@@ -40,10 +89,11 @@ impl Tray {
         let join = std::thread::Builder::new()
             .name("gliff-tray".into())
             .spawn(move || {
-                let conn = match register(tooltip, clicked) {
-                    Ok(conn) => {
+                let watcher = Arc::new(Mutex::new(Watcher::Told));
+                let (conn, name) = match register(tooltip, clicked, watcher.clone()) {
+                    Ok(reg) => {
                         let _ = ready_tx.send(Ok(()));
-                        conn
+                        reg
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -54,6 +104,32 @@ impl Tray {
                     if let Err(e) = conn.process(POLL) {
                         tracing::warn!(error = %e, "tray icon");
                         return;
+                    }
+                    let now = Instant::now();
+                    let step = watcher.lock().map_or(Step::GiveUp, |w| w.step(now));
+                    match step {
+                        Step::Wait => {}
+                        Step::GiveUp => {
+                            tracing::warn!("tray watcher disappeared; restoring window");
+                            return;
+                        }
+                        Step::Register => match watch(&conn, &name) {
+                            Ok(()) => {
+                                if let Ok(mut w) = watcher.lock() {
+                                    *w = Watcher::Told;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(error = %e, "re-registering tray icon");
+                                let expired = watcher
+                                    .lock()
+                                    .map_or(true, |w| w.expired(Instant::now()));
+                                if expired {
+                                    tracing::warn!(error = %e, "tray watcher did not accept icon; restoring window");
+                                    return;
+                                }
+                            }
+                        },
                     }
                 }
             })
@@ -83,7 +159,11 @@ impl Drop for Tray {
 
 /// Own a name on the session bus, answer the item's calls on it, and tell
 /// the tray's watcher about it, again whenever a new watcher starts.
-fn register(tooltip: String, clicked: Sender<()>) -> dbus::Result<Connection> {
+fn register(
+    tooltip: String,
+    clicked: Sender<()>,
+    watcher: Arc<Mutex<Watcher>>,
+) -> dbus::Result<(Connection, String)> {
     let conn = Connection::new_session()?;
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     conn.request_name(name.as_str(), false, true, false)?;
@@ -96,18 +176,19 @@ fn register(tooltip: String, clicked: Sender<()>) -> dbus::Result<Connection> {
             true
         }),
     );
-    let again = name.clone();
     conn.add_match(
         MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged"),
-        move |(bus, _old, new): (String, String, String), conn, _| {
-            if bus == WATCHER && !new.is_empty() {
-                let _ = watch(conn, &again);
+        move |(bus, _old, new): (String, String, String), _, _| {
+            if bus == WATCHER {
+                if let Ok(mut w) = watcher.lock() {
+                    w.owner_changed(&new, Instant::now());
+                }
             }
             true
         },
     )?;
     watch(&conn, &name)?;
-    Ok(conn)
+    Ok((conn, name))
 }
 
 fn watch(conn: &Connection, name: &str) -> dbus::Result<()> {
@@ -240,5 +321,28 @@ mod tests {
         );
         let elsewhere = on("/other", ITEM, "Activate");
         assert!(answer(&elsewhere, "tip", &tx).is_none());
+    }
+
+    #[test]
+    fn watcher_re_registers_on_restart_and_gives_up_when_gone() {
+        let t0 = Instant::now();
+        let mut w = Watcher::Told;
+        assert_eq!(w.step(t0 + WATCHER_GRACE * 2), Step::Wait);
+
+        w.owner_changed("", t0);
+        assert_eq!(
+            w.step(t0 + WATCHER_GRACE - Duration::from_millis(1)),
+            Step::Wait
+        );
+        assert_eq!(w.step(t0 + WATCHER_GRACE), Step::GiveUp);
+
+        // A watcher that comes back within the grace window triggers re-register.
+        w.owner_changed(":1.42", t0 + Duration::from_secs(1));
+        assert_eq!(w.step(t0 + Duration::from_secs(1)), Step::Register);
+        assert!(!w.expired(t0 + Duration::from_secs(1)));
+
+        // Flapping keeps the original disappearance time so it cannot stall forever.
+        w.owner_changed("", t0 + Duration::from_secs(4));
+        assert_eq!(w.step(t0 + WATCHER_GRACE), Step::GiveUp);
     }
 }
