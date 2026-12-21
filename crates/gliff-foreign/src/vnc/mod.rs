@@ -110,7 +110,7 @@ fn vnc_response(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
     }
     let cipher = des::Des::new(GenericArray::from_slice(&key));
     let mut out = *challenge;
-    for block in out.as_chunks_mut::<8>().0 {
+    for block in out.chunks_exact_mut(8) {
         cipher.encrypt_block(GenericArray::from_mut_slice(block));
     }
     out
@@ -415,7 +415,7 @@ enum Update {
 fn cursor_image(w: u32, h: u32, pixels: &[u8], mask: &[u8]) -> Vec<u8> {
     let row = w.div_ceil(8) as usize;
     let mut argb = Vec::with_capacity(pixels.len());
-    for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+    for (i, p) in pixels.chunks_exact(4).enumerate() {
         let (x, y) = (i % w as usize, i / w as usize);
         let on = mask
             .get(y * row + x / 8)
