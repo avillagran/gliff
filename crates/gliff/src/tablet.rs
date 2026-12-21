@@ -470,4 +470,128 @@ mod tests {
             0o600
         );
     }
+
+    #[test]
+    fn tablet_web_validates_post_content_length() {
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tablet/tablet-web.py");
+        let dir = tempfile::tempdir().unwrap();
+        let driver = r#"
+import http.server, importlib.util, os, socket, sys, threading, types
+
+# Stub websockify.websocketproxy so tablet-web.py loads without websockify installed.
+ws = types.ModuleType("websockify")
+wsp = types.ModuleType("websockify.websocketproxy")
+class StubHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+wsp.ProxyRequestHandler = StubHandler
+wsp.WebSocketProxy = object
+ws.websocketproxy = wsp
+sys.modules["websockify"] = ws
+sys.modules["websockify.websocketproxy"] = wsp
+
+spec = importlib.util.spec_from_file_location("tablet_web", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+calls = []
+mod.time.sleep = lambda _s: None
+class FakeProc:
+    stdout = "active\n"
+def fake_run(argv, **_kw):
+    calls.append(argv)
+    return FakeProc()
+mod.subprocess.run = fake_run
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), mod.Handler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+
+def raw_req(req_bytes):
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+        s.sendall(req_bytes)
+        s.settimeout(2)
+        chunks = []
+        while True:
+            try:
+                c = s.recv(4096)
+            except socket.timeout:
+                break
+            if not c:
+                break
+            chunks.append(c)
+            if b"\r\n\r\n" in b"".join(chunks):
+                head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        need = int(line.split(b":", 1)[1].strip())
+                        if len(body) >= need:
+                            return head.decode(), body[:need].decode()
+        data = b"".join(chunks)
+        head, _, body = data.partition(b"\r\n\r\n")
+        return head.decode(), body.decode()
+
+try:
+    # Missing vnc-password file must never authenticate an empty password.
+    h, b = raw_req(b"POST /screen HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\non\n")
+    assert "403" in h, (h, b)
+
+    # Empty vnc-password file must also fail auth.
+    pw_file = os.path.join(os.environ["GLIFF_CONFIG_DIR"], "vnc-password")
+    with open(pw_file, "w") as f:
+        f.write("")
+    h, b = raw_req(b"POST /screen HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\non\n")
+    assert "403" in h, (h, b)
+
+    with open(pw_file, "w") as f:
+        f.write("secret12\n")
+
+    # Negative Content-Length must reject immediately with 400 + Connection: close.
+    h, b = raw_req(b"POST /screen HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n")
+    assert "400" in h and "Connection: close" in h, (h, b)
+
+    # Non-numeric, empty, signed, underscored, duplicate, and chunked headers -> 400.
+    for bad in [
+        b"Content-Length: abc\r\n",
+        b"Content-Length: \r\n",
+        b"Content-Length: +5\r\n",
+        b"Content-Length: 1_0\r\n",
+        b"Content-Length: 5\r\nContent-Length: 5\r\n",
+        b"Transfer-Encoding: chunked\r\n",
+    ]:
+        h, b = raw_req(b"POST /screen HTTP/1.1\r\nHost: localhost\r\n" + bad + b"\r\n")
+        assert "400" in h and "Connection: close" in h, (bad, h, b)
+
+    # Oversized Content-Length -> 413 + Connection: close without reading body.
+    h, b = raw_req(b"POST /screen HTTP/1.1\r\nHost: localhost\r\nContent-Length: 257\r\n\r\n")
+    assert "413" in h and "Connection: close" in h, (h, b)
+
+    # Missing Content-Length -> length 0 -> 403 wrong password.
+    h, b = raw_req(b"POST /screen HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert "403" in h, (h, b)
+
+    # Valid POST succeeds and invokes systemctl --user start.
+    payload = b"on\nsecret12"
+    h, b = raw_req(
+        f"POST /screen HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+        + payload
+    )
+    assert "200" in h and "active" in b, (h, b)
+    assert ["systemctl", "--user", "start", "gliff-tablet-vnc.service"] in calls, calls
+finally:
+    srv.shutdown()
+"#;
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-c", driver, script.to_str().unwrap()])
+            .env("GLIFF_CONFIG_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tablet-web.py test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

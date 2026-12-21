@@ -10,6 +10,8 @@ Given a size as its argument it instead puts in place a gliff-server of that
 size the client has just uploaded, for a machine whose server is too old.
 """
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +19,7 @@ import pathlib
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -27,6 +30,7 @@ PACMAN_CONF = pathlib.Path("/etc/pacman.conf")
 KEYRING = pathlib.Path("/etc/pacman.d/gnupg")
 HOME = pathlib.Path.home()
 MANIFEST = HOME / ".local/share/gliff/user-install.json"
+LOCK = HOME / ".local/share/gliff/user-install.lock"
 # Package path -> where it goes, relative to the home directory, in the order
 # they are written. gliff-server goes last: the client offers to install only
 # while it is missing, so an install that stops part way is offered again.
@@ -39,7 +43,26 @@ FILES = {
 BINARIES = ["usr/bin/gliff", "usr/bin/gliff-server"]
 SERVER = FILES["usr/bin/gliff-server"]
 # Where the client uploads its own gliff-server for `adopt`.
-UPLOAD = HOME / ".local/bin/.gliff-server.upload"
+UPLOAD_DIR = HOME / ".local/bin"
+DEFAULT_UPLOAD = ".gliff-server.upload"
+
+
+@contextlib.contextmanager
+def install_lock():
+    """Serialize changes to ~/.local/bin/gliff-server and the manifest."""
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_upload(name):
+    if not re.fullmatch(r"\.gliff-server\.upload(?:\.[0-9A-Za-z._-]+)?", name):
+        raise Refused("upload", "Unexpected upload path")
+    return UPLOAD_DIR / name
 
 
 class Refused(Exception):
@@ -177,9 +200,39 @@ def write_manifest(manifest):
     write_atomic(MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 
 
+def mapping(manifest, key):
+    value = manifest.get(key)
+    return (
+        {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str) and v}
+        if isinstance(value, dict)
+        else {}
+    )
+
+
 def owned_hashes(manifest, dest):
     """The contents gliff may have left at `dest`, finished or not."""
-    return {h for h in (manifest.get("files", {}).get(dest), manifest.get("pending", {}).get(dest)) if h}
+    return {
+        h
+        for h in (mapping(manifest, "files").get(dest), mapping(manifest, "pending").get(dest))
+        if h
+    }
+
+
+def verify_owned_file(manifest, dest):
+    """Return the digest of an existing gliff-owned file at `dest`, None if
+    absent, or raise Refused('conflict', ...) if a foreign file is there."""
+    target = HOME / dest
+    if not os.path.lexists(target):
+        return None
+    meta = target.lstat()
+    current = (
+        digest(target)
+        if stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+        else None
+    )
+    if current is None or current not in owned_hashes(manifest, dest):
+        raise Refused("conflict", f"~/{dest} already exists and was not installed by gliff")
+    return current
 
 
 def unfinished(manifest):
@@ -204,17 +257,27 @@ def install(staged, version):
     gliff-server is written last, so until it is in place the client keeps
     offering that retry."""
     manifest = read_manifest()
+    files = mapping(manifest, "files")
+    pending = mapping(manifest, "pending")
     for dest in FILES.values():
-        target = HOME / dest
-        if not os.path.lexists(target):
-            continue
-        meta = target.lstat()
-        ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                and digest(target) in owned_hashes(manifest, dest))
-        if not ours:
-            raise Refused("conflict", f"~/{dest} already exists and was not installed by gliff")
-    manifest = {"version": version, "complete": False,
-                "files": dict(manifest.get("files", {})), "pending": {}}
+        current = verify_owned_file(manifest, dest)
+        if current is not None:
+            files[dest] = current
+        else:
+            pending.pop(dest, None)
+    for dest in list(pending):
+        if dest not in FILES.values():
+            target = HOME / dest
+            if os.path.lexists(target):
+                meta = target.lstat()
+                if (
+                    stat.S_ISREG(meta.st_mode)
+                    and meta.st_uid == os.getuid()
+                    and digest(target) == pending[dest]
+                ):
+                    files[dest] = pending[dest]
+            del pending[dest]
+    manifest = {"version": version, "complete": False, "files": files, "pending": pending}
     for source, dest in FILES.items():
         data = (staged / source).read_bytes()
         if source.endswith(".desktop"):
@@ -230,56 +293,75 @@ def install(staged, version):
         manifest["files"][dest] = manifest["pending"].pop(dest)
         write_manifest(manifest)
     manifest["complete"] = True
-    del manifest["pending"]
+    manifest.pop("pending", None)
     write_manifest(manifest)
 
 
-def check_upload(size):
-    """The version of the uploaded gliff-server, once it has proved it runs here."""
-    if UPLOAD.stat().st_size != size:
+def check_upload(upload, size):
+    """The version and verified bytes of the uploaded gliff-server."""
+    if upload.stat().st_size != size:
         raise Refused("upload", "The upload did not finish")
-    os.chmod(UPLOAD, 0o755)
+    data = upload.read_bytes()
+    if len(data) != size:
+        raise Refused("upload", "The upload did not finish")
+    os.chmod(upload, 0o755)
     try:
-        help_text = run([str(UPLOAD), "--help"])
-        version = run([str(UPLOAD), "--version"]).stdout.split()
+        help_text = run([str(upload), "--help"])
+        version = run([str(upload), "--version"]).stdout.split()
     except OSError as e:
         raise Refused("incompatible", f"This gliff-server does not run on that machine: {e.strerror}") from None
     if help_text.returncode or "--control" not in help_text.stdout:
         why = help_text.stderr.strip().splitlines()[-1:] or ["it failed to start"]
         raise Refused("incompatible", f"This gliff-server does not run on that machine: {why[0]}")
-    return version[-1] if version else "?"
+    return (version[-1] if version else "?"), data
 
 
-def adopt(size):
+def adopt(size, upload_name=DEFAULT_UPLOAD):
     """Replace ~/.local/bin/gliff-server with the one just uploaded.
 
     Like `install` it replaces only gliff's own file, and the upload has to
     run here first, so a failure leaves the working server in place."""
+    upload = resolve_upload(upload_name)
     try:
-        version = check_upload(size)
-        manifest = read_manifest()
-        target = HOME / SERVER
-        if os.path.lexists(target):
-            meta = target.lstat()
-            ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                    and digest(target) in owned_hashes(manifest, SERVER))
-            if not ours:
-                raise Refused("conflict", f"~/{SERVER} already exists and was not installed by gliff")
-        data = UPLOAD.read_bytes()
-        files = dict(manifest.get("files", {}))
-        pending = {SERVER: hashlib.sha256(data).hexdigest()}
-        write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
-        write_atomic(target, data, 0o755)
-        files[SERVER] = pending[SERVER]
-        write_manifest({"version": version, "complete": True, "files": files})
+        version, data = check_upload(upload, size)
+        with install_lock():
+            manifest = read_manifest()
+            files = mapping(manifest, "files")
+            pending = mapping(manifest, "pending")
+            current = verify_owned_file(manifest, SERVER)
+            if current is not None:
+                files[SERVER] = current
+            else:
+                pending.pop(SERVER, None)
+            target = HOME / SERVER
+            pending[SERVER] = hashlib.sha256(data).hexdigest()
+            write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
+            write_atomic(target, data, 0o755)
+            files[SERVER] = pending.pop(SERVER)
+            complete = not pending and (
+                manifest.get("complete", True)
+                or set(files) == {SERVER}
+                or all(d in files for d in FILES.values())
+            )
+            done = {"version": version, "complete": complete, "files": files}
+            if pending:
+                done["pending"] = pending
+            write_manifest(done)
     finally:
-        UPLOAD.unlink(missing_ok=True)
+        upload.unlink(missing_ok=True)
     reply(ok=True, status="installed", version=version, path=str(target), on_path=on_path(target))
+
+
+def _interrupted(_signum, _frame):
+    raise Refused("upload", "The upload was interrupted")
 
 
 def main():
     if len(sys.argv) > 1:
-        return adopt(int(sys.argv[1]))
+        signal.signal(signal.SIGHUP, _interrupted)
+        signal.signal(signal.SIGTERM, _interrupted)
+        upload_name = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_UPLOAD
+        return adopt(int(sys.argv[1]), upload_name)
     found = shutil.which("gliff-server")
     if found and not unfinished(read_manifest()):
         return reply(ok=True, status="present", path=found)
@@ -308,7 +390,8 @@ def main():
         missing = missing_libraries(staged / b for b in BINARIES)
         if missing:
             raise Refused("libraries", "Missing libraries on that machine: " + ", ".join(missing))
-        install(staged, version)
+        with install_lock():
+            install(staged, version)
     reply(ok=True, status="installed", version=version, path=str(HOME / SERVER), on_path=on_path(HOME / SERVER))
 
 

@@ -167,6 +167,12 @@ fn locks_of(keys: &xkb::State) -> (u32, Vec<String>) {
 }
 
 /// What a link reports to the controller.
+/// Why a link gave up for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GaveUp {
+    EndedByHost,
+}
+
 struct Up {
     side: Side,
     /// The other machine's screen in logical pixels, or `None` when the link
@@ -174,6 +180,26 @@ struct Up {
     extent: Option<(f64, f64)>,
     /// Why the link went down, when it failed.
     error: Option<String>,
+    /// Why the link stopped trying, when it gave up for good.
+    gave_up: Option<GaveUp>,
+}
+
+impl Up {
+    fn report(self, host: String) -> Report {
+        match (self.extent, self.gave_up) {
+            (Some(_), _) => Report::Connected { host },
+            (None, Some(GaveUp::EndedByHost)) => Report::EndedByHost {
+                host,
+                message: self
+                    .error
+                    .unwrap_or_else(|| "control was ended by the host".into()),
+            },
+            (None, None) => Report::Disconnected {
+                host,
+                error: self.error,
+            },
+        }
+    }
 }
 
 /// What a running control tells whoever started it.
@@ -183,6 +209,8 @@ pub enum Report {
     Connected { host: String },
     /// The machine cannot be reached now; gliff keeps trying.
     Disconnected { host: String, error: Option<String> },
+    /// The other machine ended the control itself: it is not asked again.
+    EndedByHost { host: String, message: String },
     /// The control ended, with why when it failed.
     Ended { error: Option<String> },
 }
@@ -261,6 +289,60 @@ struct Active {
     buttons: BTreeSet<u32>,
     /// The layout and locks last sent there.
     locks: Option<(u32, Vec<String>)>,
+    /// Keys the compositor listed as down when keyboard focus arrived, until
+    /// the following `Modifiers` event says which of them are truly depressed.
+    listed: Option<Vec<u32>>,
+    /// Keys held there on the word of `listed`, not of a key press seen here.
+    adopted: BTreeSet<u32>,
+}
+
+/// The modifiers `code` holds down while pressed, in the layout of `keys`;
+/// `0` for a key that is no plain modifier. Lock keys return `0` too: pressing
+/// them remotely would toggle the lock, which `KeyboardLocks` already carries.
+fn modifiers_of(keys: &xkb::State, code: u32) -> u32 {
+    let mut alone = xkb::State::new(&keys.get_keymap());
+    alone.update_mask(
+        0,
+        0,
+        0,
+        0,
+        0,
+        keys.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+    );
+    alone.update_key(
+        xkb::Keycode::new(code.saturating_add(8)),
+        xkb::KeyDirection::Down,
+    );
+    if alone.serialize_mods(xkb::STATE_MODS_LATCHED | xkb::STATE_MODS_LOCKED) != 0 {
+        return 0;
+    }
+    alone.serialize_mods(xkb::STATE_MODS_DEPRESSED)
+}
+
+fn holds(keys: &xkb::State, code: u32, depressed: u32) -> bool {
+    let mods = modifiers_of(keys, code);
+    mods != 0 && mods & depressed == mods
+}
+
+impl Active {
+    /// Reconcile keys listed on keyboard entry and previously adopted keys
+    /// against `depressed`, returning `(keys_to_release, keys_to_press)`.
+    fn sync_held(&mut self, keys: Option<&xkb::State>, depressed: u32) -> (Vec<u32>, Vec<u32>) {
+        let held = |c: u32| keys.is_some_and(|k| holds(k, c, depressed));
+        let lifted: Vec<u32> = self.adopted.iter().copied().filter(|&c| !held(c)).collect();
+        for c in &lifted {
+            self.adopted.remove(c);
+            self.keys.remove(c);
+        }
+        let mut pressed = Vec::new();
+        for c in self.listed.take().unwrap_or_default() {
+            if held(c) && self.keys.insert(c) {
+                self.adopted.insert(c);
+                pressed.push(c);
+            }
+        }
+        (lifted, pressed)
+    }
 }
 
 /// This machine's clipboard, shared with every machine it drives: what is
@@ -332,7 +414,27 @@ impl Shared {
         {
             if !mime_types.is_empty() || !files.is_empty() {
                 self.holder.set(Some(side));
-                *self.selection.borrow_mut() = None;
+                // What was copied locally is no longer the selection: withdraw
+                // it from every other machine so none keeps an unreadable offer.
+                let offered = self
+                    .selection
+                    .borrow_mut()
+                    .take()
+                    .is_some_and(|m| !m.is_empty());
+                if offered {
+                    let others: Vec<_> = self
+                        .bridges
+                        .borrow()
+                        .iter()
+                        .filter(|(s, _)| **s != side)
+                        .map(|(_, b)| b.clone())
+                        .collect();
+                    for bridge in others {
+                        bridge.on_compositor_event(ClipboardEvent::Selection {
+                            mime_types: Vec::new(),
+                        });
+                    }
+                }
             } else if self.holder.get() != Some(side) {
                 // That machine's clipboard emptied; ours is not its copy.
                 return;
@@ -522,31 +624,29 @@ impl Controller {
         let Some(link) = self.links.get_mut(&up.side) else {
             return;
         };
-        link.extent = up.extent;
+        let side = up.side;
+        let extent = up.extent;
+        let armed = extent.is_some();
+        link.extent = extent;
         let host = link.host.clone();
-        match up.extent {
-            Some((w, h)) => {
+        let report = up.report(host.clone());
+        match (&report, extent) {
+            (Report::Connected { .. }, Some((w, h))) => {
                 tracing::info!(
                     %host,
                     width = w,
                     height = h,
                     "move the pointer past the {} edge to control it",
-                    up.side.name()
+                    side.name()
                 );
-                (self.report)(Report::Connected { host });
             }
-            None => {
-                tracing::info!(%host, "not connected");
-                (self.report)(Report::Disconnected {
-                    host,
-                    error: up.error,
-                });
+            (Report::EndedByHost { message, .. }, _) => {
+                tracing::info!(%host, %message, "control ended by host");
             }
+            _ => tracing::info!(%host, "not connected"),
         }
-        let _ = self.edges.send(EdgeCmd::Arm {
-            side: up.side,
-            armed: up.extent.is_some(),
-        });
+        (self.report)(report);
+        let _ = self.edges.send(EdgeCmd::Arm { side, armed });
     }
 
     fn on_edge(&mut self, event: EdgeEvent) {
@@ -574,6 +674,8 @@ impl Controller {
                 let Some(a) = self.active.as_mut() else {
                     return;
                 };
+                a.listed = None;
+                a.adopted.remove(&code);
                 if pressed {
                     a.keys.insert(code);
                 } else if !a.keys.remove(&code) {
@@ -590,6 +692,11 @@ impl Controller {
                     },
                 );
             }
+            EdgeEvent::HeldKeys(keys) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.listed = Some(keys);
+                }
+            }
             EdgeEvent::Modifiers {
                 depressed,
                 latched,
@@ -598,6 +705,30 @@ impl Controller {
             } => {
                 if let Some(keys) = self.keys.as_mut() {
                     keys.update_mask(depressed, latched, locked, 0, 0, group);
+                }
+                let synced = self
+                    .active
+                    .as_mut()
+                    .map(|a| (a.side, a.sync_held(self.keys.as_ref(), depressed)));
+                if let Some((side, (lifted, pressed))) = synced {
+                    for code in lifted {
+                        self.send(
+                            side,
+                            ClientMsg::Key {
+                                keycode: code,
+                                pressed: false,
+                            },
+                        );
+                    }
+                    for code in pressed {
+                        self.send(
+                            side,
+                            ClientMsg::Key {
+                                keycode: code,
+                                pressed: true,
+                            },
+                        );
+                    }
                 }
                 self.send_locks();
             }
@@ -663,6 +794,8 @@ impl Controller {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             locks: None,
+            listed: None,
+            adopted: BTreeSet::new(),
         });
         self.send(side, ClientMsg::PointerMotion { x, y });
         self.send_locks();
@@ -788,6 +921,27 @@ fn crossed_back(side: Side, pos: (f64, f64), (w, h): (f64, f64)) -> Option<f64> 
     crossed.then(|| along_edge(side, pos, (w, h)))
 }
 
+/// How a control session ended.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEnd {
+    /// Local control was stopped (`out` closed).
+    Stopped,
+    /// The remote host intentionally stopped its control server; do not reconnect.
+    EndedByHost(String),
+    /// The connection closed cleanly without an error notice.
+    Closed,
+}
+
+/// Map a session outcome to `(error, gave_up)`, or `None` when stopped locally.
+fn outcome(ended: anyhow::Result<SessionEnd>) -> Option<(Option<String>, Option<GaveUp>)> {
+    match ended {
+        Ok(SessionEnd::Stopped) => None,
+        Ok(SessionEnd::EndedByHost(message)) => Some((Some(message), Some(GaveUp::EndedByHost))),
+        Ok(SessionEnd::Closed) => Some((None, None)),
+        Err(e) => Some((Some(format!("{e:#}")), None)),
+    }
+}
+
 /// Keep a connection to one machine, reconnecting with backoff.
 async fn link(
     side: Side,
@@ -800,23 +954,34 @@ async fn link(
     let mut delay = RETRY_FIRST;
     loop {
         let started = Instant::now();
-        let error = match session(side, &target, &mut keymap, &up, &mut out, &shared).await {
-            Ok(()) => {
-                tracing::info!(host = %target.host, "connection closed");
-                None
-            }
-            Err(e) => {
-                let error = format!("{e:#}");
-                tracing::warn!(host = %target.host, %error, "connection failed");
-                Some(error)
-            }
-        };
+        let ended = session(side, &target, &mut keymap, &up, &mut out, &shared).await;
         shared.disconnected(side);
+        if out.is_closed() {
+            return;
+        }
+        let Some((error, gave_up)) = outcome(ended) else {
+            return;
+        };
+        match (&error, gave_up) {
+            (Some(message), Some(GaveUp::EndedByHost)) => {
+                tracing::info!(host = %target.host, %message, "control ended by host");
+            }
+            (Some(error), _) => {
+                tracing::warn!(host = %target.host, %error, "connection failed");
+            }
+            (None, _) => {
+                tracing::info!(host = %target.host, "connection closed");
+            }
+        }
         let _ = up.send(Up {
             side,
             extent: None,
             error,
+            gave_up,
         });
+        if gave_up.is_some() {
+            return;
+        }
         while out.try_recv().is_ok() {}
         if started.elapsed() > STABLE {
             delay = RETRY_FIRST;
@@ -826,6 +991,70 @@ async fn link(
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+enum Incoming {
+    Ping(u64),
+    EndedByHost(String),
+    Clipboard(ClipboardMsg, Bytes),
+    Other,
+}
+
+fn spawn_reader<R>(
+    mut reader: Framed<R>,
+) -> (
+    tokio::sync::mpsc::Receiver<anyhow::Result<Option<Incoming>>>,
+    AbortOnDrop,
+)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        loop {
+            let item = match reader.read_msg::<ServerMsg>().await {
+                Ok(ServerMsg::Ping { t }) => Ok(Some(Incoming::Ping(t))),
+                Ok(ServerMsg::Error { code, message, .. })
+                    if code == gliff_proto::ERROR_ENDED_BY_HOST =>
+                {
+                    Ok(Some(Incoming::EndedByHost(message)))
+                }
+                Ok(msg) => match msg.into_clipboard() {
+                    Ok(clip) => {
+                        let payload = match &clip {
+                            ClipboardMsg::Data { data_len, .. } => {
+                                if *data_len as usize > CHUNK {
+                                    Err(anyhow::anyhow!(
+                                        "clipboard chunk of {data_len} bytes exceeds the limit"
+                                    ))
+                                } else {
+                                    reader.read_payload(*data_len).await.map_err(Into::into)
+                                }
+                            }
+                            _ => Ok(Bytes::new()),
+                        };
+                        payload.map(|p| Some(Incoming::Clipboard(clip, p)))
+                    }
+                    Err(_) => Ok(Some(Incoming::Other)),
+                },
+                Err(gliff_transport::Error::Closed) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+            let done = matches!(item, Ok(None) | Ok(Some(Incoming::EndedByHost(_))) | Err(_));
+            if tx.send(item).await.is_err() || done {
+                return;
+            }
+        }
+    });
+    (rx, AbortOnDrop(handle))
+}
+
 async fn session(
     side: Side,
     target: &SshTarget,
@@ -833,12 +1062,34 @@ async fn session(
     up: &UnboundedSender<Up>,
     out: &mut UnboundedReceiver<ClientMsg>,
     shared: &Shared,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SessionEnd> {
     let SshStream {
         child: _child,
         stdin,
         stdout,
     } = spawn_ssh(target).context("start ssh")?;
+    session_io(
+        side, stdout, stdin, keymap, up, out, shared, KEEPALIVE, SILENCE,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_io<R, W>(
+    side: Side,
+    stdout: R,
+    stdin: W,
+    keymap: &mut watch::Receiver<String>,
+    up: &UnboundedSender<Up>,
+    out: &mut UnboundedReceiver<ClientMsg>,
+    shared: &Shared,
+    keepalive_every: Duration,
+    silence_limit: Duration,
+) -> anyhow::Result<SessionEnd>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut reader = Framed::new(stdout);
     let mut writer = Framed::new(stdin);
     let _ = tokio::time::timeout(KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
@@ -883,6 +1134,9 @@ async fn session(
                     features.iter().any(|f| f == FEATURE_KEYBOARD_LOCKS),
                 );
             }
+            ServerMsg::Error { code, message, .. } if code == gliff_proto::ERROR_ENDED_BY_HOST => {
+                return Ok(SessionEnd::EndedByHost(message));
+            }
             ServerMsg::Error { message, .. } => anyhow::bail!("{message}"),
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
             _ => {}
@@ -892,6 +1146,7 @@ async fn session(
         side,
         extent: Some(extent),
         error: None,
+        gave_up: None,
     });
     let (clip_out_tx, mut clip_out) = outbound_channel();
     shared.connected(
@@ -902,13 +1157,16 @@ async fn session(
             shared.compositor.clone(),
         )),
     );
+    // Read complete messages (including clipboard payloads) on a separate task
+    // so a stalled clipboard chunk never blocks outgoing input or `SILENCE`.
+    let (mut incoming, _reader_guard) = spawn_reader(reader);
     let mut keymap_alive = true;
     // The last layout and locks written. Keymaps and locks reach this loop by
     // separate ways, so the locks are written again after each keymap: a
     // layout the old keymap lacked would otherwise have been dropped.
     let mut locks: Option<ClientMsg> = None;
     let mut heard = Instant::now();
-    let mut keepalive = tokio::time::interval(KEEPALIVE);
+    let mut keepalive = tokio::time::interval(keepalive_every);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -919,7 +1177,7 @@ async fn session(
                     locks = Some(msg);
                 }
                 Some(msg) => write(&mut writer, &msg).await?,
-                None => return Ok(()),
+                None => return Ok(SessionEnd::Stopped),
             },
             Some((msg, payload)) = clip_out.recv() => {
                 write_with(&mut writer, &ClientMsg::from(msg), &payload).await?;
@@ -936,32 +1194,26 @@ async fn session(
                 }
                 Err(_) => keymap_alive = false,
             },
-            read = reader.read_msg::<ServerMsg>() => {
+            read = incoming.recv() => {
                 heard = Instant::now();
                 match read {
-                    Ok(ServerMsg::Ping { t }) => write(&mut writer, &ClientMsg::Pong { t }).await?,
-                    Ok(msg) => {
-                        if let Ok(clip) = msg.into_clipboard() {
-                            let payload = match &clip {
-                                ClipboardMsg::Data { data_len, .. } => {
-                                    anyhow::ensure!(
-                                        *data_len as usize <= CHUNK,
-                                        "clipboard chunk of {data_len} bytes exceeds the limit"
-                                    );
-                                    reader.read_payload(*data_len).await?
-                                }
-                                _ => Bytes::new(),
-                            };
-                            shared.on_peer(side, clip, payload);
-                        }
+                    Some(Ok(Some(Incoming::Ping(t)))) => {
+                        write(&mut writer, &ClientMsg::Pong { t }).await?;
                     }
-                    Err(gliff_transport::Error::Closed) => return Ok(()),
-                    Err(e) => return Err(e.into()),
+                    Some(Ok(Some(Incoming::EndedByHost(message)))) => {
+                        return Ok(SessionEnd::EndedByHost(message));
+                    }
+                    Some(Ok(Some(Incoming::Clipboard(clip, payload)))) => {
+                        shared.on_peer(side, clip, payload);
+                    }
+                    Some(Ok(Some(Incoming::Other))) => {}
+                    Some(Ok(None)) | None => return Ok(SessionEnd::Closed),
+                    Some(Err(e)) => return Err(e),
                 }
             }
             _ = keepalive.tick() => {
                 anyhow::ensure!(
-                    heard.elapsed() < SILENCE,
+                    heard.elapsed() < silence_limit,
                     "the other machine stopped answering"
                 );
                 let t = std::time::SystemTime::now()
@@ -1179,5 +1431,204 @@ mod tests {
         assert_eq!(crossed_back(Side::Right, (5.0, 10.0), extent), None);
         assert_eq!(crossed_back(Side::Above, (0.0, 1080.0), extent), Some(0.0));
         assert_eq!(crossed_back(Side::Below, (959.5, -1.0), extent), Some(0.5));
+    }
+
+    #[tokio::test]
+    async fn ended_by_host_stops_control_session_permanently() {
+        let (c2s_w, c2s_r) = tokio::io::duplex(4096);
+        let (s2c_w, s2c_r) = tokio::io::duplex(4096);
+        let (mut km_tx, mut km_rx) = watch::channel(String::from("xkb"));
+        let _keep_km = &mut km_tx;
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared::default();
+
+        let server = tokio::spawn(async move {
+            let mut r = Framed::new(c2s_r);
+            let mut w = Framed::new(s2c_w);
+            let _hello: ClientMsg = r.read_msg().await.unwrap();
+            w.write_msg(&ServerMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                session: gliff_proto::SessionInfo {
+                    headless: false,
+                    output: "eDP-1".into(),
+                },
+                outputs: vec![gliff_proto::OutputInfo {
+                    name: "eDP-1".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                }],
+                features: Vec::new(),
+            })
+            .await
+            .unwrap();
+            w.write_msg(&ServerMsg::Error {
+                code: gliff_proto::ERROR_ENDED_BY_HOST,
+                message: "host stopped".into(),
+                version: None,
+            })
+            .await
+            .unwrap();
+        });
+
+        let ended = session_io(
+            Side::Right,
+            s2c_r,
+            c2s_w,
+            &mut km_rx,
+            &up_tx,
+            &mut out_rx,
+            &shared,
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(ended, SessionEnd::EndedByHost("host stopped".into()));
+        assert!(up_rx.recv().await.unwrap().extent.is_some());
+    }
+
+    #[test]
+    fn holds_filters_stale_non_modifier_and_lock_keys() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let state = |layout: &str, options: Option<String>| {
+            let keymap = xkb::Keymap::new_from_names(
+                &ctx,
+                "",
+                "",
+                layout,
+                "",
+                options,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap();
+            let state = xkb::State::new(&keymap);
+            (keymap, state)
+        };
+        let (km, us) = state("us", None);
+        let shift = 1u32 << km.mod_get_index(xkb::MOD_NAME_SHIFT);
+        let lock = 1u32 << km.mod_get_index(xkb::MOD_NAME_CAPS);
+        let mod4 = 1u32 << km.mod_get_index(xkb::MOD_NAME_LOGO);
+        const LEFT_SHIFT: u32 = 42;
+        const RIGHT_META: u32 = 126;
+        const LEFT_META: u32 = 125;
+        const KEY_A: u32 = 30;
+        const CAPS: u32 = 58;
+
+        assert!(holds(&us, LEFT_SHIFT, shift));
+        assert!(!holds(&us, RIGHT_META, shift), "stale RightMeta rejected");
+        assert!(!holds(&us, RIGHT_META, 0));
+        assert!(holds(&us, RIGHT_META, mod4));
+        assert!(!holds(&us, KEY_A, shift), "plain letter rejected");
+        assert!(!holds(&us, CAPS, lock), "lock key rejected");
+        assert!(!holds(&us, 9999, !0));
+
+        let (km_nc, nc) = state("us", Some("ctrl:nocaps".into()));
+        let ctrl = 1u32 << km_nc.mod_get_index(xkb::MOD_NAME_CTRL);
+        assert!(holds(&nc, CAPS, ctrl));
+
+        let mut a = Active {
+            side: Side::Right,
+            x: 0.0,
+            y: 0.0,
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+            locks: None,
+            listed: Some(vec![LEFT_SHIFT, RIGHT_META, KEY_A]),
+            adopted: BTreeSet::new(),
+        };
+        assert_eq!(a.sync_held(Some(&us), shift), (vec![], vec![LEFT_SHIFT]));
+        assert_eq!(a.sync_held(Some(&us), 0), (vec![LEFT_SHIFT], vec![]));
+
+        a.listed = Some(vec![LEFT_META, RIGHT_META]);
+        assert_eq!(
+            a.sync_held(Some(&us), mod4),
+            (vec![], vec![LEFT_META, RIGHT_META])
+        );
+        a.adopted.remove(&LEFT_META);
+        a.keys.remove(&LEFT_META);
+        assert_eq!(a.sync_held(Some(&us), 0), (vec![RIGHT_META], vec![]));
+    }
+
+    #[test]
+    fn up_report_and_outcome_report_ended_by_host() {
+        assert_eq!(outcome(Ok(SessionEnd::Stopped)), None);
+        assert_eq!(
+            outcome(Ok(SessionEnd::EndedByHost("done".into()))),
+            Some((Some("done".into()), Some(GaveUp::EndedByHost)))
+        );
+        assert_eq!(outcome(Ok(SessionEnd::Closed)), Some((None, None)));
+        assert_eq!(
+            Up {
+                side: Side::Left,
+                extent: None,
+                error: Some("stopped by host".into()),
+                gave_up: Some(GaveUp::EndedByHost),
+            }
+            .report("mac".into()),
+            Report::EndedByHost {
+                host: "mac".into(),
+                message: "stopped by host".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn remote_copy_withdraws_old_local_offer_from_other_bridges() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let shared = Shared::default();
+            let (left_tx, mut left_rx) = outbound_channel();
+            let (right_tx, mut right_rx) = outbound_channel();
+            shared.connected(
+                Side::Left,
+                Rc::new(Bridge::new(
+                    Transfers::new(left_tx, clipboard::Side::Client),
+                    Jobs::new(|_, _| {}),
+                    None,
+                )),
+            );
+            shared.connected(
+                Side::Right,
+                Rc::new(Bridge::new(
+                    Transfers::new(right_tx, clipboard::Side::Client),
+                    Jobs::new(|_, _| {}),
+                    None,
+                )),
+            );
+
+            shared.on_compositor(ClipboardEvent::Selection {
+                mime_types: vec!["text/plain".into()],
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(1), left_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(1), right_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            shared.on_peer(Side::Left, offer(&["text/plain"]), Bytes::new());
+            let (r_withdraw, _) = tokio::time::timeout(Duration::from_secs(1), right_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(r_withdraw, ClipboardMsg::Offer { ref mime_types, ref files, .. } if mime_types.is_empty() && files.is_empty()),
+                "expected empty withdrawal on Right, got {r_withdraw:?}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), left_rx.recv())
+                    .await
+                    .is_err()
+            );
+        });
     }
 }

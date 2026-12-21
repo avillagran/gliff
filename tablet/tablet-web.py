@@ -8,12 +8,14 @@ starting or stopping the gliff-tablet-vnc user unit.
 
 import hmac
 import os
+import re
 import subprocess
 import time
 
 from websockify.websocketproxy import ProxyRequestHandler, WebSocketProxy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MAX_POST_BYTES = 256
 # gliff's config directory, as the installer found it.
 CONFIG_DIR = os.environ.get("GLIFF_CONFIG_DIR") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "gliff"
@@ -27,8 +29,34 @@ LATEST = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "gliff-tablet-l
 
 
 def password():
-    with open(PASSWORD_FILE, encoding="utf-8") as f:
-        return f.readline().rstrip("\n")[:8]
+    try:
+        with open(PASSWORD_FILE, encoding="utf-8") as f:
+            pw = f.readline().rstrip("\n")[:8]
+    except OSError:
+        return None
+    return pw or None
+
+
+def parse_content_length(headers, limit=MAX_POST_BYTES):
+    """Validate Content-Length -> (length, None) or (None, (status, reason))."""
+    if "Transfer-Encoding" in headers:
+        return None, (400, "transfer-encoding not supported")
+    values = (
+        headers.get_all("Content-Length")
+        if hasattr(headers, "get_all")
+        else ([headers["Content-Length"]] if "Content-Length" in headers else [])
+    )
+    if not values:
+        return 0, None
+    if len(values) != 1:
+        return None, (400, "invalid content length")
+    raw = values[0].strip()
+    if not re.fullmatch(r"[0-9]+", raw):
+        return None, (400, "invalid content length")
+    length = int(raw)
+    if length > limit:
+        return None, (413, "request too large")
+    return length, None
 
 
 def page_settings():
@@ -165,6 +193,8 @@ class Handler(ProxyRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -187,12 +217,21 @@ class Handler(ProxyRequestHandler):
 
     def do_POST(self):
         if self.path.split("?")[0] != "/screen":
+            self.close_connection = True
             return self.send_error(404)
-        length = min(int(self.headers.get("Content-Length") or 0), 256)
-        lines = self.rfile.read(length).decode("utf-8", "replace").split("\n")
+        length, err = parse_content_length(self.headers)
+        if err is not None:
+            self.close_connection = True
+            return self.reply(*err)
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            return self.reply(400, "incomplete request")
+        lines = data.decode("utf-8", "replace").split("\n")
         action = lines[0].strip()
         given = lines[1][:8] if len(lines) > 1 else ""
-        if not hmac.compare_digest(given.encode(), password().encode()):
+        expected = password()
+        if expected is None or not hmac.compare_digest(given.encode(), expected.encode()):
             time.sleep(2)
             return self.reply(403, "wrong password")
         if action not in ("on", "off"):
