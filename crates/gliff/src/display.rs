@@ -10,16 +10,24 @@
 //! to this stream. Hyprland makes its window fullscreen, and the screen
 //! follows the window's size.
 //!
-//! Stopping kills only ssh. The other window then sees its stream end and
-//! closes, and the server sees stdin end and removes its output, so no
-//! signal can skip that cleanup, not even this process exiting or crashing
-//! (`ssh` dies with this process via `PR_SET_PDEATHSIG`).
+//! Before spawning `gliff-server` and `ssh`, `Display::start` probes
+//! `ssh -G` asynchronously so a slow `Match exec` in the user's SSH config
+//! cannot freeze the GTK thread. The session children themselves are still
+//! spawned on the GTK main thread so Linux's per-thread `PR_SET_PDEATHSIG`
+//! stays tied to the UI thread's lifetime.
+//!
+//! Stopping kills only ssh (or the in-flight probe's process group). The
+//! other window then sees its stream end and closes, and the server sees
+//! stdin end and removes its output, so no signal can skip that cleanup,
+//! not even this process exiting or crashing (`ssh` dies with this process
+//! via `PR_SET_PDEATHSIG`).
 
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,127 +41,469 @@ pub struct Target {
     pub remote_bin: String,
 }
 
-/// A running screen on another machine. Dropping it stops the screen.
-pub struct Display {
+type ProbeFinish = Box<dyn FnOnce(Option<Vec<u8>>)>;
+
+/// Coordinates the `ssh -G` probe's exit (`child_watch`) with its stdout
+/// reader thread so the session launches once both finish (or cancels
+/// immediately on `Stop`).
+struct ProbeWait {
+    exited: bool,
+    stdout: Option<Vec<u8>>,
+    finish: Option<ProbeFinish>,
+}
+
+struct SpawnedSession {
     ssh: Child,
     server: Child,
-    /// glib has reaped ssh, so its pid may already belong to another
-    /// process and must not be signalled.
-    ssh_reaped: bool,
+}
+
+enum State {
+    /// Probing `ssh -G` asynchronously before spawning `gliff-server` and
+    /// `ssh`. `probe_pgid` is the probe's own process group so stopping kills
+    /// any slow `Match exec` subprocess too.
+    Probing {
+        probe: Child,
+        probe_pgid: Option<rustix::process::Pid>,
+        /// Set synchronously by the child-watch callback the moment glib
+        /// reaps `probe`, so `stop()` never signals a reaped pid/pgid.
+        probe_reaped: Arc<AtomicBool>,
+        /// Set once the probe exit handler has run on the main context.
+        probe_handled: bool,
+        stopped: bool,
+        wait: Rc<RefCell<ProbeWait>>,
+        main_ctx: glib::MainContext,
+    },
+    /// Probe binary could not spawn (e.g. `ssh` missing); launch is queued
+    /// on the main context so `ended` never fires synchronously inside
+    /// `Display::start`.
+    PendingLaunch { stopped: bool },
+    /// Local `gliff-server` and remote `ssh` session are live.
+    Running {
+        ssh: Child,
+        server: Option<Child>,
+        /// Set synchronously by the child-watch callback the moment glib
+        /// reaps `ssh`, so its pid may already belong to another process and
+        /// must not be signalled.
+        ssh_reaped: Arc<AtomicBool>,
+    },
+}
+
+/// A starting or running screen on another machine. Dropping it stops the
+/// screen.
+pub struct Display {
+    state: State,
 }
 
 impl Display {
     /// Start the local server and the window on `target`. `ended` runs once,
-    /// on the main loop, with why the screen stopped: `None` when the other
+    /// on the main loop (unless the returned `Display` is dropped before the
+    /// session starts), with why the screen stopped: `None` when the other
     /// window was closed or [`stop`](Self::stop) was called.
     pub fn start(
         target: &Target,
         side: &str,
         align: &str,
         ended: impl FnOnce(Option<String>) + 'static,
-    ) -> std::io::Result<Rc<RefCell<Option<Display>>>> {
-        let mut server = Command::new(local_server())
-            .args([
-                "--stdio",
-                "--headless",
-                "--position",
-                side,
-                "--align",
-                align,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let to_server = server.stdin.take().expect("piped stdin");
-        let from_server = server.stdout.take().expect("piped stdout");
-        let accept_new = gliff_transport::host_key_checking_is_default(&target.host, &[]);
-        let mut ssh_cmd = ssh_command(target, accept_new);
-        ssh_cmd
-            .stdin(Stdio::from(from_server))
-            .stdout(Stdio::from(to_server))
-            .stderr(Stdio::piped());
-        kill_with_parent(&mut ssh_cmd);
-        let ssh = ssh_cmd.spawn();
-        let mut ssh = match ssh {
-            Ok(ssh) => ssh,
-            Err(e) => {
-                // Its stdin is already closed, so it ends and removes its
-                // output by itself; reap it.
-                std::thread::spawn(move || server.wait());
-                return Err(e);
-            }
+    ) -> Rc<RefCell<Option<Display>>> {
+        let probe_cmd = gliff_transport::host_key_probe_command(&target.host, &[]);
+        let target = Target {
+            host: target.host.clone(),
+            remote_bin: target.remote_bin.clone(),
         };
-        // The last lines ssh and the other gliff wrote, to explain a failure.
-        let said = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
-        if let Some(stderr) = ssh.stderr.take() {
-            let said = said.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    eprintln!("{line}");
-                    if !line.trim().is_empty() {
-                        let mut said = said.lock().unwrap();
-                        if said.len() == STDERR_LINES {
-                            said.remove(0);
-                        }
-                        said.push(line);
-                    }
-                }
-                let _ = stderr_done_tx.send(());
-            });
-        } else {
-            let _ = stderr_done_tx.send(());
-        }
-        let pid = glib::Pid(ssh.id() as i32);
-        let display = Rc::new(RefCell::new(Some(Display {
-            ssh,
-            server,
-            ssh_reaped: false,
-        })));
-        let watched = Rc::downgrade(&display);
         let host = target.host.clone();
-        let mut ended = Some(ended);
-        let mut stderr_done_rx = Some(stderr_done_rx);
-        glib::child_watch_add_local(pid, move |_, status| {
-            // glib reaped ssh; let the server finish its own cleanup.
-            if let Some(mut d) = watched.upgrade().and_then(|d| d.borrow_mut().take()) {
-                d.ssh_reaped = true;
-                d.finish_server();
-            }
-            if let (Some(ended), Some(done_rx)) = (ended.take(), stderr_done_rx.take()) {
-                finish_after_stderr(host.clone(), status, said.clone(), done_rx, ended);
-            }
-        });
-        Ok(display)
+        let side = side.to_owned();
+        let align = align.to_owned();
+        Self::start_with(
+            probe_cmd,
+            move |accept_new| spawn_session(&target, &side, &align, accept_new),
+            host,
+            ended,
+        )
     }
 
-    /// Stop the screen: the child watch reports it as ended by the user.
-    pub fn stop(&mut self) {
-        if !self.ssh_reaped {
-            let _ = self.ssh.kill();
-        }
-    }
+    fn start_with(
+        mut probe_cmd: Command,
+        spawn_fn: impl FnOnce(bool) -> Result<SpawnedSession, String> + 'static,
+        host: String,
+        ended: impl FnOnce(Option<String>) + 'static,
+    ) -> Rc<RefCell<Option<Display>>> {
+        let main_ctx = glib::MainContext::ref_thread_default();
+        probe_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        isolate_and_kill_with_parent(&mut probe_cmd);
 
-    /// The server ends when its stdin does; give it time to remove its
-    /// output, then make sure it is gone.
-    fn finish_server(mut self) {
-        std::thread::spawn(move || {
-            for _ in 0..50 {
-                if !matches!(self.server.try_wait(), Ok(None)) {
+        let display: Rc<RefCell<Option<Display>>> = Rc::new(RefCell::new(None));
+        let watched = Rc::downgrade(&display);
+        let main_ctx_finish = main_ctx.clone();
+        let finish = move |stdout_opt: Option<Vec<u8>>| {
+            let Some(display) = watched.upgrade() else {
+                return;
+            };
+            let stopped = match display.borrow().as_ref().map(|d| &d.state) {
+                Some(State::Probing { stopped, .. } | State::PendingLaunch { stopped }) => *stopped,
+                _ => return,
+            };
+            if stopped {
+                display.borrow_mut().take();
+                ended(None);
+                return;
+            }
+            let accept_new = stdout_opt
+                .as_deref()
+                .is_some_and(gliff_transport::host_key_checking_is_default_output);
+            let mut session = match spawn_fn(accept_new) {
+                Ok(session) => session,
+                Err(reason) => {
+                    display.borrow_mut().take();
+                    ended(Some(reason));
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+            };
+            // The last lines ssh and the other gliff wrote, to explain a failure.
+            let said = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
+            if let Some(stderr) = session.ssh.stderr.take() {
+                let said = said.clone();
+                std::thread::spawn(move || {
+                    read_stderr_lines(stderr, &said);
+                    let _ = stderr_done_tx.send(());
+                });
+            } else {
+                let _ = stderr_done_tx.send(());
             }
-            let _ = self.server.kill();
-            let _ = self.server.wait();
+            let pid = glib::Pid(session.ssh.id() as i32);
+            let ssh_reaped = Arc::new(AtomicBool::new(false));
+            if let Some(d) = display.borrow_mut().as_mut() {
+                d.state = State::Running {
+                    ssh: session.ssh,
+                    server: Some(session.server),
+                    ssh_reaped: ssh_reaped.clone(),
+                };
+            }
+            let watched_ssh = Rc::downgrade(&display);
+            attach_child_watch(&main_ctx_finish, pid, ssh_reaped, move |_, status| {
+                // glib reaped ssh; let the server finish its own cleanup.
+                if let Some(mut d) = watched_ssh.upgrade().and_then(|d| d.borrow_mut().take()) {
+                    if let Some(server) = d.take_server() {
+                        finish_server_child(server);
+                    }
+                }
+                finish_after_stderr(host, status, said, stderr_done_rx, ended);
+            });
+        };
+
+        let mut probe = match probe_cmd.spawn() {
+            Ok(probe) => probe,
+            Err(_) => {
+                *display.borrow_mut() = Some(Display {
+                    state: State::PendingLaunch { stopped: false },
+                });
+                main_ctx.spawn_local(async move {
+                    finish(None);
+                });
+                return display;
+            }
+        };
+
+        let probe_pid = glib::Pid(probe.id() as i32);
+        let probe_pgid = rustix::process::Pid::from_raw(probe.id() as i32);
+        let probe_reaped = Arc::new(AtomicBool::new(false));
+        let mut probe_stdout = probe.stdout.take().expect("piped stdout");
+        let wait = Rc::new(RefCell::new(ProbeWait {
+            exited: false,
+            stdout: None,
+            finish: Some(Box::new(finish)),
+        }));
+
+        *display.borrow_mut() = Some(Display {
+            state: State::Probing {
+                probe,
+                probe_pgid,
+                probe_reaped: probe_reaped.clone(),
+                probe_handled: false,
+                stopped: false,
+                wait: wait.clone(),
+                main_ctx: main_ctx.clone(),
+            },
         });
+
+        let (stdout_tx, stdout_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = probe_stdout.read_to_end(&mut buf);
+            let _ = stdout_tx.send(buf);
+        });
+
+        let wait_io = wait.clone();
+        main_ctx.spawn_local(async move {
+            let bytes = stdout_rx.await.unwrap_or_default();
+            let ready = {
+                let mut w = wait_io.borrow_mut();
+                w.stdout = Some(bytes);
+                if w.exited {
+                    w.finish.take().map(|f| (f, w.stdout.take()))
+                } else {
+                    None
+                }
+            };
+            if let Some((f, bytes)) = ready {
+                f(bytes);
+            }
+        });
+
+        let watched_probe = Rc::downgrade(&display);
+        let main_ctx_watch = main_ctx.clone();
+        attach_child_watch(&main_ctx, probe_pid, probe_reaped, move |_, _| {
+            let stopped = match watched_probe.upgrade() {
+                Some(display) => {
+                    let mut guard = display.borrow_mut();
+                    match guard.as_mut().map(|d| &mut d.state) {
+                        Some(State::Probing {
+                            probe_handled,
+                            stopped,
+                            ..
+                        }) => {
+                            *probe_handled = true;
+                            Some(*stopped)
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            match stopped {
+                None => {
+                    wait.borrow_mut().finish.take();
+                }
+                Some(true) => {
+                    let finish = wait.borrow_mut().finish.take();
+                    if let Some(f) = finish {
+                        f(None);
+                    }
+                }
+                Some(false) => {
+                    let ready = {
+                        let mut w = wait.borrow_mut();
+                        w.exited = true;
+                        if w.stdout.is_some() {
+                            w.finish.take().map(|f| (f, w.stdout.take()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((f, bytes)) = ready {
+                        f(bytes);
+                    } else {
+                        // Cap stdout wait in case a stray descendant of the
+                        // probe kept stdout open after `ssh -G` exited.
+                        let wait_timeout = wait.clone();
+                        main_ctx_watch.spawn_local(async move {
+                            glib::timeout_future(STDERR_DRAIN_WAIT).await;
+                            let finish = wait_timeout.borrow_mut().finish.take();
+                            if let Some(f) = finish {
+                                f(None);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        display
+    }
+
+    /// Stop the screen: the child watch (or probe cancellation) reports it as
+    /// ended by the user without invoking `ended` synchronously.
+    pub fn stop(&mut self) {
+        match &mut self.state {
+            State::Probing {
+                probe,
+                probe_pgid,
+                probe_reaped,
+                probe_handled,
+                stopped,
+                wait,
+                main_ctx,
+            } => {
+                if !*stopped {
+                    *stopped = true;
+                    if !probe_reaped.load(Ordering::Acquire) {
+                        if let Some(pgid) = *probe_pgid {
+                            let _ = rustix::process::kill_process_group(
+                                pgid,
+                                rustix::process::Signal::KILL,
+                            );
+                        }
+                        let _ = probe.kill();
+                    }
+                    if *probe_handled {
+                        let wait = wait.clone();
+                        main_ctx.spawn_local(async move {
+                            let finish = wait.borrow_mut().finish.take();
+                            if let Some(f) = finish {
+                                f(None);
+                            }
+                        });
+                    }
+                }
+            }
+            State::PendingLaunch { stopped } => {
+                *stopped = true;
+            }
+            State::Running {
+                ssh, ssh_reaped, ..
+            } => {
+                if !ssh_reaped.load(Ordering::Acquire) {
+                    let _ = ssh.kill();
+                }
+            }
+        }
+    }
+
+    fn take_server(&mut self) -> Option<Child> {
+        if let State::Running { server, .. } = &mut self.state {
+            server.take()
+        } else {
+            None
+        }
     }
 }
 
 impl Drop for Display {
     fn drop(&mut self) {
         self.stop();
+        if let Some(server) = self.take_server() {
+            finish_server_child(server);
+        }
+    }
+}
+
+/// Spawn `gliff-server` and `ssh` on the calling (GTK main) thread so
+/// `PR_SET_PDEATHSIG` stays bound to the UI thread.
+fn spawn_session(
+    target: &Target,
+    side: &str,
+    align: &str,
+    accept_new: bool,
+) -> Result<SpawnedSession, String> {
+    let mut server = Command::new(local_server())
+        .args([
+            "--stdio",
+            "--headless",
+            "--position",
+            side,
+            "--align",
+            align,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "gliff-server is not installed on this computer".to_string()
+            } else {
+                format!("cannot start gliff-server: {e}")
+            }
+        })?;
+    let to_server = server.stdin.take().expect("piped stdin");
+    let from_server = server.stdout.take().expect("piped stdout");
+    let mut ssh_cmd = ssh_command(target, accept_new);
+    ssh_cmd
+        .stdin(Stdio::from(from_server))
+        .stdout(Stdio::from(to_server))
+        .stderr(Stdio::piped());
+    kill_with_parent(&mut ssh_cmd);
+    let ssh = match ssh_cmd.spawn() {
+        Ok(ssh) => ssh,
+        Err(e) => {
+            // Its stdin is already closed, so it ends and removes its output
+            // by itself; reap it with the same bounded wait.
+            finish_server_child(server);
+            return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                "ssh is not installed on this computer".to_string()
+            } else {
+                format!("cannot start ssh: {e}")
+            });
+        }
+    };
+    Ok(SpawnedSession { ssh, server })
+}
+
+/// Attach a `child_watch` source to `main_ctx` (not always the global default
+/// context, so tests with a private `MainContext` receive the callback too).
+/// `reaped` is set synchronously when glib reaps `pid` so callers never signal
+/// a reaped pid between child reap and the local continuation.
+fn attach_child_watch<F>(
+    main_ctx: &glib::MainContext,
+    pid: glib::Pid,
+    reaped: Arc<AtomicBool>,
+    func: F,
+) where
+    F: FnOnce(glib::Pid, i32) + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    let source = glib::source::child_watch_source_new(
+        pid,
+        None,
+        glib::Priority::DEFAULT,
+        move |pid, status| {
+            reaped.store(true, Ordering::Release);
+            if let Some(tx) = tx.take() {
+                let _ = tx.send((pid, status));
+            }
+        },
+    );
+    source.attach(Some(main_ctx));
+    main_ctx.spawn_local(async move {
+        if let Ok((pid, status)) = rx.await {
+            func(pid, status);
+        }
+    });
+}
+
+/// The server ends when its stdin does; give it time to remove its output,
+/// then make sure it is gone.
+fn finish_server_child(mut server: Child) {
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            if !matches!(server.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = server.kill();
+        let _ = server.wait();
+    });
+}
+
+/// Read stderr lines lossily so invalid UTF-8 bytes from ssh or a remote
+/// shell never stop capturing later diagnostic lines.
+fn read_stderr_lines(stderr: impl Read, said: &Arc<Mutex<Vec<String>>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\r', '\n']);
+                eprintln!("{line}");
+                if !line.trim().is_empty() {
+                    let mut said = said.lock().unwrap();
+                    if said.len() == STDERR_LINES {
+                        said.remove(0);
+                    }
+                    said.push(line.to_owned());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -172,13 +522,18 @@ impl Drop for Display {
 /// It must hold no `'` or `\`, which the remote login shell would not keep.
 const REMOTE_SCRIPT: &str = r#"if "$1" --help 2>/dev/null | grep -q -- --stdio; then exec "$1" --stdio --fullscreen; fi
 d=$(mktemp -d) || exit 1
-trap "rm -rf $d" EXIT
+h=
+cleanup() { [ -n "$h" ] && kill "$h" 2>/dev/null; rm -rf -- "$d"; }
+trap cleanup EXIT
+trap "exit 143" TERM
+trap "exit 129" HUP
+trap "exit 130" INT
 cat >"$d/ssh" <<"END" || exit 1
 #!/bin/sh
 for a in "$@"; do case "$a" in --) break;; -G) exit 0;; esac; done
 st() { read -r s </proc/$PPID/stat && set -- ${s##*) } && shift 19 && echo "$1"; } 2>/dev/null
 t=$(st)
-{ cat <&3; [ "$(st)" = "$t" ] && kill "$PPID"; } 4>&- 2>/dev/null &
+{ cat <&3; [ -n "$t" ] && [ "$(st)" = "$t" ] && kill "$PPID"; } 4>&- 2>/dev/null &
 exec cat 3<&- >&4 2>/dev/null
 END
 chmod +x "$d/ssh" || exit 1
@@ -196,24 +551,30 @@ if [ -z "$HYPRLAND_INSTANCE_SIGNATURE" ]; then
   done
 fi
 [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ] || { echo "No Hyprland session is running there" >&2; exit 1; }
-[ -n "$WAYLAND_DISPLAY" ] || WAYLAND_DISPLAY=$(sed -n 2p "$r/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.lock")
+[ -n "$WAYLAND_DISPLAY" ] || [ ! -r "$r/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.lock" ] ||
+  WAYLAND_DISPLAY=$(sed -n 2p "$r/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.lock" 2>/dev/null)
 export XDG_RUNTIME_DIR="$r" HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY
 v=
 for n in /sys/class/drm/renderD*/device/driver; do
-  case $(readlink "$n") in */nvidia) v=${v:-cpu} ;; *) v=gpu; break ;; esac
+  [ -e "$n" ] || continue
+  case $(readlink "$n" 2>/dev/null) in */nvidia) v=${v:-cpu} ;; *) v=gpu; break ;; esac
 done
 [ -n "$GLIFF_VIDEO" ] || [ "$v" != cpu ] || export GLIFF_VIDEO=cpu
 exec 3<&0 4>&1
 PATH="$d:$PATH" XDG_CONFIG_HOME="$d/config" "$1" --headless "$2" </dev/null >/dev/null &
 g=$!
 {
-  for i in $(seq 50); do hyprctl clients | grep -q "pid: $g$" && break; sleep 0.2; done
+  found=
+  for i in $(seq 50); do hyprctl clients | grep -q "pid: $g$" && { found=1; break; }; sleep 0.2; done
   # A Lua config sets it; an older one only toggles the focused window.
-  hyprctl dispatch "hl.dsp.window.fullscreen({ window = [[pid:$g]], action = [[set]] })" | grep -qx ok ||
-    { hyprctl dispatch focuswindow pid:$g | grep -qx ok &&
-      hyprctl activewindow | grep -q "pid: $g$" && hyprctl activewindow | grep -q "fullscreen: 0$" &&
-      hyprctl dispatch fullscreen 0; }
+  [ -n "$found" ] && {
+    hyprctl dispatch "hl.dsp.window.fullscreen({ window = [[pid:$g]], action = [[set]] })" | grep -qx ok ||
+      { hyprctl dispatch focuswindow pid:$g | grep -qx ok &&
+        hyprctl activewindow | grep -q "pid: $g$" && hyprctl activewindow | grep -q "fullscreen: 0$" &&
+        hyprctl dispatch fullscreen 0; }
+  }
 } </dev/null >/dev/null 2>&1 3<&- 4>&- &
+h=$!
 wait "$g"
 "#;
 
@@ -267,6 +628,12 @@ fn finish_after_stderr(
     done_rx: mpsc::Receiver<()>,
     ended: impl FnOnce(Option<String>) + 'static,
 ) {
+    // Killed by Stop or exited cleanly: `failure` never uses stderr lines, so
+    // report immediately even if a descendant still holds stderr open.
+    if !libc_exited(status) || ((status >> 8) & 0xff) == 0 {
+        ended(None);
+        return;
+    }
     if !matches!(done_rx.try_recv(), Err(TryRecvError::Empty)) {
         let why = failure(&host, status, &said.lock().unwrap());
         ended(why);
@@ -280,6 +647,15 @@ fn finish_after_stderr(
         let why = failure(&host, status, &said.lock().unwrap());
         ended(why);
     });
+}
+
+/// Put the probe in its own process group (so `Stop` kills any `Match exec`
+/// subprocess too) and tie it to the spawning thread's lifetime.
+fn isolate_and_kill_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    cmd.process_group(0);
+    kill_with_parent(cmd);
 }
 
 /// Ask the kernel to kill `cmd` if the spawning thread exits, so a crash of
@@ -349,6 +725,36 @@ fn libc_exited(status: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    fn pump_until(main_ctx: &glib::MainContext, timeout: Duration, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for main loop");
+            if !main_ctx.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Spawn a trivial server+ssh pair that exits immediately with code 0.
+    fn dummy_session() -> Result<SpawnedSession, String> {
+        let server = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let ssh = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(SpawnedSession { ssh, server })
+    }
 
     #[test]
     fn exit_statuses_explain_themselves() {
@@ -453,7 +859,6 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
 
     #[test]
     fn child_dies_when_spawning_thread_exits() {
-        use std::io::Read;
         use std::os::unix::process::ExitStatusExt;
         use std::sync::mpsc;
 
@@ -515,9 +920,18 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
     }
 
     #[test]
+    fn read_stderr_lines_survives_invalid_utf8() {
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bytes: &[u8] = b"\xff\xfe banner\nerror: unexpected argument '--headless' found\n";
+        read_stderr_lines(bytes, &said);
+        let lines = said.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("unexpected argument '--headless'"));
+    }
+
+    #[test]
     fn finish_after_stderr_waits_for_final_lines_on_main_loop() {
         let main_ctx = glib::MainContext::new();
-        let main_loop = glib::MainLoop::new(Some(&main_ctx), false);
         let said = Arc::new(Mutex::new(Vec::<String>::new()));
         let (tx, rx) = mpsc::channel::<()>();
         let got = Rc::new(RefCell::new(None::<Option<String>>));
@@ -533,14 +947,12 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
         });
 
         let got_cb = got.clone();
-        let loop_cb = main_loop.clone();
         main_ctx
             .with_thread_default(|| {
                 finish_after_stderr("h".into(), 2 << 8, said, rx, move |why| {
                     *got_cb.borrow_mut() = Some(why);
-                    loop_cb.quit();
                 });
-                main_loop.run();
+                pump_until(&main_ctx, Duration::from_secs(5), || got.borrow().is_some());
             })
             .unwrap();
 
@@ -549,6 +961,348 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
             Some(&Some(
                 "gliff on h is too old to show another machine's screen".into()
             ))
+        );
+    }
+
+    #[test]
+    fn finish_after_stderr_returns_immediately_on_stop_or_zero_exit() {
+        for status in [9, 0] {
+            let main_ctx = glib::MainContext::new();
+            let said = Arc::new(Mutex::new(vec!["ignored".to_string()]));
+            // Sender stays open forever; must not block or wait for timeout.
+            let (_tx, rx) = mpsc::channel::<()>();
+            let got = Rc::new(RefCell::new(None::<Option<String>>));
+            let got_cb = got.clone();
+            let start = Instant::now();
+            main_ctx
+                .with_thread_default(|| {
+                    finish_after_stderr("h".into(), status, said, rx, move |why| {
+                        *got_cb.borrow_mut() = Some(why);
+                    });
+                })
+                .unwrap();
+            assert_eq!(*got.borrow(), Some(None));
+            assert!(start.elapsed() < Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn start_returns_before_probe_finishes_and_spawns_on_main_thread() {
+        let main_ctx = glib::MainContext::new();
+        let main_thread = std::thread::current().id();
+        let spawned = Rc::new(RefCell::new(Vec::<(bool, std::thread::ThreadId)>::new()));
+        let ended = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+        let idle_ran = Rc::new(Cell::new(false));
+
+        main_ctx
+            .with_thread_default(|| {
+                let mut probe = Command::new("/bin/sh");
+                probe.args(["-c", "sleep 1; printf 'stricthostkeychecking ask\\n'"]);
+                let spawned_cb = spawned.clone();
+                let ended_cb = ended.clone();
+                let t0 = Instant::now();
+                let _display = Display::start_with(
+                    probe,
+                    move |accept_new| {
+                        spawned_cb
+                            .borrow_mut()
+                            .push((accept_new, std::thread::current().id()));
+                        dummy_session()
+                    },
+                    "host".into(),
+                    move |why| ended_cb.borrow_mut().push(why),
+                );
+                // Must return immediately while the probe is still running.
+                assert!(t0.elapsed() < Duration::from_millis(500));
+                assert!(spawned.borrow().is_empty());
+
+                // Main loop stays responsive while the probe is running.
+                let idle_flag = idle_ran.clone();
+                main_ctx.spawn_local(async move {
+                    idle_flag.set(true);
+                });
+                pump_until(&main_ctx, Duration::from_secs(1), || idle_ran.get());
+                assert!(spawned.borrow().is_empty());
+
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    !ended.borrow().is_empty()
+                });
+            })
+            .unwrap();
+
+        assert_eq!(*spawned.borrow(), vec![(true, main_thread)]);
+        assert_eq!(*ended.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn stop_during_probe_kills_process_group_and_never_spawns() {
+        let main_ctx = glib::MainContext::new();
+        let spawned = Rc::new(Cell::new(0usize));
+        let ended = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+        let pid_file =
+            std::env::temp_dir().join(format!("gliff-probe-pgid-test-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+
+        main_ctx
+            .with_thread_default(|| {
+                // Simulate `ssh -G` whose `Match exec` spawns a slow child
+                // inheriting stdout: killing only the probe without its
+                // process group would leave the child alive.
+                let mut probe = Command::new("/bin/sh");
+                probe.args([
+                    "-c",
+                    &format!("sleep 60 & echo $! > '{}' ; wait", pid_file.display()),
+                ]);
+                let spawned_cb = spawned.clone();
+                let ended_cb = ended.clone();
+                let display = Display::start_with(
+                    probe,
+                    move |_| {
+                        spawned_cb.set(spawned_cb.get() + 1);
+                        dummy_session()
+                    },
+                    "host".into(),
+                    move |why| ended_cb.borrow_mut().push(why),
+                );
+
+                // Wait until the background `sleep 60` has actually started.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let child_pid: u32 = loop {
+                    assert!(Instant::now() < deadline, "background sleep never started");
+                    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                        if let Ok(pid) = text.trim().parse::<u32>() {
+                            break pid;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+
+                // Stop while holding a borrow that `ended` would also touch:
+                // `stop()` must never invoke `ended` synchronously.
+                {
+                    let _ended_guard = ended.borrow();
+                    if let Some(d) = display.borrow_mut().as_mut() {
+                        d.stop();
+                    }
+                    assert!(ended.borrow().is_empty());
+                }
+
+                let t0 = Instant::now();
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    !ended.borrow().is_empty()
+                });
+                assert!(t0.elapsed() < Duration::from_secs(2));
+
+                // The background child in the probe's process group must be gone.
+                // A killed orphan stays a zombie where PID 1 reaps nothing (as
+                // in a CI container), so a zombie counts as gone too.
+                let stat_path = format!("/proc/{child_pid}/stat");
+                let gone = || match std::fs::read_to_string(&stat_path) {
+                    Ok(stat) => stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X'])),
+                    Err(_) => true,
+                };
+                let kill_deadline = Instant::now() + Duration::from_secs(2);
+                while !gone() && Instant::now() < kill_deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(gone(), "probe child {child_pid} survived stop()");
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_file(&pid_file);
+        assert_eq!(spawned.get(), 0);
+        assert_eq!(*ended.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn stop_while_waiting_for_probe_stdout_reports_immediately() {
+        let main_ctx = glib::MainContext::new();
+        let spawned = Rc::new(Cell::new(0usize));
+        let ended = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+
+        main_ctx
+            .with_thread_default(|| {
+                // Probe exits immediately while a background child still holds
+                // stdout open, exercising the `probe_handled == true` branch of
+                // `stop()` without waiting for the 2 s stdout drain cap.
+                let mut probe = Command::new("/bin/sh");
+                probe.args(["-c", "sleep 4 & printf 'stricthostkeychecking ask\\n'"]);
+                let spawned_cb = spawned.clone();
+                let ended_cb = ended.clone();
+                let display = Display::start_with(
+                    probe,
+                    move |_| {
+                        spawned_cb.set(spawned_cb.get() + 1);
+                        dummy_session()
+                    },
+                    "host".into(),
+                    move |why| ended_cb.borrow_mut().push(why),
+                );
+
+                // Pump until `probe` has exited and its child watch ran.
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    matches!(
+                        display.borrow().as_ref().map(|d| &d.state),
+                        Some(State::Probing {
+                            probe_handled: true,
+                            ..
+                        })
+                    )
+                });
+                assert_eq!(spawned.get(), 0);
+                assert!(ended.borrow().is_empty());
+
+                let t0 = Instant::now();
+                if let Some(d) = display.borrow_mut().as_mut() {
+                    d.stop();
+                }
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    !ended.borrow().is_empty()
+                });
+                assert!(t0.elapsed() < Duration::from_millis(500));
+            })
+            .unwrap();
+
+        assert_eq!(spawned.get(), 0);
+        assert_eq!(*ended.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn stop_after_probe_exit_before_dispatch_never_spawns() {
+        let main_ctx = glib::MainContext::new();
+        let spawned = Rc::new(Cell::new(0usize));
+        let ended = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+
+        main_ctx
+            .with_thread_default(|| {
+                let mut probe = Command::new("/bin/sh");
+                probe.args(["-c", "printf 'stricthostkeychecking ask\\n'"]);
+                let spawned_cb = spawned.clone();
+                let ended_cb = ended.clone();
+                let display = Display::start_with(
+                    probe,
+                    move |_| {
+                        spawned_cb.set(spawned_cb.get() + 1);
+                        dummy_session()
+                    },
+                    "host".into(),
+                    move |why| ended_cb.borrow_mut().push(why),
+                );
+                // Let the probe exit completely before pumping the main context.
+                std::thread::sleep(Duration::from_millis(80));
+                if let Some(d) = display.borrow_mut().as_mut() {
+                    d.stop();
+                }
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    !ended.borrow().is_empty()
+                });
+            })
+            .unwrap();
+
+        assert_eq!(spawned.get(), 0);
+        assert_eq!(*ended.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn drop_during_probe_cancels_without_spawning() {
+        let main_ctx = glib::MainContext::new();
+        let spawned = Rc::new(Cell::new(0usize));
+
+        main_ctx
+            .with_thread_default(|| {
+                let mut probe = Command::new("/bin/sh");
+                probe.args(["-c", "sleep 60 & wait"]);
+                let spawned_cb = spawned.clone();
+                let display = Display::start_with(
+                    probe,
+                    move |_| {
+                        spawned_cb.set(spawned_cb.get() + 1);
+                        dummy_session()
+                    },
+                    "host".into(),
+                    |_| {},
+                );
+                drop(display);
+
+                // Pump briefly to ensure no stale launch fires.
+                let deadline = Instant::now() + Duration::from_millis(150);
+                while Instant::now() < deadline {
+                    main_ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .unwrap();
+
+        assert_eq!(spawned.get(), 0);
+    }
+
+    #[test]
+    fn spawn_failure_after_probe_reports_once() {
+        let main_ctx = glib::MainContext::new();
+        let ended = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+
+        main_ctx
+            .with_thread_default(|| {
+                let mut probe = Command::new("/bin/sh");
+                probe.args(["-c", "printf 'stricthostkeychecking yes\\n'"]);
+                let ended_cb = ended.clone();
+                let _display = Display::start_with(
+                    probe,
+                    |accept_new| {
+                        assert!(!accept_new);
+                        Err("gliff-server is not installed on this computer".into())
+                    },
+                    "host".into(),
+                    move |why| ended_cb.borrow_mut().push(why),
+                );
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    !ended.borrow().is_empty()
+                });
+            })
+            .unwrap();
+
+        assert_eq!(
+            *ended.borrow(),
+            vec![Some(
+                "gliff-server is not installed on this computer".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn missing_probe_binary_still_launches_asynchronously_with_false() {
+        let main_ctx = glib::MainContext::new();
+        let spawned = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let ended = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+
+        main_ctx
+            .with_thread_default(|| {
+                let probe = Command::new("/nonexistent/gliff-probe-binary");
+                let spawned_cb = spawned.clone();
+                let ended_cb = ended.clone();
+                let _display = Display::start_with(
+                    probe,
+                    move |accept_new| {
+                        spawned_cb.borrow_mut().push(accept_new);
+                        Err("ssh is not installed on this computer".into())
+                    },
+                    "host".into(),
+                    move |why| ended_cb.borrow_mut().push(why),
+                );
+                // Must not run `ended` synchronously before `start_with` returns.
+                assert!(ended.borrow().is_empty());
+                pump_until(&main_ctx, Duration::from_secs(5), || {
+                    !ended.borrow().is_empty()
+                });
+            })
+            .unwrap();
+
+        assert_eq!(*spawned.borrow(), vec![false]);
+        assert_eq!(
+            *ended.borrow(),
+            vec![Some("ssh is not installed on this computer".into())]
         );
     }
 }

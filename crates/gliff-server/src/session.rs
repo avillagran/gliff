@@ -737,6 +737,14 @@ impl Session {
             return Ok(());
         }
         tracing::info!(width, height, scale, "resizing headless output");
+        let before = if self.output.placement.is_some() && !self.output.relative {
+            self.instance
+                .monitors()
+                .ok()
+                .map(|mons| other_positions(&mons, &self.output.name))
+        } else {
+            None
+        };
         if let Err(e) = self.instance.set_monitor_rule(
             &self.output.name,
             width,
@@ -752,6 +760,37 @@ impl Session {
         // so the logical size is whole; wait for it and use what it chose.
         let applied = self.wait_for_mode(width, height, scale).await;
         self.place_at(width, height, scale, applied).await;
+        // A fixed position that matched on initial setup can still move an
+        // `auto`-placed screen once the headless output resizes (for instance
+        // `Left` + `Center`/`End` when the client is shorter than 1080 px).
+        if let (Some(placement), Some(before)) = (self.output.placement, before) {
+            if let Ok(mons) = self.instance.monitors() {
+                if other_screens_moved(&before, &other_positions(&mons, &self.output.name)) {
+                    if placement.align == Align::End {
+                        tracing::warn!(
+                            "other screens are placed automatically, so the output is centered on that side"
+                        );
+                    }
+                    tracing::info!(
+                        position = placement.relative(),
+                        "other screens moved on resize; placing relative to them"
+                    );
+                    self.output.relative = true;
+                    if let Err(e) = self.instance.set_monitor_rule(
+                        &self.output.name,
+                        width,
+                        height,
+                        60,
+                        placement.relative(),
+                        applied,
+                    ) {
+                        tracing::warn!(error = %e, "could not place the headless output");
+                    } else {
+                        self.wait_for_mode(width, height, applied).await;
+                    }
+                }
+            }
+        }
         if !same_size {
             let base = EncoderSettings::fit_extent(width, height, self.encoder_max);
             if base != (width, height) {
@@ -827,7 +866,10 @@ impl Session {
     /// Hyprland rounded the scale it was asked for, place it again at the
     /// scale in effect.
     async fn place_at(&self, width: u32, height: u32, requested: f32, applied: f32) {
-        if self.output.placement.is_none() || (applied - requested).abs() < 0.001 {
+        if self.output.placement.is_none()
+            || self.output.relative
+            || (applied - requested).abs() < 0.001
+        {
             return;
         }
         let position = self.output.position(&self.instance, width, height, applied);
@@ -1889,15 +1931,27 @@ impl Placement {
     }
 }
 
-/// Where each other screen is, to tell whether placing an output moved one.
+/// Where each other enabled screen is, to tell whether placing an output moved one.
 fn other_positions(mons: &[hypr_ipc::Monitor], name: &str) -> Vec<(String, i32, i32)> {
     let mut v: Vec<_> = mons
         .iter()
-        .filter(|m| m.name != name)
+        .filter(|m| m.name != name && !m.disabled)
         .map(|m| (m.name.clone(), m.x, m.y))
         .collect();
     v.sort();
     v
+}
+
+/// Whether any enabled screen present in both snapshots moved. Ignoring
+/// screens added or removed between snapshots prevents an unrelated hotplug
+/// from forcing relative placement.
+fn other_screens_moved(before: &[(String, i32, i32)], after: &[(String, i32, i32)]) -> bool {
+    before.iter().any(|(name, bx, by)| {
+        after
+            .iter()
+            .find(|(an, ..)| an == name)
+            .is_some_and(|(_, ax, ay)| (*ax, *ay) != (*bx, *by))
+    })
 }
 
 /// Pick the named output, or create a headless one sized to the client.
@@ -2029,7 +2083,10 @@ fn setup_output_with_locks(
     // one, so a fixed position for this output moves it. Leave the
     // placement to Hyprland then.
     if let Some(placement) = output.placement {
-        if other_positions(&instance.monitors()?, &output.name) != before {
+        if other_screens_moved(
+            &before,
+            &other_positions(&instance.monitors()?, &output.name),
+        ) {
             if placement.align == Align::End {
                 tracing::warn!(
                     "other screens are placed automatically, so the output is centered on that side"
@@ -2411,6 +2468,55 @@ mod tests {
         assert_eq!(p(Edge::Left, Align::Start), "auto-left");
         assert_eq!(p(Edge::Above, Align::Center), "auto-center-up");
         assert_eq!(p(Edge::Below, Align::Start), "auto-down");
+    }
+
+    #[test]
+    fn other_screens_moved_ignores_disabled_and_hotplugged_monitors() {
+        let mon = |name: &str, x: i32, y: i32, disabled: bool| hypr_ipc::Monitor {
+            id: 0,
+            name: name.into(),
+            description: String::new(),
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60.0,
+            x,
+            y,
+            scale: 1.0,
+            transform: 0,
+            focused: false,
+            disabled,
+            dpms_status: true,
+        };
+        let before = other_positions(
+            &[
+                mon("eDP-1", 0, 0, false),
+                mon("DP-1", 1920, 0, true),
+                mon("gliff-1", -1920, 0, false),
+            ],
+            "gliff-1",
+        );
+        assert_eq!(before, vec![("eDP-1".into(), 0, 0)]);
+
+        // Adding a hotplugged monitor without moving eDP-1 does not count as moved.
+        let after_hotplug = other_positions(
+            &[
+                mon("eDP-1", 0, 0, false),
+                mon("HDMI-A-1", 1920, 0, false),
+                mon("gliff-1", -1920, 0, false),
+            ],
+            "gliff-1",
+        );
+        assert!(!other_screens_moved(&before, &after_hotplug));
+
+        // Shifting eDP-1 downward (e.g. Left + Center/End on resize) counts as moved.
+        let after_shift = other_positions(
+            &[
+                mon("eDP-1", 0, 140, false),
+                mon("gliff-1", -1280, 140, false),
+            ],
+            "gliff-1",
+        );
+        assert!(other_screens_moved(&before, &after_shift));
     }
 
     #[test]

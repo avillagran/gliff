@@ -160,6 +160,13 @@ mod tests {
         let mut c = Config::default();
         c.remember("b");
         c.remember("a");
+        c.monitors.insert(
+            "a".into(),
+            crate::monitor::Settings {
+                side: "left".into(),
+                alignment: "end".into(),
+            },
+        );
         let text = toml::to_string(&c).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c);
     }

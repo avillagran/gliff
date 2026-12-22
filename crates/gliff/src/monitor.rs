@@ -2,7 +2,7 @@
 //! of this one ([`display`](crate::display)), placed where the user said it
 //! stands, and stop it again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -54,17 +54,85 @@ impl Settings {
 
 type Running = Rc<RefCell<Option<Display>>>;
 
+/// Single-slot tracker for the active screen-lending attempt, keyed by a
+/// monotonically increasing generation so a stale completion callback cannot
+/// clear a newer session for the same machine.
+struct ActiveSlot<T> {
+    next_generation: Cell<u64>,
+    current: RefCell<Option<(u64, String, T)>>,
+}
+
+impl<T> ActiveSlot<T> {
+    fn new() -> Self {
+        Self {
+            next_generation: Cell::new(0),
+            current: RefCell::new(None),
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.current.borrow().is_some()
+    }
+
+    fn name(&self) -> Option<String> {
+        self.current.borrow().as_ref().map(|(_, n, _)| n.clone())
+    }
+
+    fn owns(&self, name: &str) -> bool {
+        self.current
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, n, _)| n == name)
+    }
+
+    fn next_generation(&self) -> u64 {
+        let generation = self.next_generation.get().wrapping_add(1);
+        self.next_generation.set(generation);
+        generation
+    }
+
+    fn set(&self, generation: u64, name: String, value: T) -> bool {
+        let mut current = self.current.borrow_mut();
+        if current.is_some() {
+            return false;
+        }
+        *current = Some((generation, name, value));
+        true
+    }
+
+    fn clear_if(&self, generation: u64) -> bool {
+        let mut current = self.current.borrow_mut();
+        if current.as_ref().is_some_and(|(g, ..)| *g == generation) {
+            current.take();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<T: Clone> ActiveSlot<T> {
+    fn value(&self) -> Option<T> {
+        self.current.borrow().as_ref().map(|(_, _, v)| v.clone())
+    }
+}
+
+enum Selection {
+    Ssh(String),
+    NotSsh,
+    None,
+}
+
 pub struct Controller {
     ui: Weak<App>,
     button: gtk::Button,
     settings_button: gtk::Button,
-    /// The machine whose screen is in use, and its display.
-    running: RefCell<Option<(String, Running)>>,
+    /// The machine whose screen is starting or in use, and its display.
+    running: ActiveSlot<Running>,
     /// The machine whose screen was used last. Its tab stays the selected
     /// one while no other machine is shown, so the button and the settings
     /// still apply to it after the screen stops.
     chosen: RefCell<Option<String>>,
-    message: RefCell<String>,
 }
 
 impl Controller {
@@ -73,19 +141,25 @@ impl Controller {
             ui: Rc::downgrade(ui),
             button: button.clone(),
             settings_button: settings.clone(),
-            running: RefCell::new(None),
+            running: ActiveSlot::new(),
             chosen: RefCell::new(None),
-            message: RefCell::new(String::new()),
         });
         let c = this.clone();
         button.connect_clicked(move |_| {
-            if c.running.borrow().is_some() {
+            if c.running.is_busy() {
                 c.stop();
                 return;
             }
-            let Some(name) = c.selected() else {
-                c.note("Select a machine's tab first.");
-                return;
+            let name = match c.selected() {
+                Selection::Ssh(name) => name,
+                Selection::NotSsh => {
+                    c.note("Only a machine reached over SSH can be used as a screen.");
+                    return;
+                }
+                Selection::None => {
+                    c.note("Select a machine's tab first.");
+                    return;
+                }
             };
             let saved = c.saved(&name);
             match saved.filter(Settings::valid) {
@@ -95,8 +169,11 @@ impl Controller {
         });
         let c = this.clone();
         settings.connect_clicked(move |_| match c.selected() {
-            Some(name) => c.configure(name, false),
-            None => c.note("Select a machine's tab first."),
+            Selection::Ssh(name) => c.configure(name, false),
+            Selection::NotSsh => {
+                c.note("Only a machine reached over SSH can be used as a screen.");
+            }
+            Selection::None => c.note("Select a machine's tab first."),
         });
         // The screen would outlive the window with nothing left to stop it:
         // give it back when the window closes. The server removes its output
@@ -112,13 +189,22 @@ impl Controller {
         this
     }
 
-    /// The machine of the selected tab, when it is reached over ssh.
-    fn selected(&self) -> Option<String> {
-        let ui = self.ui.upgrade()?;
+    /// The machine of the selected tab, distinguishing non-SSH tabs from no
+    /// selection so the user gets an accurate message.
+    fn selected(&self) -> Selection {
+        let Some(ui) = self.ui.upgrade() else {
+            return Selection::None;
+        };
         let active = ui.active.borrow();
         match active.as_ref() {
-            Some(s) => matches!(s.endpoint, crate::Endpoint::Ssh(_)).then(|| s.name.clone()),
-            None => self.chosen(),
+            Some(s) if matches!(s.endpoint, crate::Endpoint::Ssh(_)) => {
+                Selection::Ssh(s.name.clone())
+            }
+            Some(_) => Selection::NotSsh,
+            None => match self.chosen() {
+                Some(name) => Selection::Ssh(name),
+                None => Selection::None,
+            },
         }
     }
 
@@ -127,9 +213,9 @@ impl Controller {
         self.chosen.borrow().clone()
     }
 
-    /// The machine whose screen is currently in use.
+    /// The machine whose screen is currently starting or in use.
     pub fn running_name(&self) -> Option<String> {
-        self.running.borrow().as_ref().map(|(n, _)| n.clone())
+        self.running.name()
     }
 
     /// `name`'s tab is selected without its session shown.
@@ -155,23 +241,25 @@ impl Controller {
         Config::load(&ui.config_path).monitors.get(name).cloned()
     }
 
-    /// Whether `name`'s screen is in use.
+    /// Whether `name`'s screen is starting or in use.
     pub fn owns(&self, name: &str) -> bool {
-        self.running
-            .borrow()
-            .as_ref()
-            .is_some_and(|(n, _)| n == name)
+        self.running.owns(name)
     }
 
     fn note(&self, message: &str) {
-        *self.message.borrow_mut() = message.into();
         if let Some(ui) = self.ui.upgrade() {
-            crate::show_status(&ui, message);
+            // Do not plaster a persistent centered status label over another
+            // machine's live stream; show a transient hint pill instead.
+            if crate::active(&ui).is_some() {
+                crate::show_hint(&ui, message);
+            } else {
+                crate::show_status(&ui, message);
+            }
         }
     }
 
     fn refresh(&self) {
-        let running = self.running.borrow().is_some();
+        let running = self.running.is_busy();
         self.button.set_icon_name(if running {
             crate::STOP_ICON
         } else {
@@ -190,13 +278,16 @@ impl Controller {
 
     /// Ask where `name`'s screen stands; with `connect`, use it right away.
     fn configure(self: &Rc<Self>, name: String, connect: bool) {
-        if self.running.borrow().is_some() {
+        if self.running.is_busy() {
             return;
         }
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let saved = self.saved(&name).unwrap_or_default();
+        let saved = self
+            .saved(&name)
+            .filter(Settings::valid)
+            .unwrap_or_default();
         let dialog = adw::AlertDialog::new(
             Some("Use as a screen"),
             Some(&format!(
@@ -271,7 +362,7 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        if self.running.borrow().is_some() {
+        if self.running.is_busy() {
             return;
         }
         // Showing that machine here while it shows this screen would put
@@ -281,14 +372,15 @@ impl Controller {
             host: name.clone(),
             remote_bin: ui.cli.remote_gliff.clone(),
         };
+        let generation = self.running.next_generation();
         let weak = Rc::downgrade(self);
         let ended_name = name.clone();
-        let started = Display::start(&target, &settings.side, &settings.alignment, move |why| {
+        let display = Display::start(&target, &settings.side, &settings.alignment, move |why| {
             let Some(c) = weak.upgrade() else {
                 return;
             };
-            if c.owns(&ended_name) {
-                c.running.borrow_mut().take();
+            if !c.running.clear_if(generation) {
+                return;
             }
             c.note(&match why {
                 Some(why) => format!("{ended_name}'s screen stopped: {why}"),
@@ -296,21 +388,53 @@ impl Controller {
             });
             c.refresh();
         });
-        match started {
-            Ok(display) => {
-                *self.running.borrow_mut() = Some((name.clone(), display));
-                self.note(&format!("Using {name}'s screen. Stop gives it back."));
-            }
-            Err(e) => self.note(&format!("Cannot use {name}'s screen: {e}")),
-        }
+        let set = self.running.set(generation, name.clone(), display);
+        debug_assert!(set);
+        self.note(&format!("Using {name}'s screen. Stop gives it back."));
         self.refresh();
     }
 
     pub fn stop(&self) {
-        if let Some((_, display)) = self.running.borrow().as_ref() {
+        if let Some(display) = self.running.value() {
             if let Some(d) = display.borrow_mut().as_mut() {
                 d.stop();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_slot_rejects_overlap_and_stale_generation_clears() {
+        let slot = ActiveSlot::new();
+        assert!(!slot.is_busy());
+
+        let g1 = slot.next_generation();
+        assert!(slot.set(g1, "alice".into(), 1));
+        assert!(slot.is_busy());
+        assert!(slot.owns("alice"));
+        assert_eq!(slot.name().as_deref(), Some("alice"));
+
+        // A second start while busy is rejected.
+        let g2 = slot.next_generation();
+        assert!(!slot.set(g2, "bob".into(), 2));
+        assert!(slot.owns("alice"));
+
+        // Clearing with the right generation frees the slot, then a new
+        // attempt for the same machine gets a distinct generation.
+        assert!(slot.clear_if(g1));
+        assert!(!slot.is_busy());
+
+        let g3 = slot.next_generation();
+        assert!(slot.set(g3, "alice".into(), 3));
+        // A stale completion from g1 cannot clear g3 even for the same name.
+        assert!(!slot.clear_if(g1));
+        assert!(slot.owns("alice"));
+        assert_eq!(slot.value(), Some(3));
+        assert!(slot.clear_if(g3));
+        assert!(!slot.is_busy());
     }
 }

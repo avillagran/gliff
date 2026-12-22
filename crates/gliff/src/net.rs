@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -433,6 +434,11 @@ impl Worker {
         } else {
             let _ = status.send(Status::Closed);
         }
+        // `tokio::io::stdin()` uses a blocking pool thread that cannot be
+        // cancelled before EOF; don't let dropping `rt` hang after `--stdio`
+        // ends on an error.
+        drop(local);
+        rt.shutdown_timeout(Duration::from_millis(100));
     }
 }
 

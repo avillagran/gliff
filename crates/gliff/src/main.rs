@@ -3,7 +3,8 @@
 //!
 //! Decode runs on a worker thread (see `net`); this file is the UI. Decoded
 //! frames arrive as dmabufs, which GTK imports as textures, so the UI has no
-//! GPU code of its own; its one `unsafe` block hands GTK a dmabuf fd.
+//! GPU code of its own; its `unsafe` blocks hand GTK a dmabuf fd and tie the
+//! screen-sharing ssh child to this thread's lifetime.
 
 mod clipboard;
 mod clipboard_ui;
@@ -1915,7 +1916,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     show_disconnected(&ui, &s);
                     give_up(&ui, &s);
                     if matches!(s.endpoint, Endpoint::Stdio(_)) {
-                        ui.window.close();
+                        fail_stdio(&ui, &message);
                     }
                     return glib::ControlFlow::Break;
                 }
@@ -1930,7 +1931,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     show_disconnected(&ui, &s);
                     give_up(&ui, &s);
                     if matches!(s.endpoint, Endpoint::Stdio(_)) {
-                        fail_stdio(&ui, &message);
+                        ui.window.close();
                     }
                     return glib::ControlFlow::Break;
                 }
