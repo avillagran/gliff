@@ -522,8 +522,7 @@ fn read_stderr_lines(stderr: impl Read, said: &Arc<Mutex<Vec<String>>>) {
 /// It must hold no `'` or `\`, which the remote login shell would not keep.
 const REMOTE_SCRIPT: &str = r#"if "$1" --help 2>/dev/null | grep -q -- --stdio; then exec "$1" --stdio --fullscreen; fi
 d=$(mktemp -d) || exit 1
-h=
-cleanup() { [ -n "$h" ] && kill "$h" 2>/dev/null; rm -rf -- "$d"; }
+cleanup() { rm -rf -- "$d"; }
 trap cleanup EXIT
 trap "exit 143" TERM
 trap "exit 129" HUP
@@ -565,16 +564,19 @@ PATH="$d:$PATH" XDG_CONFIG_HOME="$d/config" "$1" --headless "$2" </dev/null >/de
 g=$!
 {
   found=
-  for i in $(seq 50); do hyprctl clients | grep -q "pid: $g$" && { found=1; break; }; sleep 0.2; done
+  for i in $(seq 50); do
+    [ -d "$d" ] || exit 0
+    hyprctl clients | grep -q "pid: $g$" && { found=1; break; }
+    sleep 0.2
+  done
   # A Lua config sets it; an older one only toggles the focused window.
-  [ -n "$found" ] && {
+  [ -n "$found" ] && [ -d "$d" ] && {
     hyprctl dispatch "hl.dsp.window.fullscreen({ window = [[pid:$g]], action = [[set]] })" | grep -qx ok ||
       { hyprctl dispatch focuswindow pid:$g | grep -qx ok &&
         hyprctl activewindow | grep -q "pid: $g$" && hyprctl activewindow | grep -q "fullscreen: 0$" &&
         hyprctl dispatch fullscreen 0; }
   }
 } </dev/null >/dev/null 2>&1 3<&- 4>&- &
-h=$!
 wait "$g"
 "#;
 
