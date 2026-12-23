@@ -226,15 +226,21 @@ pub fn screen_on(monitors: &[hypr_ipc::Monitor], side: Side) -> Option<(String, 
     rects.into_iter().find(|(_, r)| edge(r) == best)
 }
 
-/// How far inside the edge a released pointer lands, so it does not touch
-/// the edge again at once.
+/// How far inside every edge a released pointer lands, so it touches neither
+/// the one it came over nor, in a corner, the one next to it.
 pub const RELEASE_INSET: i32 = 8;
 
 /// Where a pointer released at `along` an edge of `rect` goes.
 pub fn release_point(rect: Rect, side: Side, along: f64) -> (i32, i32) {
     let along = along.clamp(0.0, 1.0);
-    let at = |start: i32, len: i32| start + (along * (len - 1).max(0) as f64).round() as i32;
-    let inset = RELEASE_INSET.min(rect.width / 2).min(rect.height / 2);
+    let inset = RELEASE_INSET
+        .min((rect.width - 1) / 2)
+        .min((rect.height - 1) / 2)
+        .max(0);
+    let at = |start: i32, len: i32| {
+        let last = (len - 1).max(0);
+        start + ((along * f64::from(last)).round() as i32).clamp(inset, last - inset)
+    };
     match side {
         Side::Left => (rect.x + inset, at(rect.y, rect.height)),
         Side::Right => (rect.x + rect.width - 1 - inset, at(rect.y, rect.height)),
@@ -288,10 +294,35 @@ mod tests {
             width: 1728,
             height: 1117,
         };
-        assert_eq!(release_point(rect, Side::Left, 0.0), (3656, 4));
-        assert_eq!(release_point(rect, Side::Right, 1.0), (5367, 1120));
+        assert_eq!(release_point(rect, Side::Left, 0.0), (3656, 12));
+        assert_eq!(release_point(rect, Side::Right, 1.0), (5367, 1112));
         assert_eq!(release_point(rect, Side::Above, 0.5), (4512, 12));
-        assert_eq!(release_point(rect, Side::Below, 2.0), (5375, 1112));
+        assert_eq!(release_point(rect, Side::Below, 2.0), (5367, 1112));
+    }
+
+    #[test]
+    fn a_release_in_a_corner_touches_no_edge() {
+        for (width, height) in [(1728, 1117), (10, 1117), (1, 1)] {
+            let rect = Rect {
+                x: 100,
+                y: 200,
+                width,
+                height,
+            };
+            for side in [Side::Left, Side::Right, Side::Above, Side::Below] {
+                for along in [0.0, 1.0] {
+                    let (x, y) = release_point(rect, side, along);
+                    let gaps = [
+                        x - rect.x,
+                        rect.x + width - 1 - x,
+                        y - rect.y,
+                        rect.y + height - 1 - y,
+                    ];
+                    let least = RELEASE_INSET.min((width.min(height) - 1) / 2);
+                    assert!(gaps.iter().all(|&gap| gap >= least), "{side:?} {gaps:?}");
+                }
+            }
+        }
     }
 
     #[test]

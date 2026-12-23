@@ -950,7 +950,6 @@ async fn link(
             error,
             ended: None,
         });
-        while out.try_recv().is_ok() {}
         if started.elapsed() > STABLE {
             delay = RETRY_FIRST;
         }
@@ -1048,6 +1047,26 @@ fn is_final(code: u16) -> bool {
     matches!(code, ERROR_ENDED_BY_HOST | ERROR_VERSION)
 }
 
+/// How long a link that failed is still read for the reason it ended.
+const LAST_WORD: Duration = Duration::from_millis(250);
+
+/// Why the other machine ended the control, if it said so before a write to
+/// it failed and nothing has read that yet.
+async fn last_word<R: AsyncRead + Unpin>(reader: &mut Framed<R>) -> Option<String> {
+    let said = async {
+        loop {
+            match reader.read_msg::<ServerMsg>().await {
+                Ok(ServerMsg::Error { code, message, .. }) if is_final(code) => {
+                    return Some(message);
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    };
+    tokio::time::timeout(LAST_WORD, said).await.ok().flatten()
+}
+
 async fn converse<R, W>(
     side: Side,
     stdout: R,
@@ -1063,7 +1082,29 @@ where
 {
     let mut reader = Framed::new(stdout);
     let mut writer = Framed::new(stdin);
-    let greeted = tokio::time::timeout(GREETING, greet(&mut reader, &mut writer, keymap))
+    match drive_over(side, &mut reader, &mut writer, keymap, up, out, shared).await {
+        Err(e) => match last_word(&mut reader).await {
+            Some(why) => Ok(End::Final(why)),
+            None => Err(e),
+        },
+        end => end,
+    }
+}
+
+async fn drive_over<R, W>(
+    side: Side,
+    reader: &mut Framed<R>,
+    writer: &mut Framed<W>,
+    keymap: &mut watch::Receiver<String>,
+    up: &UnboundedSender<Up>,
+    out: &mut UnboundedReceiver<ClientMsg>,
+    shared: &Shared,
+) -> anyhow::Result<End>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let greeted = tokio::time::timeout(GREETING, greet(reader, writer, keymap))
         .await
         .map_err(|_| anyhow::anyhow!("the other machine did not answer"))??;
     let Greeted {
@@ -1073,6 +1114,9 @@ where
         Ok(greeted) => greeted,
         Err(why) => return Ok(End::Final(why)),
     };
+    // Input for the connection before this one, sent until its end reached the
+    // controller. None is sent for this one before `up` announces it.
+    while out.try_recv().is_ok() {}
     let _ = up.send(Up {
         side,
         extent: Some(extent),
@@ -1101,22 +1145,22 @@ where
             msg = out.recv() => match msg {
                 Some(ClientMsg::KeyboardLocks { .. }) if !takes_locks => {}
                 Some(msg @ ClientMsg::KeyboardLocks { .. }) => {
-                    write(&mut writer, &msg).await?;
+                    write(writer, &msg).await?;
                     locks = Some(msg);
                 }
-                Some(msg) => write(&mut writer, &msg).await?,
+                Some(msg) => write(writer, &msg).await?,
                 None => return Ok(End::Closed),
             },
             Some((msg, payload)) = clip_out.recv() => {
-                write_with(&mut writer, &ClientMsg::from(msg), &payload).await?;
+                write_with(writer, &ClientMsg::from(msg), &payload).await?;
             }
             changed = keymap.changed(), if keymap_alive => match changed {
                 Ok(()) => {
                     let text = keymap.borrow_and_update().clone();
                     if !text.is_empty() {
-                        write(&mut writer, &ClientMsg::Keymap { keymap: text }).await?;
+                        write(writer, &ClientMsg::Keymap { keymap: text }).await?;
                         if let Some(locks) = &locks {
-                            write(&mut writer, locks).await?;
+                            write(writer, locks).await?;
                         }
                     }
                 }
@@ -1125,7 +1169,7 @@ where
             read = reader.read_msg::<ServerMsg>() => {
                 heard = Instant::now();
                 match read {
-                    Ok(ServerMsg::Ping { t }) => write(&mut writer, &ClientMsg::Pong { t }).await?,
+                    Ok(ServerMsg::Ping { t }) => write(writer, &ClientMsg::Pong { t }).await?,
                     Ok(ServerMsg::Error { code, message, .. }) if is_final(code) => {
                         return Ok(End::Final(message));
                     }
@@ -1158,7 +1202,7 @@ where
                 let t = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
-                write(&mut writer, &ClientMsg::Ping { t }).await?;
+                write(writer, &ClientMsg::Ping { t }).await?;
             }
         }
     }
@@ -1348,6 +1392,68 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_reason_for_the_end_survives_a_failed_write() {
+        let (stdin, server_in) = tokio::io::duplex(4096);
+        let (server_out, stdout) = tokio::io::duplex(4096);
+        let (_keymap_tx, mut keymap) = watch::channel(String::from("keymap"));
+        let (up, _ups) = unbounded_channel();
+        let (_to, mut out) = unbounded_channel();
+        let shared = Shared::default();
+        let server = async {
+            let mut writer = Framed::new(server_out);
+            let mut reader = Framed::new(server_in);
+            reader.read_msg::<ClientMsg>().await.unwrap();
+            // Nothing takes the first ping, and the notice comes after it.
+            drop(reader);
+            writer.write_msg(&ack()).await.unwrap();
+            tokio::time::sleep(LAST_WORD / 5).await;
+            let ended = ServerMsg::error(ERROR_ENDED_BY_HOST, "ended there");
+            writer.write_msg(&ended).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let end = tokio::select! {
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &mut out, &shared) => end,
+            () = server => unreachable!(),
+        };
+        assert_eq!(end.unwrap(), End::Final("ended there".into()));
+    }
+
+    #[tokio::test]
+    async fn input_for_the_last_connection_is_not_sent_on_the_next() {
+        let (stdin, server_in) = tokio::io::duplex(4096);
+        let (server_out, stdout) = tokio::io::duplex(4096);
+        let (_keymap_tx, mut keymap) = watch::channel(String::from("keymap"));
+        let (up, mut ups) = unbounded_channel();
+        let (to, mut out) = unbounded_channel();
+        let shared = Shared::default();
+        let key = |keycode| ClientMsg::Key {
+            keycode,
+            pressed: true,
+        };
+        to.send(key(30)).unwrap();
+        let server = async {
+            let mut writer = Framed::new(server_out);
+            let mut reader = Framed::new(server_in);
+            reader.read_msg::<ClientMsg>().await.unwrap();
+            writer.write_msg(&ack()).await.unwrap();
+            ups.recv().await.unwrap();
+            to.send(key(31)).unwrap();
+            loop {
+                if let ClientMsg::Key { keycode, .. } = reader.read_msg().await.unwrap() {
+                    return keycode;
+                }
+            }
+        };
+        let first = tokio::select! {
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &mut out, &shared) => {
+                panic!("ended: {end:?}")
+            }
+            first = server => first,
+        };
+        assert_eq!(first, 31);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn gives_up_on_a_machine_that_never_answers_the_hello() {
         let started = tokio::time::Instant::now();
         let (end, _) = talk_to(Vec::new()).await;
@@ -1355,7 +1461,7 @@ mod tests {
             end.unwrap_err().to_string(),
             "the other machine did not answer"
         );
-        assert_eq!(started.elapsed(), GREETING);
+        assert_eq!(started.elapsed(), GREETING + LAST_WORD);
     }
 
     #[test]
