@@ -325,6 +325,30 @@ impl Active {
         }
         (lifted, pressed)
     }
+
+    /// The layout and locks of `keys`, when they differ from what the other
+    /// machine last got.
+    fn new_locks(&mut self, keys: &xkb::State) -> Option<ClientMsg> {
+        let locks = locks_of(keys);
+        if self.locks.as_ref() == Some(&locks) {
+            return None;
+        }
+        self.locks = Some(locks.clone());
+        let (layout, locked) = locks;
+        Some(ClientMsg::KeyboardLocks { layout, locked })
+    }
+
+    /// What to send for a change of the local modifiers, in order. The layout
+    /// goes before the keys pressed anew: the other machine reads each press
+    /// in the layout it has then, and right Alt is AltGr only in some.
+    fn on_modifiers(&mut self, keys: Option<&xkb::State>, depressed: u32) -> Vec<ClientMsg> {
+        let (lifted, pressed) = self.sync_held(keys, depressed);
+        let key = |pressed| move |keycode| ClientMsg::Key { keycode, pressed };
+        let mut msgs: Vec<_> = lifted.into_iter().map(key(false)).collect();
+        msgs.extend(keys.and_then(|k| self.new_locks(k)));
+        msgs.extend(pressed.into_iter().map(key(true)));
+        msgs
+    }
 }
 
 /// Run `controls` until Ctrl+C or SIGTERM, for `gliff --control`.
@@ -551,31 +575,12 @@ impl Controller {
                 if let Some(keys) = self.keys.as_mut() {
                     keys.update_mask(depressed, latched, locked, 0, 0, group);
                 }
-                let synced = self
-                    .active
-                    .as_mut()
-                    .map(|a| (a.side, a.sync_held(self.keys.as_ref(), depressed)));
-                if let Some((side, (lifted, pressed))) = synced {
-                    for code in lifted {
-                        self.send(
-                            side,
-                            ClientMsg::Key {
-                                keycode: code,
-                                pressed: false,
-                            },
-                        );
-                    }
-                    for code in pressed {
-                        self.send(
-                            side,
-                            ClientMsg::Key {
-                                keycode: code,
-                                pressed: true,
-                            },
-                        );
+                if let Some(a) = self.active.as_mut() {
+                    let side = a.side;
+                    for msg in a.on_modifiers(self.keys.as_ref(), depressed) {
+                        self.send(side, msg);
                     }
                 }
-                self.send_locks();
             }
             EdgeEvent::Button { button, pressed } => {
                 let Some(a) = self.active.as_mut() else {
@@ -653,14 +658,10 @@ impl Controller {
         let (Some(keys), Some(a)) = (self.keys.as_ref(), self.active.as_mut()) else {
             return;
         };
-        let locks = locks_of(keys);
-        if a.locks.as_ref() == Some(&locks) {
-            return;
-        }
-        a.locks = Some(locks.clone());
         let side = a.side;
-        let (layout, locked) = locks;
-        self.send(side, ClientMsg::KeyboardLocks { layout, locked });
+        if let Some(msg) = a.new_locks(keys) {
+            self.send(side, msg);
+        }
     }
 
     fn motion(&mut self, dx: f64, dy: f64) {
@@ -1288,6 +1289,30 @@ mod tests {
         a.listed = Some(vec![LEFT_SHIFT]);
         assert_eq!(a.sync_held(None, shift), (vec![], vec![]));
         assert!(a.keys.contains(&KEY_A));
+
+        // The layout chosen while the pointer was here goes before the held
+        // AltGr, which is a plain Alt in the layout sent on entry.
+        let (km, mut keys) = state("us,de", None);
+        let mod5 = 1u32 << km.mod_get_index("Mod5");
+        a.adopted.clear();
+        a.keys.clear();
+        a.locks = Some(locks_of(&keys));
+        a.listed = Some(vec![RIGHT_ALT]);
+        keys.update_mask(mod5, 0, 0, 0, 0, 1);
+        let msgs = a.on_modifiers(Some(&keys), mod5);
+        assert!(
+            matches!(
+                msgs[..],
+                [
+                    ClientMsg::KeyboardLocks { layout: 1, .. },
+                    ClientMsg::Key {
+                        keycode: RIGHT_ALT,
+                        pressed: true
+                    }
+                ]
+            ),
+            "{msgs:?}"
+        );
     }
 
     #[test]
