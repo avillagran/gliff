@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import pathlib
-import platform
 import re
 import shutil
 import stat
@@ -20,7 +19,6 @@ import sys
 import tempfile
 import urllib.request
 
-PACMAN_CONF = pathlib.Path("/etc/pacman.conf")
 KEYRING = pathlib.Path("/etc/pacman.d/gnupg")
 HOME = pathlib.Path.home()
 MANIFEST = HOME / ".local/share/gliff/user-install.json"
@@ -46,22 +44,22 @@ def reply(**fields):
     print(json.dumps(fields), flush=True)
 
 
+def run(argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=60, **kw)
+
+
 def omarchy_server():
-    """The first Server of the [omarchy] section, with $repo and $arch filled in."""
-    section = None
-    for raw in PACMAN_CONF.read_text().splitlines():
-        line = raw.split("#", 1)[0].strip()
-        m = re.fullmatch(r"\[(.+)\]", line)
-        if m:
-            section = m[1]
-            continue
-        m = re.fullmatch(r"Server\s*=\s*(\S+)", line)
-        if section == "omarchy" and m:
-            url = m[1].replace("$repo", "omarchy").replace("$arch", platform.machine())
-            if not url.startswith("https://"):
-                raise Refused("repository", "The Omarchy repository does not use https")
+    """The first https server of the [omarchy] repository, as pacman resolves it."""
+    try:
+        servers = run(["pacman-conf", "--repo=omarchy", "Server"]).stdout.split()
+    except FileNotFoundError:
+        raise Refused("repository", "pacman is missing on that machine") from None
+    if not servers:
+        raise Refused("repository", "No Omarchy package repository is configured in /etc/pacman.conf")
+    for url in servers:
+        if url.startswith("https://"):
             return url.rstrip("/")
-    raise Refused("repository", "No Omarchy package repository is configured in /etc/pacman.conf")
+    raise Refused("repository", "The Omarchy repository does not use https")
 
 
 def fetch(url, limit):
@@ -73,10 +71,6 @@ def fetch(url, limit):
     if len(data) > limit:
         raise Refused("download", "Download larger than expected")
     return data
-
-
-def run(argv, **kw):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60, **kw)
 
 
 def package_entry(db):
@@ -221,10 +215,28 @@ def install(staged, version):
     write_manifest(manifest)
 
 
+def why_broken(server):
+    """Why `server` does not start, or None when it does. A shell gives a
+    program that lacks a library the same status as one it cannot find."""
+    try:
+        r = run([server, "--version"])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    if r.returncode == 0:
+        return None
+    lines = r.stderr.strip().splitlines()
+    return lines[-1] if lines else f"exit status {r.returncode}"
+
+
 def main():
     found = shutil.which("gliff-server")
     if found and not unfinished(read_manifest()):
-        return reply(ok=True, status="present", path=found)
+        broken = why_broken(found)
+        if broken is None:
+            return reply(ok=True, status="present", path=found)
+        # Installing again mends only a copy of gliff's own.
+        if pathlib.Path(found) != HOME / FILES["usr/bin/gliff-server"]:
+            raise Refused("broken", f"{found} is installed there but does not start: {broken}")
     if not (shutil.which("Hyprland") or shutil.which("hyprctl")):
         raise Refused("hyprland", "gliff needs Hyprland on that machine")
     for tool in ["bsdtar", "gpg", "ldd"]:

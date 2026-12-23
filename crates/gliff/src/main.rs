@@ -1809,7 +1809,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     tracing::error!(machine = %s.name, "gliff-server not found");
                     set_status(&ui, &s, message);
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
                     offer_install(ui.clone(), s.clone(), generation);
                     return glib::ControlFlow::Break;
                 }

@@ -132,6 +132,71 @@ fn outcome(stdout: &str, stderr: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// Run the script on a machine whose PATH holds only `programs`, shell
+    /// scripts by name, and which has an empty home.
+    fn run_script(programs: &[(&str, &str)], call: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, home) = (dir.path().join("bin"), dir.path().join("home"));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        for (name, body) in programs {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let python = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("python3");
+        let out = std::process::Command::new(python)
+            .args(["-I", "-c", call, SCRIPT])
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn the_repository_is_the_one_pacman_resolves() {
+        let server = |body: &str| {
+            run_script(
+                &[("pacman-conf", body)],
+                "import sys\nscope = {'__name__': 'script'}\nexec(sys.argv[1], scope)\n\
+                 try: print(scope['omarchy_server']())\n\
+                 except scope['Refused'] as e: print(e.code, e)",
+            )
+        };
+        // As it comes out of an included mirrorlist, $arch and $repo filled in.
+        assert_eq!(
+            server(
+                "[ \"$*\" = '--repo=omarchy Server' ] && echo http://a/x && echo https://b/x86_64/"
+            ),
+            "https://b/x86_64"
+        );
+        assert!(server("echo http://a/x").contains("https"));
+        assert!(server("exit 1").contains("No Omarchy package repository"));
+    }
+
+    #[test]
+    fn a_server_that_does_not_start_is_not_called_present() {
+        let main = "import sys\nexec(sys.argv[1])";
+        let missing = "echo 'error while loading shared libraries: libva.so.2' >&2; exit 127";
+        let reply = run_script(&[("gliff-server", missing)], main);
+        assert!(
+            matches!(outcome(&reply, ""), Outcome::Failed(why)
+                if why.contains("does not start") && why.contains("libva.so.2")),
+            "{reply}"
+        );
+        let reply = run_script(&[("gliff-server", "echo gliff-server 0.5.1")], main);
+        assert_eq!(
+            outcome(&reply, ""),
+            Outcome::Ready("gliff is already installed".into())
+        );
+    }
 
     #[test]
     fn replies_map_to_outcomes() {
