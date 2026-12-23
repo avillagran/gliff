@@ -927,18 +927,47 @@ fn find_session(ui: &App, name: &str) -> Option<Rc<Session>> {
         .cloned()
 }
 
-/// The tabs, in order: the remembered machines as arranged, then any session
-/// not remembered yet (a first connect still in progress, or a dev
-/// `--connect`).
+/// The tabs, in order: the remembered machines as arranged, then any other
+/// in use or selected: a first connect still in progress, a dev `--connect`,
+/// a machine controlled or lending its screen before it was ever shown.
 fn tab_names(ui: &App) -> Vec<String> {
-    let mut names = if ui.cli.stdio {
+    let saved = if ui.cli.stdio {
         Vec::new()
     } else {
         Config::load(&ui.config_path).machines
     };
-    for s in ui.sessions.borrow().iter() {
-        if !names.contains(&s.name) {
-            names.push(s.name.clone());
+    let sessions = ui.sessions.borrow();
+    let monitor = ui.monitor.borrow();
+    let lending = monitor.as_ref().and_then(|m| m.running_name());
+    let driven = monitor
+        .as_ref()
+        .map(|m| m.driven_names())
+        .unwrap_or_default();
+    let chosen = monitor.as_ref().and_then(|m| m.chosen_name());
+    collect_tab_names(
+        saved,
+        sessions.iter().map(|s| s.name.as_str()),
+        lending.as_deref(),
+        driven.iter().map(String::as_str),
+        chosen.as_deref(),
+    )
+}
+
+fn collect_tab_names<'a>(
+    mut names: Vec<String>,
+    sessions: impl IntoIterator<Item = &'a str>,
+    lending: Option<&'a str>,
+    driven: impl IntoIterator<Item = &'a str>,
+    chosen: Option<&'a str>,
+) -> Vec<String> {
+    for name in sessions
+        .into_iter()
+        .chain(lending)
+        .chain(driven)
+        .chain(chosen)
+    {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
         }
     }
     names
@@ -1436,6 +1465,9 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
     let mut config = Config::load(&ui.config_path);
     config.forget(name);
     save_config(ui, &config);
+    if let Some(m) = ui.monitor.borrow().as_ref() {
+        m.forget(name);
+    }
     refresh_tabs(ui);
 }
 
@@ -3324,5 +3356,22 @@ mod trackpad_tests {
         let codes: Vec<u32> = (1..=11).map(super::evdev_button).collect();
         assert_eq!(&codes[..3], [0x110, 0x112, 0x111]);
         assert_eq!(&codes[7..], [0x113, 0x114, 0x115, 0x116]);
+    }
+
+    #[test]
+    fn tab_names_keep_unsaved_driven_lending_and_chosen_machines() {
+        let saved = vec!["alice".to_string()];
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), [], None, ["carol"], Some("carol")),
+            vec!["alice", "carol"]
+        );
+        assert_eq!(
+            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), ["carol"], None),
+            vec!["alice", "bob", "carol"]
+        );
+        assert_eq!(
+            super::collect_tab_names(saved, ["alice"], Some("alice"), ["alice"], Some("alice")),
+            vec!["alice"]
+        );
     }
 }
