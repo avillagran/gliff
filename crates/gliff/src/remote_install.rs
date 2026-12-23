@@ -604,7 +604,10 @@ mod tests {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        sym.stdin.take().unwrap().write_all(b"hello").unwrap();
+        // The script refuses without reading, so it may be gone already.
+        if let Err(e) = sym.stdin.take().unwrap().write_all(b"hello") {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         assert!(!sym.wait().unwrap().success());
         assert!(!dest.exists());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
