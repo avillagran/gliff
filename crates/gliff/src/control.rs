@@ -44,6 +44,11 @@ const KEEPALIVE: Duration = Duration::from_secs(2);
 /// is dropped, so its edge stops taking the pointer to a machine that is
 /// gone without closing the connection.
 const SILENCE: Duration = Duration::from_secs(6);
+/// Most clipboard bytes sent in one message. Nothing else is written until a
+/// message is out, and the other machine speaks only when spoken to, so on a
+/// slow uplink a full [`CHUNK`] would outlast [`SILENCE`] and delay the input
+/// behind it. Each of these is acknowledged on its own.
+const UPLOAD_CHUNK: usize = 64 * 1024;
 /// How long after the pointer comes back from one side another side leaves
 /// it here, so a fast return does not carry it straight across this screen.
 const SETTLE: Duration = Duration::from_millis(350);
@@ -1368,7 +1373,7 @@ where
     shared.connected(
         side,
         Rc::new(Bridge::new(
-            Transfers::new(clip_out_tx, clipboard::Side::Client),
+            Transfers::with_chunk(clip_out_tx, clipboard::Side::Client, UPLOAD_CHUNK),
             Jobs::new(|_, _| {}),
             shared.compositor.clone(),
         )),
