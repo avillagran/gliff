@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use ssh::{
     host_key_checking_is_default, host_key_checking_is_default_output, host_key_probe_command,
-    spawn_ssh, SshTarget,
+    spawn_ssh, SshStream, SshTarget,
 };
 
 #[derive(Debug, thiserror::Error)]

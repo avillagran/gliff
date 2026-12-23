@@ -165,6 +165,7 @@ mod tests {
             crate::monitor::Settings {
                 side: "left".into(),
                 alignment: "end".into(),
+                sound: false,
             },
         );
         let text = toml::to_string(&c).unwrap();

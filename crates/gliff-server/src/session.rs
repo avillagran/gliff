@@ -5,6 +5,7 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use bytes::Bytes;
+use gliff_bridge::Bridge;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
@@ -32,7 +34,6 @@ use hypr_capture::{CaptureConfig, CaptureEvent, CaptureMode, CapturedFrame, Capt
 use hypr_input::{Axis as InAxis, Clipboard, ClipboardEvent, Input, InputCmd, InputConfig};
 use hypr_wl::Target;
 
-use crate::clipboard::Bridge;
 use crate::notify;
 
 pub struct Config {
@@ -70,7 +71,7 @@ enum Incoming {
     Error(String),
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -234,7 +235,8 @@ where
         }),
     )
     .map_err(|e| tracing::warn!(error = %e, "clipboard bridge unavailable"))
-    .ok();
+    .ok()
+    .map(Rc::new);
     let (clip_out_tx, mut clip_out_rx) = outbound_channel();
     let (report_tx, cancel_rx) = notify::start();
     let jobs = Jobs::new(move |id, progress| {
@@ -384,7 +386,7 @@ where
 }
 
 /// Read the client's Hello and check its protocol version.
-async fn handshake<R, W>(
+pub(crate) async fn handshake<R, W>(
     reader: &mut Framed<R>,
     writer: &mut Framed<W>,
 ) -> Result<(String, ClientCaps)>
@@ -407,7 +409,7 @@ where
     }
 }
 
-fn ended_by_host() -> ServerMsg {
+pub(crate) fn ended_by_host() -> ServerMsg {
     ServerMsg::error(ERROR_ENDED_BY_HOST, "The host ended the session")
 }
 
@@ -415,7 +417,7 @@ fn ended_by_host() -> ServerMsg {
 /// session cannot start when the step failed; otherwise all the client sees
 /// is the connection closing. A signal that arrived during setup is the
 /// reason given, so the client does not reconnect.
-async fn report_setup<T, W, S>(
+pub(crate) async fn report_setup<T, W, S>(
     writer: &mut Framed<W>,
     shutdown: Pin<&mut S>,
     step: Result<T>,
@@ -443,7 +445,7 @@ where
 }
 
 /// What the reader task hands the session.
-enum Inbound {
+pub(crate) enum Inbound {
     Msg(ClientMsg),
     /// A clipboard message with the chunk that followed it (empty otherwise).
     Clipboard(ClipboardMsg, Bytes),
@@ -452,7 +454,7 @@ enum Inbound {
 /// Drain the socket on its own task so a burst of input (a mouse drag) can
 /// never starve frame capture and a blocked write can never block reads.
 /// Clipboard chunks are read here so the socket stays framed.
-fn spawn_reader<R>(mut reader: Framed<R>) -> UnboundedReceiver<Inbound>
+pub(crate) fn spawn_reader<R>(mut reader: Framed<R>) -> UnboundedReceiver<Inbound>
 where
     R: AsyncRead + Unpin + 'static,
 {
@@ -567,7 +569,7 @@ const REFINE_EVERY: Duration = Duration::from_millis(200);
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 /// How long a session the host ends waits for the client to take the notice,
 /// so a dead link cannot hold the exit.
-const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
@@ -688,6 +690,8 @@ impl Session {
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
+            // Only `--control` lists the feature that sends it.
+            ClientMsg::KeyboardLocks { .. } => {}
             ClientMsg::Locks { caps, num } => {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
@@ -2547,7 +2551,6 @@ mod tests {
     #[test]
     fn served_output_ends_threads_before_the_output() {
         use std::cell::RefCell;
-        use std::rc::Rc;
 
         type Log = Rc<RefCell<Vec<&'static str>>>;
         struct Probe(&'static str, Log);

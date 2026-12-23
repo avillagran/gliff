@@ -8,13 +8,16 @@
 
 mod clipboard;
 mod clipboard_ui;
+mod control;
 mod display;
 mod keymap;
 mod monitor;
 mod net;
 mod paintable;
 mod recent;
+mod sound;
 mod theme;
+mod tray;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -93,7 +96,8 @@ struct Cli {
     /// the local compositor. Forms: a chord like `shift+escape`, `ctrl+alt+q`
     /// or `super+escape`; `double-<key>` for a double-tap (e.g.
     /// `double-escape`); or `none` to disable. The screen recaptures when you
-    /// click it again.
+    /// click it again. With `--control` it returns the pointer, and takes a
+    /// chord or `none`.
     #[arg(long, default_value = "shift+escape")]
     release_hotkey: String,
     /// Video pipeline: `gpu` (Vulkan compute + VA-API, falling back to the
@@ -101,6 +105,13 @@ struct Cli {
     /// the GLIFF_VIDEO environment variable.
     #[arg(long, value_parser = ["gpu", "cpu"])]
     video: Option<String>,
+    /// Drive another machine with this pointer and keyboard, with no window:
+    /// `SIDE:HOST`, where SIDE (`left`, `right`, `above` or `below`) is where
+    /// it sits beside this machine's screens. Push the pointer past that edge
+    /// to move onto it; cross back, or press the release hotkey, to return.
+    /// Repeat it for a machine on each side.
+    #[arg(long, value_parser = control::parse, conflicts_with_all = ["host", "connect", "headless", "output", "stdio"])]
+    control: Vec<control::Control>,
 }
 
 /// Everything the UI shares with its callbacks.
@@ -258,6 +269,24 @@ impl Session {
 
 fn main() -> glib::ExitCode {
     let cli = Cli::parse();
+    if !cli.control.is_empty() {
+        // With no window, the log is how it says what it is doing.
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+        return match control::run(
+            &cli.control,
+            &cli.server_bin,
+            &cli.release_hotkey,
+            !cli.no_clipboard,
+        ) {
+            Ok(()) => glib::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("gliff: {e:#}");
+                glib::ExitCode::FAILURE
+            }
+        };
+    }
     // Before anything can print or start a thread: with --stdio, stdout
     // carries the protocol, and ssh started us outside the desktop session.
     if cli.stdio {
@@ -435,10 +464,25 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .icon_name("emblem-system-symbolic")
         .tooltip_text("Where the other machine's screen stands")
         .build();
+    let control_btn = gtk::Button::builder()
+        .icon_name("input-mouse-symbolic")
+        .build();
+    let sound_btn = gtk::ToggleButton::builder()
+        .icon_name("audio-volume-muted-symbolic")
+        .visible(false)
+        .build();
+    let hide_btn = gtk::Button::builder()
+        .icon_name("go-bottom-symbolic")
+        .tooltip_text("Hide this window in the bar while it works in the background")
+        .visible(false)
+        .build();
     // A --stdio window is itself the other machine's screen.
     if !cli.stdio {
         header.pack_end(&monitor_btn);
+        header.pack_end(&sound_btn);
+        header.pack_end(&control_btn);
         header.pack_end(&monitor_settings_btn);
+        header.pack_end(&hide_btn);
     }
 
     let stats = gtk::Label::builder()
@@ -549,6 +593,9 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         &ui,
         &monitor_btn,
         &monitor_settings_btn,
+        &control_btn,
+        &hide_btn,
+        &sound_btn,
     ));
     refresh_tabs(&ui);
 
@@ -886,10 +933,9 @@ fn find_session(ui: &App, name: &str) -> Option<Rc<Session>> {
         .cloned()
 }
 
-/// The tabs, in order: the remembered machines as arranged, then any session
-/// not remembered yet (a first connect still in progress, or a dev
-/// `--connect`), then a machine whose screen is in use or whose tab was kept
-/// selected for it.
+/// The tabs, in order: the remembered machines as arranged, then any other
+/// in use or selected: a first connect still in progress, a dev `--connect`,
+/// a machine controlled or lending its screen before it was ever shown.
 fn tab_names(ui: &App) -> Vec<String> {
     let saved = if ui.cli.stdio {
         Vec::new()
@@ -899,11 +945,16 @@ fn tab_names(ui: &App) -> Vec<String> {
     let sessions = ui.sessions.borrow();
     let monitor = ui.monitor.borrow();
     let lending = monitor.as_ref().and_then(|m| m.running_name());
+    let driven = monitor
+        .as_ref()
+        .map(|m| m.driven_names())
+        .unwrap_or_default();
     let chosen = monitor.as_ref().and_then(|m| m.chosen());
     collect_tab_names(
         saved,
         sessions.iter().map(|s| s.name.as_str()),
         lending.as_deref(),
+        driven.iter().map(String::as_str),
         chosen.as_deref(),
     )
 }
@@ -912,9 +963,15 @@ fn collect_tab_names<'a>(
     mut names: Vec<String>,
     sessions: impl IntoIterator<Item = &'a str>,
     lending: Option<&'a str>,
+    driven: impl IntoIterator<Item = &'a str>,
     chosen: Option<&'a str>,
 ) -> Vec<String> {
-    for name in sessions.into_iter().chain(lending).chain(chosen) {
+    for name in sessions
+        .into_iter()
+        .chain(lending)
+        .chain(driven)
+        .chain(chosen)
+    {
         if !names.iter().any(|n| n == name) {
             names.push(name.to_owned());
         }
@@ -950,6 +1007,9 @@ fn refresh_tabs(ui: &Rc<App>) {
     if !has_tabs {
         show_address_bar(ui, true);
     }
+    if let Some(m) = ui.monitor.borrow().as_ref() {
+        m.update_control_button();
+    }
 }
 
 /// A machine's tab: its name, which shows that machine, and a button that
@@ -960,7 +1020,8 @@ fn refresh_tabs(ui: &Rc<App>) {
 fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
     let session = find_session(ui, name);
     let screen_in_use = ui.monitor.borrow().as_ref().is_some_and(|m| m.owns(name));
-    let running = session.is_some() || screen_in_use;
+    let driven = ui.monitor.borrow().as_ref().is_some_and(|m| m.drives(name));
+    let running = session.is_some() || screen_in_use || driven;
     // The name is a plain label and the whole tab takes the click, so no
     // part of a tab takes keyboard focus and grows a focus ring.
     let label = gtk::Label::builder()
@@ -972,7 +1033,12 @@ fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
     }
     // The slot on the right shows whether the machine is connected, and
     // turns into its button while the pointer is on it.
-    let connected = session.as_ref().is_some_and(|s| s.connected.get());
+    let connected = session.as_ref().is_some_and(|s| s.connected.get())
+        || ui
+            .monitor
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.drives_connected(name));
     let status_tip = if connected {
         "Connected"
     } else {
@@ -1055,6 +1121,10 @@ fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
                 if screen_in_use {
                     if let Some(m) = ui.monitor.borrow().clone() {
                         m.stop();
+                    }
+                } else if driven && find_session(&ui, &name).is_none() {
+                    if let Some(m) = ui.monitor.borrow().clone() {
+                        m.stop_control(&name);
                     }
                 } else if running {
                     stop_session(&ui, &name);
@@ -1260,6 +1330,11 @@ fn select_tab(ui: &Rc<App>, name: &str) {
         show_lending(ui, name);
         return;
     }
+    let driven = ui.monitor.borrow().as_ref().is_some_and(|m| m.drives(name));
+    if driven && find_session(ui, name).is_none() {
+        show_controlling(ui, name);
+        return;
+    }
     match find_session(ui, name) {
         Some(s) => {
             if s.gave_up.get() {
@@ -1286,6 +1361,22 @@ fn show_lending(ui: &Rc<App>, name: &str) {
         ui,
         &format!("{name}'s screen is in use as a screen of this computer."),
     );
+}
+
+/// Select `name`'s tab while it is driven from this computer's edge,
+/// without its session: its picture here would only take the pointer away
+/// from that edge.
+fn show_controlling(ui: &Rc<App>, name: &str) {
+    let monitor = ui.monitor.borrow().clone();
+    if let Some(m) = &monitor {
+        m.choose(name);
+    }
+    show_nothing(ui);
+    stop_session(ui, name);
+    if let Some(m) = &monitor {
+        show_status(ui, &m.control_status(name));
+    }
+    refresh_tabs(ui);
 }
 
 /// Connect to `endpoint` in a new session and show it.
@@ -3278,26 +3369,18 @@ mod trackpad_tests {
     }
 
     #[test]
-    fn tab_names_keep_unsaved_lending_and_chosen_machines() {
+    fn tab_names_keep_unsaved_driven_lending_and_chosen_machines() {
         let saved = vec!["alice".to_string()];
-        // While lending an unsaved machine whose session was stopped:
         assert_eq!(
-            super::collect_tab_names(saved.clone(), [], Some("bob"), Some("bob")),
-            vec!["alice", "bob"]
+            super::collect_tab_names(saved.clone(), [], None, ["carol"], Some("carol")),
+            vec!["alice", "carol"]
         );
-        // Switching to another machine clears chosen, but the lending tab stays:
         assert_eq!(
-            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), None),
-            vec!["alice", "bob"]
+            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), ["carol"], None),
+            vec!["alice", "bob", "carol"]
         );
-        // After stopping while bob's tab was selected, chosen keeps it for Settings / Use again:
         assert_eq!(
-            super::collect_tab_names(saved.clone(), [], None, Some("bob")),
-            vec!["alice", "bob"]
-        );
-        // Already-saved machines are not duplicated:
-        assert_eq!(
-            super::collect_tab_names(saved, ["alice"], Some("alice"), Some("alice")),
+            super::collect_tab_names(saved, ["alice"], Some("alice"), ["alice"], Some("alice")),
             vec!["alice"]
         );
     }
