@@ -1515,6 +1515,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml",
@@ -1616,6 +1617,7 @@ dependencies = [
  "gliff-sw",
  "gliff-transport",
  "gliff-vk",
+ "gliff-vnc",
  "hypr-capture",
  "hypr-edge",
  "hypr-input",
@@ -1671,6 +1673,18 @@ dependencies = [
  "gliff-va",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "gliff-vnc"
+version = "0.5.1"
+dependencies = [
+ "des 0.8.1",
+ "flate2",
+ "proptest",
+ "thiserror",
+ "tokio",
+ "xkbcommon",
 ]
 
 [[package]]

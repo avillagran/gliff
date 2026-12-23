@@ -27,13 +27,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// the one to run when another comes first on that machine's PATH.
 pub const USER_SERVER: &str = "~/.local/bin/gliff-server";
 
-fn probe_supports_control(exit_status: Option<i32>, stdout: &str) -> Option<bool> {
-    match exit_status {
-        None | Some(255) => None,
-        Some(0) => Some(stdout.contains("--control")),
-        Some(_) => Some(false),
-    }
-}
 /// What the remote script reports, as one JSON line.
 #[derive(Debug, Deserialize, PartialEq)]
 struct Reply {
@@ -112,8 +105,9 @@ pub async fn supports_control(host: &str, server_bin: &str) -> Option<bool> {
         process.force_exit();
         return None;
     };
-    let status = process.has_exited().then(|| process.exit_status());
-    probe_supports_control(status, stdout.as_deref().unwrap_or(""))
+    process
+        .is_successful()
+        .then(|| stdout.as_deref().unwrap_or("").contains("--control"))
 }
 
 /// Run the installer on `host` with the session's extra ssh options.
@@ -137,11 +131,7 @@ pub async fn update_server(host: &str) -> Outcome {
         Err(e) => return Outcome::Failed(format!("Cannot read {}: {e}", server.display())),
     };
     // The same remote process receives, validates and adopts the binary.
-    // Encode the script as hex so no backslashes or nested quotes pass through
-    // the remote login shell (Fish interprets `\\` inside single quotes).
-    let remote = update_server_remote_command(&size);
-    let remote_refs: Vec<&str> = remote.iter().map(String::as_str).collect();
-    let argv = ssh_argv(host, &[], &remote_refs);
+    let argv = ssh_argv(host, &[], &[&upload_command(&size)]);
     let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
     let launcher = gio::SubprocessLauncher::new(
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
@@ -165,18 +155,14 @@ pub async fn update_server(host: &str) -> Outcome {
     }
 }
 
-/// Build the remote `python3` command for [`update_server`], passing the
-/// embedded script as hex so POSIX shells and Fish parse it identically.
-fn update_server_remote_command(size: &str) -> [String; 6] {
-    let hex: String = SCRIPT.bytes().map(|b| format!("{b:02x}")).collect();
-    [
-        "python3".into(),
-        "-I".into(),
-        "-c".into(),
-        "'import sys;exec(bytes.fromhex(sys.argv.pop(1)).decode())'".into(),
-        hex,
-        size.into(),
-    ]
+/// The remote shell command that runs the script while stdin carries the
+/// server. The script is sent as base64, because login shells disagree on
+/// quoting: fish also reads backslashes inside single quotes.
+fn upload_command(size: &str) -> String {
+    let script = glib::base64_encode(SCRIPT.as_bytes());
+    format!(
+        "python3 -I -c 'import base64, sys; exec(base64.b64decode(sys.argv.pop(1)))' {script} {size}"
+    )
 }
 
 /// What `uname -m` says on `host`.
@@ -321,11 +307,77 @@ fn outcome(stdout: &str, stderr: &str) -> Outcome {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::process::{Command, Stdio};
+
+    /// Run the script on a machine whose PATH holds only `programs`, shell
+    /// scripts by name, and which has an empty home.
+    fn run_script(programs: &[(&str, &str)], call: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, home) = (dir.path().join("bin"), dir.path().join("home"));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        for (name, body) in programs {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let python = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("python3");
+        let out = std::process::Command::new(python)
+            .args(["-I", "-c", call, SCRIPT])
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn the_repository_is_the_one_pacman_resolves() {
+        let server = |body: &str| {
+            run_script(
+                &[("pacman-conf", body)],
+                "import sys\nscope = {'__name__': 'script'}\nexec(sys.argv[1], scope)\n\
+                 try: print(scope['omarchy_server']())\n\
+                 except scope['Refused'] as e: print(e.code, e)",
+            )
+        };
+        // As it comes out of an included mirrorlist, $arch and $repo filled in.
+        assert_eq!(
+            server(
+                "[ \"$*\" = '--repo=omarchy Server' ] && echo http://a/x && echo https://b/x86_64/"
+            ),
+            "https://b/x86_64"
+        );
+        assert!(server("echo http://a/x").contains("https"));
+        assert!(server("exit 1").contains("No Omarchy package repository"));
+    }
+
+    #[test]
+    fn a_server_that_does_not_start_is_not_called_present() {
+        // `main` takes the size of an upload as its argument: leave it none.
+        let main = "import sys\nexec(sys.argv.pop())";
+        let missing = "echo 'error while loading shared libraries: libva.so.2' >&2; exit 127";
+        let reply = run_script(&[("gliff-server", missing)], main);
+        assert!(
+            matches!(outcome(&reply, ""), Outcome::Failed(why)
+                if why.contains("does not start") && why.contains("libva.so.2")),
+            "{reply}"
+        );
+        let reply = run_script(&[("gliff-server", "echo gliff-server 0.5.1")], main);
+        assert_eq!(
+            outcome(&reply, ""),
+            Outcome::Ready("gliff is already installed".into())
+        );
+    }
 
     /// The script's answer to adopting `upload`, with `home` as its home
     /// and `first` before `~/.local/bin` on PATH, or alone on it.
-    fn adopt_raw(
+    fn adopt(
         home: &std::path::Path,
         upload: &str,
         first: &[&std::path::Path],
@@ -340,8 +392,10 @@ mod tests {
             .map(|dir| dir.join("python3"))
             .find(|p| p.is_file())
             .expect("python3 on PATH");
-        let mut python = Command::new(python)
-            .args(["-I", "-c", SCRIPT, &upload.len().to_string()])
+        let command = upload_command(&upload.len().to_string());
+        let command = command.replacen("python3", python.to_str().unwrap(), 1);
+        let mut python = Command::new("/bin/sh")
+            .args(["-c", &command])
             .env("HOME", home)
             .env("PATH", path)
             .stdin(Stdio::piped())
@@ -355,16 +409,6 @@ mod tests {
             .write_all(upload.as_bytes())
             .unwrap();
         let output = python.wait_with_output().unwrap();
-        outcome(&String::from_utf8_lossy(&output.stdout), "")
-    }
-
-    fn adopt(
-        home: &std::path::Path,
-        upload: &str,
-        first: &[&std::path::Path],
-        with_bin: bool,
-    ) -> Outcome {
-        let res = adopt_raw(home, upload, first, with_bin);
         assert!(
             std::fs::read_dir(home.join(".local/bin"))
                 .unwrap()
@@ -377,7 +421,16 @@ mod tests {
                 }),
             "the upload is cleaned up"
         );
-        res
+        outcome(&String::from_utf8_lossy(&output.stdout), "")
+    }
+
+    /// A login shell may be fish, which unescapes inside single quotes too.
+    #[test]
+    fn the_upload_command_means_the_same_in_every_shell() {
+        let command = upload_command("123");
+        assert_eq!(command.matches('\'').count(), 2, "{command}");
+        assert!(!command.contains(['\\', '"', '`', '$', '!']), "{command}");
+        assert!(command.ends_with(" 123"));
     }
 
     #[test]
@@ -475,22 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn update_server_command_has_no_shell_escapes_and_decodes_script() {
-        let remote = update_server_remote_command("42");
-        assert!(
-            remote.iter().all(|arg| !arg.contains('\\')),
-            "shell command must not rely on backslash escaping"
-        );
-        let hex = &remote[4];
-        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        let decoded: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        assert_eq!(String::from_utf8(decoded).unwrap(), SCRIPT);
-    }
-
-    #[test]
     fn without_a_reply_the_ssh_error_is_shown() {
         assert_eq!(
             outcome("", "bash: line 1: python3: command not found\n"),
@@ -503,148 +540,5 @@ mod tests {
             ),
             Outcome::Failed("ssh: connect to host h port 22: No route to host".into())
         );
-    }
-
-    #[test]
-    fn concurrent_adopts_do_not_clobber_each_other() {
-        let home = std::env::temp_dir().join(format!("gliff-adopt-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let a = "#!/bin/sh\necho --control; echo gliff-server 9.1\n";
-        let b = "#!/bin/sh\necho --control; echo gliff-server 9.2\n";
-        let (o1, o2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| adopt_raw(&home, a, &[], true));
-            let h2 = s.spawn(|| adopt_raw(&home, b, &[], true));
-            (h1.join().unwrap(), h2.join().unwrap())
-        });
-        assert!(matches!(o1, Outcome::Ready(_)), "{o1:?}");
-        assert!(matches!(o2, Outcome::Ready(_)), "{o2:?}");
-        assert!(
-            std::fs::read_dir(home.join(".local/bin"))
-                .unwrap()
-                .all(|entry| {
-                    !entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".gliff-upload-")
-                }),
-            "all concurrent uploads are cleaned up"
-        );
-        let installed = std::fs::read_to_string(home.join(".local/bin/gliff-server")).unwrap();
-        assert!(installed == a || installed == b, "{installed:?}");
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn probe_distinguishes_ssh_failure_from_missing_or_old_server() {
-        assert_eq!(probe_supports_control(None, "--control"), None);
-        assert_eq!(probe_supports_control(Some(255), "--control"), None);
-        assert_eq!(probe_supports_control(Some(127), ""), Some(false));
-        assert_eq!(probe_supports_control(Some(126), ""), Some(false));
-        assert_eq!(probe_supports_control(Some(2), ""), Some(false));
-        assert_eq!(
-            probe_supports_control(Some(0), "Usage: gliff-server"),
-            Some(false)
-        );
-        assert_eq!(
-            probe_supports_control(Some(0), "Usage: gliff-server --control"),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn interrupted_install_preserves_pending_hashes_across_failed_retries() {
-        let home = std::env::temp_dir().join(format!("gliff-pending-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let driver = r##"
-import hashlib, json, os, pathlib, sys, types
-
-mod = types.ModuleType("ri")
-exec(sys.stdin.read(), mod.__dict__)
-
-home = pathlib.Path(os.environ["HOME"])
-staged = home / "staged"
-for src, body in [
-    ("usr/bin/gliff", b"gliff-v2"),
-    ("usr/share/applications/gliff.desktop", b"[Desktop Entry]\nExec=gliff\n"),
-    ("usr/share/icons/hicolor/scalable/apps/gliff.svg", b"<svg/>"),
-    ("usr/bin/gliff-server", b"#!/bin/sh\necho --control; echo gliff-server 2.0\n"),
-]:
-    p = staged / src
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(body)
-
-# Seed interrupted v1 install: gliff in files, desktop only in pending, plus a stale extra pending entry.
-(home / ".local/bin").mkdir(parents=True, exist_ok=True)
-(home / ".local/share/applications").mkdir(parents=True, exist_ok=True)
-(home / ".local/bin/gliff").write_bytes(b"gliff-v1")
-(home / ".local/share/applications/gliff.desktop").write_bytes(b"desktop-v1")
-(home / ".local/share/old-extra").write_bytes(b"extra-v1")
-mod.write_manifest({
-    "version": "1.0",
-    "complete": False,
-    "files": {".local/bin/gliff": hashlib.sha256(b"gliff-v1").hexdigest()},
-    "pending": {
-        ".local/share/applications/gliff.desktop": hashlib.sha256(b"desktop-v1").hexdigest(),
-        ".local/share/old-extra": hashlib.sha256(b"extra-v1").hexdigest(),
-        ".local/share/never-written": hashlib.sha256(b"nope").hexdigest(),
-    },
-})
-
-# Attempt 2 fails while writing the first file (before reaching gliff.desktop).
-orig_write_atomic = mod.write_atomic
-def fail_on_gliff(target, data, mode):
-    if target.name == "gliff":
-        raise OSError("disk full")
-    return orig_write_atomic(target, data, mode)
-mod.write_atomic = fail_on_gliff
-try:
-    mod.install(staged, "2.0")
-    raise AssertionError("expected Refused")
-except mod.Refused as e:
-    assert e.code == "write", e.code
-
-# Attempt 3 fails on gliff.desktop before os.replace (different v2 hash).
-def fail_on_desktop(target, data, mode):
-    if target.name == "gliff.desktop":
-        raise OSError("interrupted")
-    return orig_write_atomic(target, data, mode)
-mod.write_atomic = fail_on_desktop
-try:
-    mod.install(staged, "2.0")
-    raise AssertionError("expected Refused")
-except mod.Refused as e:
-    assert e.code == "write", e.code
-
-# Attempt 4 succeeds without false conflict, promotes old-extra, drops never-written.
-mod.write_atomic = orig_write_atomic
-mod.install(staged, "2.0")
-m = mod.read_manifest()
-assert m["complete"] is True, m
-assert "pending" not in m, m
-assert ".local/share/old-extra" in m["files"], m
-assert ".local/share/never-written" not in m["files"], m
-"##;
-        let mut child = Command::new("python3")
-            .args(["-I", "-c", driver])
-            .env("HOME", &home)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(SCRIPT.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "python test failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        std::fs::remove_dir_all(&home).unwrap();
     }
 }

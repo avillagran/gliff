@@ -1071,9 +1071,6 @@ async fn link(
     }
 }
 
-/// Keep a connection to a machine that runs RDP or RustDesk, reconnecting
-/// with backoff, until its login is refused: trying a refused password
-/// again would only lock the account.
 /// Keep `fingerprint` as `host`'s certificate in the config, as the window
 /// does after showing it, so later runs refuse another.
 fn keep_certificate(host: &str, fingerprint: &str) {
@@ -1087,6 +1084,9 @@ fn keep_certificate(host: &str, fingerprint: &str) {
     }
 }
 
+/// Keep a connection to a machine that runs RDP or RustDesk, reconnecting
+/// with backoff, until its login is refused: trying a refused password
+/// again would only lock the account.
 async fn foreign_link(
     side: Side,
     host: String,

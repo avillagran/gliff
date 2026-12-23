@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 import pathlib
-import platform
 import re
 import shutil
 import signal
@@ -24,7 +23,6 @@ import sys
 import tempfile
 import urllib.request
 
-PACMAN_CONF = pathlib.Path("/etc/pacman.conf")
 KEYRING = pathlib.Path("/etc/pacman.d/gnupg")
 HOME = pathlib.Path.home()
 MANIFEST = HOME / ".local/share/gliff/user-install.json"
@@ -51,22 +49,22 @@ def reply(**fields):
     print(json.dumps(fields), flush=True)
 
 
+def run(argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=60, **kw)
+
+
 def omarchy_server():
-    """The first Server of the [omarchy] section, with $repo and $arch filled in."""
-    section = None
-    for raw in PACMAN_CONF.read_text().splitlines():
-        line = raw.split("#", 1)[0].strip()
-        m = re.fullmatch(r"\[(.+)\]", line)
-        if m:
-            section = m[1]
-            continue
-        m = re.fullmatch(r"Server\s*=\s*(\S+)", line)
-        if section == "omarchy" and m:
-            url = m[1].replace("$repo", "omarchy").replace("$arch", platform.machine())
-            if not url.startswith("https://"):
-                raise Refused("repository", "The Omarchy repository does not use https")
+    """The first https server of the [omarchy] repository, as pacman resolves it."""
+    try:
+        servers = run(["pacman-conf", "--repo=omarchy", "Server"]).stdout.split()
+    except FileNotFoundError:
+        raise Refused("repository", "pacman is missing on that machine") from None
+    if not servers:
+        raise Refused("repository", "No Omarchy package repository is configured in /etc/pacman.conf")
+    for url in servers:
+        if url.startswith("https://"):
             return url.rstrip("/")
-    raise Refused("repository", "No Omarchy package repository is configured in /etc/pacman.conf")
+    raise Refused("repository", "The Omarchy repository does not use https")
 
 
 def fetch(url, limit):
@@ -78,10 +76,6 @@ def fetch(url, limit):
     if len(data) > limit:
         raise Refused("download", "Download larger than expected")
     return data
-
-
-def run(argv, **kw):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60, **kw)
 
 
 def package_entry(db):
@@ -176,39 +170,9 @@ def write_manifest(manifest):
     write_atomic(MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
 
 
-def mapping(manifest, key):
-    value = manifest.get(key)
-    return (
-        {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str) and v}
-        if isinstance(value, dict)
-        else {}
-    )
-
-
 def owned_hashes(manifest, dest):
     """The contents gliff may have left at `dest`, finished or not."""
-    return {
-        h
-        for h in (mapping(manifest, "files").get(dest), mapping(manifest, "pending").get(dest))
-        if h
-    }
-
-
-def verify_owned_file(manifest, dest):
-    """Return the digest of an existing gliff-owned file at `dest`, None if
-    absent, or raise Refused('conflict', ...) if a foreign file is there."""
-    target = HOME / dest
-    if not os.path.lexists(target):
-        return None
-    meta = target.lstat()
-    current = (
-        digest(target)
-        if stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-        else None
-    )
-    if current is None or current not in owned_hashes(manifest, dest):
-        raise Refused("conflict", f"~/{dest} already exists and was not installed by gliff")
-    return current
+    return {h for h in (manifest.get("files", {}).get(dest), manifest.get("pending", {}).get(dest)) if h}
 
 
 def unfinished(manifest):
@@ -233,27 +197,17 @@ def install(staged, version):
     gliff-server is written last, so until it is in place the client keeps
     offering that retry."""
     manifest = read_manifest()
-    files = mapping(manifest, "files")
-    pending = mapping(manifest, "pending")
     for dest in FILES.values():
-        current = verify_owned_file(manifest, dest)
-        if current is not None:
-            files[dest] = current
-        else:
-            pending.pop(dest, None)
-    for dest in list(pending):
-        if dest not in FILES.values():
-            target = HOME / dest
-            if os.path.lexists(target):
-                meta = target.lstat()
-                if (
-                    stat.S_ISREG(meta.st_mode)
-                    and meta.st_uid == os.getuid()
-                    and digest(target) == pending[dest]
-                ):
-                    files[dest] = pending[dest]
-            del pending[dest]
-    manifest = {"version": version, "complete": False, "files": files, "pending": pending}
+        target = HOME / dest
+        if not os.path.lexists(target):
+            continue
+        meta = target.lstat()
+        ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                and digest(target) in owned_hashes(manifest, dest))
+        if not ours:
+            raise Refused("conflict", f"~/{dest} already exists and was not installed by gliff")
+    manifest = {"version": version, "complete": False,
+                "files": dict(manifest.get("files", {})), "pending": {}}
     for source, dest in FILES.items():
         data = (staged / source).read_bytes()
         if source.endswith(".desktop"):
@@ -269,8 +223,21 @@ def install(staged, version):
         manifest["files"][dest] = manifest["pending"].pop(dest)
         write_manifest(manifest)
     manifest["complete"] = True
-    manifest.pop("pending", None)
+    del manifest["pending"]
     write_manifest(manifest)
+
+
+def why_broken(server):
+    """Why `server` does not start, or None when it does. A shell gives a
+    program that lacks a library the same status as one it cannot find."""
+    try:
+        r = run([server, "--version"])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    if r.returncode == 0:
+        return None
+    lines = r.stderr.strip().splitlines()
+    return lines[-1] if lines else f"exit status {r.returncode}"
 
 
 def check_upload(upload, size):
@@ -323,28 +290,20 @@ def install_lock():
 
 def adopt_verified(upload, version):
     manifest = read_manifest()
-    files = mapping(manifest, "files")
-    pending = mapping(manifest, "pending")
-    current = verify_owned_file(manifest, SERVER)
-    if current is not None:
-        files[SERVER] = current
-    else:
-        pending.pop(SERVER, None)
     target = HOME / SERVER
+    if os.path.lexists(target):
+        meta = target.lstat()
+        ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                and digest(target) in owned_hashes(manifest, SERVER))
+        if not ours:
+            raise Refused("conflict", f"~/{SERVER} already exists and was not installed by gliff")
     data = upload.read_bytes()
-    pending[SERVER] = hashlib.sha256(data).hexdigest()
+    files = dict(manifest.get("files", {}))
+    pending = {SERVER: hashlib.sha256(data).hexdigest()}
     write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
     write_atomic(target, data, 0o755)
-    files[SERVER] = pending.pop(SERVER)
-    complete = not pending and (
-        manifest.get("complete", True)
-        or set(files) == {SERVER}
-        or all(d in files for d in FILES.values())
-    )
-    done = {"version": version, "complete": complete, "files": files}
-    if pending:
-        done["pending"] = pending
-    write_manifest(done)
+    files[SERVER] = pending[SERVER]
+    write_manifest({"version": version, "complete": True, "files": files})
 
 
 def interrupted_upload(_signal, _frame):
@@ -361,7 +320,12 @@ def main():
         return adopt(size)
     found = shutil.which("gliff-server")
     if found and not unfinished(read_manifest()):
-        return reply(ok=True, status="present", path=found)
+        broken = why_broken(found)
+        if broken is None:
+            return reply(ok=True, status="present", path=found)
+        # Installing again mends only a copy of gliff's own.
+        if pathlib.Path(found) != HOME / FILES["usr/bin/gliff-server"]:
+            raise Refused("broken", f"{found} is installed there but does not start: {broken}")
     if not (shutil.which("Hyprland") or shutil.which("hyprctl")):
         raise Refused("hyprland", "gliff needs Hyprland on that machine")
     for tool in ["bsdtar", "gpg", "ldd"]:
