@@ -34,10 +34,16 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
+
+/// The client drives key repeat: the server uploads a non-repeating
+/// virtual-keyboard keymap so network jitter cannot cause runaway remote
+/// repeats, and the client forwards local auto-repeat presses as
+/// `ClientMsg::Key { pressed: true }` for an already-held keycode.
+pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -53,6 +59,10 @@ pub const ERROR_NO_CODEC: u16 = 3;
 /// output, or the video, capture or input pipeline failed to start. It is
 /// outside the incompatible range, so a client may reconnect.
 pub const ERROR_SETUP: u16 = 256;
+/// The host ended the session on purpose, so the client should not reconnect
+/// it on its own. Clients that predate this code treat it like any non-fatal
+/// error and reconnect.
+pub const ERROR_ENDED_BY_HOST: u16 = 257;
 
 pub fn is_incompatible(code: u16) -> bool {
     (1..256).contains(&code)
@@ -248,6 +258,9 @@ pub enum ClientMsg {
         mime_types: Vec<String>,
         #[n(2)]
         files: Vec<ClipboardFile>,
+        /// Latest server selection processed by the client UI. Older clients omit it.
+        #[n(3)]
+        seen_server: Option<u32>,
     },
     #[n(9)]
     ClipboardRequest {
@@ -418,6 +431,9 @@ pub enum ServerMsg {
         mime_types: Vec<String>,
         #[n(2)]
         files: Vec<ClipboardFile>,
+        /// Reserved for symmetry with client offers. Servers leave it absent.
+        #[n(3)]
+        seen_server: Option<u32>,
     },
     #[n(6)]
     ClipboardRequest {
@@ -528,10 +544,12 @@ macro_rules! clipboard_bridge {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     } => $msg::ClipboardOffer {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     },
                     ClipboardMsg::Request { id, serial, item } => {
                         $msg::ClipboardRequest { id, serial, item }
@@ -561,10 +579,12 @@ macro_rules! clipboard_bridge {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     } => ClipboardMsg::Offer {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     },
                     $msg::ClipboardRequest { id, serial, item } => {
                         ClipboardMsg::Request { id, serial, item }
@@ -659,6 +679,7 @@ mod tests {
         let msgs = vec![
             ClipboardMsg::Offer {
                 serial: 4,
+                seen_server: Some(3),
                 mime_types: vec!["image/png".into()],
                 files: vec![ClipboardFile {
                     path: "a/b.txt".into(),
@@ -793,6 +814,10 @@ mod tests {
                 "8202860102f5818400000a0a18641832",
             ),
             (ServerMsg::error(ERROR_VERSION, "m"), "82098301616d01"),
+            (
+                ServerMsg::error(ERROR_ENDED_BY_HOST, "m"),
+                "820983190101616d01",
+            ),
         ];
         for (msg, bytes) in server {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");
@@ -1008,6 +1033,7 @@ mod tests {
         use crate::clipboard::{MAX_FILE_ENTRIES, MAX_FILE_PATH_BYTES};
         let path_len = MAX_FILE_PATH_BYTES / MAX_FILE_ENTRIES;
         let offer = ClientMsg::ClipboardOffer {
+            seen_server: Some(u32::MAX),
             serial: u32::MAX,
             mime_types: crate::clipboard::TEXT_MIMES
                 .iter()
@@ -1022,6 +1048,16 @@ mod tests {
                 .collect(),
         };
         assert!(minicbor::to_vec(&offer).unwrap().len() <= crate::frame::MAX_FRAME_BODY);
+    }
+
+    #[test]
+    fn an_offer_from_an_older_client_has_seen_nothing() {
+        // [8, [7, ["x"], []]]: a client offer from before `seen_server`.
+        let old = [0x82, 0x08, 0x83, 0x07, 0x81, 0x61, b'x', 0x80];
+        let ClientMsg::ClipboardOffer { seen_server, .. } = minicbor::decode(&old).unwrap() else {
+            panic!("not a clipboard offer");
+        };
+        assert_eq!(seen_server, None);
     }
 
     /// The shape every new field takes: an optional enum appended last.
