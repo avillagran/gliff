@@ -4,9 +4,11 @@
 //! crosses into.
 
 use std::future::Future;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 
 use gliff_proto::{
     ClientMsg, OutputInfo as ProtoOutput, ServerMsg, SessionInfo, FEATURE_KEYBOARD_LOCKS,
@@ -18,6 +20,11 @@ use hypr_input::{Axis as InAxis, Input, InputCmd, InputConfig, InputEvent};
 use hypr_wl::Target;
 
 use crate::session::{ended_by_host, handshake, now_ms, report_setup, END_NOTICE_TIMEOUT};
+
+/// How long the client may say nothing. It pings every two seconds and gives
+/// a link up after six, so one that is silent for longer is gone, and the keys
+/// and buttons it held are to be let go.
+const CLIENT_SILENCE: Duration = Duration::from_secs(10);
 
 pub async fn run<R, W>(
     rd: R,
@@ -99,14 +106,16 @@ where
             features: vec![FEATURE_KEYBOARD_LOCKS.into()],
         })
         .await?;
+    let mut heard = Instant::now();
     loop {
         let msg = tokio::select! {
-            msg = reader.read_msg::<ClientMsg>() => msg,
+            msg = unless_silent(heard, reader.read_msg::<ClientMsg>()) => msg?,
             () = &mut shutdown => {
                 end_by_host(&mut writer).await;
                 break;
             }
         };
+        heard = Instant::now();
         let msg = match msg {
             Ok(msg) => msg,
             Err(gliff_transport::Error::Closed) => break,
@@ -157,8 +166,31 @@ where
     Ok(())
 }
 
+/// What `read` gives, or an error once the client has been silent for
+/// [`CLIENT_SILENCE`] since `heard`.
+async fn unless_silent<T>(heard: Instant, read: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout_at(heard + CLIENT_SILENCE, read)
+        .await
+        .context("the client stopped answering")
+}
+
 /// Tell the client that this machine ended the control.
 async fn end_by_host<W: AsyncWrite + Unpin>(writer: &mut Framed<W>) {
     tracing::info!("control ended by signal");
     let _ = tokio::time::timeout(END_NOTICE_TIMEOUT, writer.write_msg(&ended_by_host())).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_given_up_and_a_late_message_is_not_lost() {
+        let heard = Instant::now();
+        let silent = unless_silent(heard, std::future::pending::<()>()).await;
+        assert!(silent.is_err());
+        assert_eq!(heard.elapsed(), CLIENT_SILENCE);
+        // What had arrived by the time this looks still counts.
+        assert_eq!(unless_silent(heard, async { 7 }).await.unwrap(), 7);
+    }
 }
