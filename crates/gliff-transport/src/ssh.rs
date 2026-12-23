@@ -5,7 +5,8 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
@@ -126,9 +127,12 @@ pub fn spawn_ssh_with_options(
                 break;
             }
             let chunk = &buf[..n];
-            let _ = io::Write::write_all(&mut io::stderr(), chunk);
-            let mut dst = captured_task.lock().unwrap_or_else(|e| e.into_inner());
-            append_bounded_tail(&mut dst, chunk, STDERR_CAPTURE_LIMIT);
+            append_bounded_tail(
+                &mut captured_task.lock().unwrap_or_else(|e| e.into_inner()),
+                chunk,
+                STDERR_CAPTURE_LIMIT,
+            );
+            let _ = terminal().try_send(chunk.to_vec());
         }
     });
     Ok(SshStream {
@@ -140,6 +144,27 @@ pub fn spawn_ssh_with_options(
             task,
         },
     })
+}
+
+/// Where ssh's stderr goes to reach the client's terminal.
+fn terminal() -> &'static SyncSender<Vec<u8>> {
+    static TERMINAL: OnceLock<SyncSender<Vec<u8>>> = OnceLock::new();
+    TERMINAL.get_or_init(|| forward_to(io::stderr()))
+}
+
+/// Write what is sent to `out` on a thread of its own, so a terminal that
+/// takes no output holds up neither the session nor its timers. Output that
+/// does not fit in the queue meanwhile is for the sender to drop.
+fn forward_to(mut out: impl io::Write + Send + 'static) -> SyncSender<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+    let _ = std::thread::Builder::new()
+        .name("gliff-ssh-stderr".into())
+        .spawn(move || {
+            for chunk in rx {
+                let _ = out.write_all(&chunk);
+            }
+        });
+    tx
 }
 
 fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) {
@@ -232,7 +257,8 @@ pub fn fallback_ssh_target(target: &SshTarget) -> Option<SshFallback> {
     if probe_port(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family) != PortState::Open {
         return None;
     }
-    let already_known = host_in_known_hosts(&view.hostname, &view.known_hosts_files);
+    let already_known =
+        view.known_hosts_elsewhere || host_in_known_hosts(&view.hostname, &view.known_hosts_files);
     let mut fallback = target.clone();
     fallback.host = host;
     fallback.ssh_args.push("-p".into());
@@ -446,7 +472,8 @@ struct CmdOutput {
     stderr: Vec<u8>,
 }
 
-/// Run a short subprocess with piped stdout/stderr and a hard wall-clock limit.
+/// Run a short subprocess with piped stdout/stderr and a hard wall-clock limit,
+/// which covers the pipes as well as the process.
 fn run_cmd_with_timeout(mut cmd: std::process::Command, timeout: Duration) -> Option<CmdOutput> {
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -454,18 +481,8 @@ fn run_cmd_with_timeout(mut cmd: std::process::Command, timeout: Duration) -> Op
         .stderr(std::process::Stdio::piped())
         .spawn()
         .ok()?;
-    let mut stdout_pipe = child.stdout.take()?;
-    let mut stderr_pipe = child.stderr.take()?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let stdout = drain(child.stdout.take()?);
+    let stderr = drain(child.stderr.take()?);
     let deadline = Instant::now() + timeout;
     let mut sleep_ms = 1u64;
     let status = loop {
@@ -487,13 +504,51 @@ fn run_cmd_with_timeout(mut cmd: std::process::Command, timeout: Duration) -> Op
             }
         }
     };
-    let stdout = out_reader.join().ok()?;
-    let stderr = err_reader.join().ok()?;
-    status.map(|status| CmdOutput {
+    let status = status?;
+    let pipes_by = Instant::now() + PIPE_GRACE;
+    Some(CmdOutput {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.take(pipes_by),
+        stderr: stderr.take(pipes_by),
     })
+}
+
+/// How long the pipes of a command that ended may stay open. A helper it left
+/// running, such as one a `Match exec` started, can hold them for good.
+const PIPE_GRACE: Duration = Duration::from_millis(250);
+
+/// A pipe being read to its end on a thread of its own.
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (done, ended) = mpsc::channel();
+    let into = buf.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            into.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&chunk[..n]);
+        }
+        let _ = done.send(());
+    });
+    Drain { buf, ended }
+}
+
+impl Drain {
+    /// What the pipe gave until its end, or until `deadline`.
+    fn take(self, deadline: Instant) -> Vec<u8> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = self.ended.recv_timeout(left);
+        std::mem::take(&mut self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// Effective configuration and debug trace from `ssh -G`.
@@ -577,6 +632,24 @@ fn split_host_port(destination: &str) -> (String, Option<u16>) {
     }
 }
 
+/// `destination` with the port gliff-osx and gliff-win serve in place of its
+/// own, in a form that can be typed; `None` when it already names that port.
+pub fn on_gliff_port(destination: &str) -> Option<String> {
+    let plain = destination
+        .strip_prefix("ssh://")
+        .map_or(destination, |rest| rest.split('/').next().unwrap_or(rest));
+    let (host, port) = split_host_port(plain);
+    if port == Some(GLIFF_ALT_SSH_PORT) {
+        return None;
+    }
+    let (user, host) = host.split_at(host.rfind('@').map_or(0, |at| at + 1));
+    Some(if host.contains(':') {
+        format!("{user}[{host}]:{GLIFF_ALT_SSH_PORT}")
+    } else {
+        format!("{user}{host}:{GLIFF_ALT_SSH_PORT}")
+    })
+}
+
 /// Whether an `ssh://` URI specifies an explicit port (`ssh://user@host:22` or
 /// `ssh://[::1]:22`).
 fn ssh_uri_has_port(destination: &str) -> bool {
@@ -642,49 +715,69 @@ fn section_sets_port(lines: &[String], start_line: usize) -> bool {
 /// (including `Port 22`), which `ssh -G` stdout cannot distinguish from the
 /// default port 22.
 fn config_sets_port(stderr: &str, read_file: impl Fn(&Path) -> Option<String>) -> bool {
-    let mut cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
-    for raw_line in stderr.lines() {
-        let line = raw_line.trim();
-        let (path, start_line) =
-            if let Some(path) = line.strip_prefix("debug1: Reading configuration data ") {
-                (Path::new(path.trim()), 0usize)
-            } else {
-                let Some(rest) = line
-                    .strip_prefix("debug1: ")
-                    .or_else(|| line.strip_prefix("debug3: "))
-                else {
-                    continue;
-                };
-                let Some((path_str, after_line)) = rest.rsplit_once(" line ") else {
-                    continue;
-                };
-                let Some((num_str, action)) = after_line.split_once(": ") else {
-                    continue;
-                };
-                let matched = action.starts_with("Applying options for ")
-                    || action.starts_with("Matched ")
-                    || action.starts_with("matched ");
-                if !matched {
-                    continue;
-                }
-                let Ok(line_no) = num_str.parse::<usize>() else {
-                    continue;
-                };
-                // `line_no` is 1-based and points at the `Host`/`Match` header;
-                // scan directives starting on the following line (`line_no`).
-                (Path::new(path_str.trim()), line_no)
+    let mut files: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let sets_port = |files: &HashMap<PathBuf, Vec<String>>, path: &Path, start: usize| {
+        files.get(path).is_some_and(|l| section_sets_port(l, start))
+    };
+    // The criteria of the `Match` being tried. ssh reports each one it meets,
+    // and only then whether all of them did.
+    let mut trying: Option<&str> = None;
+    for line in stderr.lines().map(str::trim) {
+        if let Some(path) = line.strip_prefix("debug1: Reading configuration data ") {
+            let path = Path::new(path.trim());
+            if let Some(text) = read_file(path) {
+                files.insert(path.into(), text.lines().map(str::to_owned).collect());
+            }
+            if sets_port(&files, path, 0) {
+                return true;
+            }
+        } else if let Some(rest) = line.strip_prefix("debug2: checking match for '") {
+            trying = rest.rsplit_once("' host ").map(|(criteria, _)| criteria);
+        } else if line == "debug2: match not found" {
+            trying = None;
+        } else if line == "debug2: match found" {
+            // The trace names no line for some criteria, such as `all`, so
+            // the block is found by its text.
+            let Some(criteria) = trying.take() else {
+                continue;
             };
-        let lines = cache.entry(path.to_path_buf()).or_insert_with(|| {
-            read_file(path).map(|text| text.lines().map(str::to_owned).collect())
-        });
-        if lines
-            .as_deref()
-            .is_some_and(|l| section_sets_port(l, start_line))
+            let found = files.values().any(|lines| {
+                lines.iter().enumerate().any(|(i, l)| {
+                    match_criteria(l).is_some_and(|c| same_words(c, criteria))
+                        && section_sets_port(lines, i + 1)
+                })
+            });
+            if found {
+                return true;
+            }
+        } else if let Some((path, number)) = line
+            .strip_prefix("debug1: ")
+            .and_then(|l| l.split_once(": Applying options for "))
+            .and_then(|(at, _)| at.rsplit_once(" line "))
         {
-            return true;
+            // The number is 1-based and points at the `Host` header, so the
+            // section starts at that index.
+            let Ok(start) = number.parse::<usize>() else {
+                continue;
+            };
+            if sets_port(&files, Path::new(path), start) {
+                return true;
+            }
         }
     }
     false
+}
+
+/// What follows `Match` on a line that has one.
+fn match_criteria(line: &str) -> Option<&str> {
+    let keyword = ssh_config_keyword(line)?;
+    keyword
+        .eq_ignore_ascii_case("match")
+        .then(|| line.trim()[keyword.len()..].trim_start_matches([' ', '\t', '=']))
+}
+
+fn same_words(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
 }
 
 /// Whether `ssh_args` choose a port: `-p N`, `-pN`, `-o Port=N` or `-oPort N`.
@@ -725,7 +818,10 @@ struct SshConfigView {
     /// from here directly, so probing it means nothing.
     proxied: bool,
     address_family: AddressFamily,
+    /// Every file the known-hosts options may name; see [`known_hosts_paths`].
     known_hosts_files: Vec<PathBuf>,
+    /// Known hosts may also be somewhere this cannot look.
+    known_hosts_elsewhere: bool,
 }
 
 impl SshConfigView {
@@ -738,6 +834,7 @@ impl SshConfigView {
         let (mut hostname, mut port, mut proxied) = (None, None, false);
         let mut address_family = AddressFamily::Any;
         let mut known_hosts_files = Vec::new();
+        let mut known_hosts_elsewhere = false;
         for line in output.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
@@ -755,14 +852,13 @@ impl SshConfigView {
                     };
                 }
                 "userknownhostsfile" | "globalknownhostsfile" => {
-                    for token in value.split_whitespace() {
-                        if token.eq_ignore_ascii_case("none") {
-                            continue;
-                        }
-                        if let ExpandedPath::Path(p) = expand_ssh_path(token, home) {
-                            known_hosts_files.push(p);
-                        }
+                    match known_hosts_paths(value, home) {
+                        Some(paths) => known_hosts_files.extend(paths),
+                        None => known_hosts_elsewhere = true,
                     }
+                }
+                "knownhostscommand" => {
+                    known_hosts_elsewhere |= !value.eq_ignore_ascii_case("none");
                 }
                 _ => {}
             }
@@ -774,8 +870,36 @@ impl SshConfigView {
             proxied,
             address_family,
             known_hosts_files,
+            known_hosts_elsewhere,
         })
     }
+}
+
+/// The files a known-hosts option of `ssh -G` may name, or `None` when that
+/// cannot be told. ssh prints the paths unquoted with a space between them,
+/// so a path with spaces looks like several: every run of neighbouring words
+/// is a candidate. One that is no file does no harm, and the real paths are
+/// always among them.
+fn known_hosts_paths(value: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
+    const MOST_WORDS: usize = 16;
+    let words: Vec<&str> = value.split(' ').collect();
+    if words.len() > MOST_WORDS {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for from in 0..words.len() {
+        if !words[from].starts_with(['/', '~']) {
+            continue;
+        }
+        for to in from..words.len() {
+            match expand_ssh_path(&words[from..=to].join(" "), home) {
+                ExpandedPath::Path(p) => paths.push(p),
+                ExpandedPath::Unexpandable => return None,
+            }
+        }
+    }
+    let named = words.iter().any(|w| !w.eq_ignore_ascii_case("none"));
+    (!named || !paths.is_empty()).then_some(paths)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -940,8 +1064,10 @@ mod tests {
                 address_family: AddressFamily::Inet,
                 known_hosts_files: vec![
                     PathBuf::from("/home/me/.ssh/known_hosts"),
+                    PathBuf::from("/home/me/.ssh/known_hosts /etc/ssh/kh"),
                     PathBuf::from("/etc/ssh/kh"),
                 ],
+                known_hosts_elsewhere: false,
             })
         );
         let jumped = "hostname 10.0.0.2\nport 22\nproxyjump bastion\n";
@@ -1048,16 +1174,133 @@ debug1: /tmp/ssh_config line 9: Applying options for *
 
         let stderr_match = "\
 debug1: Reading configuration data /tmp/ssh_config
+debug2: checking match for 'host match22' host match22 originally match22
 debug3: /tmp/ssh_config line 7: matched 'host \"match22\"'
+debug2: match found
 debug1: /tmp/ssh_config line 9: Applying options for *
 ";
         assert!(config_sets_port(stderr_match, read));
+
+        // One criterion that holds is not the whole block.
+        let stderr_partial = "\
+debug1: Reading configuration data /tmp/ssh_config
+debug2: checking match for 'host match22' host match22 originally match22
+debug3: /tmp/ssh_config line 7: matched 'host \"match22\"'
+debug2: match not found
+";
+        assert!(!config_sets_port(stderr_partial, read));
 
         let global_cfg = "Port=22\nHost foo\n  HostName 127.0.0.1\n";
         let stderr_global = "debug1: Reading configuration data /tmp/global_cfg\n";
         assert!(config_sets_port(stderr_global, |p| {
             (p == Path::new("/tmp/global_cfg")).then(|| global_cfg.to_owned())
         }));
+    }
+
+    /// The build machines do not all have OpenSSH.
+    fn installed(program: &str) -> bool {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+    }
+
+    /// What the real ssh reports, rather than a copy of its trace.
+    #[test]
+    fn only_match_blocks_that_apply_choose_the_port() {
+        if !installed("ssh") {
+            return;
+        }
+        let sets_port = |config: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            io::Write::write_all(&mut file, config.as_bytes()).unwrap();
+            let args = ["-F", file.path().to_str().unwrap(), "-l", "me"].map(String::from);
+            let out = ssh_config_verbose(&args, "box").expect("ssh -G");
+            config_sets_port(&out.stderr, |p| std::fs::read_to_string(p).ok())
+        };
+        assert!(sets_port("Match host box user me\n  Port 22\n"));
+        assert!(sets_port("Match all\n  Port 22\n"));
+        assert!(!sets_port("Match host * user bob\n  Port 22\n"));
+        assert!(!sets_port(
+            "Match host box exec \"false\"\n  Port 22\nMatch host box\n  Compression no\n"
+        ));
+    }
+
+    #[test]
+    fn known_hosts_paths_with_spaces_are_looked_in() {
+        if !installed("ssh-keygen") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known hosts");
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+        std::fs::write(&file, format!("box {key}\n")).unwrap();
+        // As `ssh -G` prints two files, the first with a space in its name.
+        let config = format!(
+            "hostname box\nport 22\nuserknownhostsfile {} /nonexistent/kh2\n",
+            file.display()
+        );
+        let view = SshConfigView::parse(&config).unwrap();
+        assert!(!view.known_hosts_elsewhere);
+        assert!(host_in_known_hosts("box", &view.known_hosts_files));
+        assert!(!host_in_known_hosts("other", &view.known_hosts_files));
+
+        let elsewhere = |line: &str| {
+            SshConfigView::parse(&format!("hostname box\nport 22\n{line}\n"))
+                .unwrap()
+                .known_hosts_elsewhere
+        };
+        assert!(elsewhere("userknownhostsfile /keys/%h"));
+        assert!(elsewhere("userknownhostsfile relative"));
+        assert!(elsewhere("knownhostscommand /usr/bin/keys %H"));
+        assert!(!elsewhere("userknownhostsfile none"));
+    }
+
+    #[test]
+    fn a_helper_left_behind_does_not_hold_a_command_up() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; sleep 5 &"]);
+        let started = Instant::now();
+        let out = run_cmd_with_timeout(cmd, Duration::from_secs(4)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_takes_nothing_does_not_hold_the_session_up() {
+        struct Stuck(mpsc::Receiver<()>);
+        impl io::Write for Stuck {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_hold, held) = mpsc::channel();
+        let terminal = forward_to(Stuck(held));
+        let sent = (0..1000)
+            .filter(|_| terminal.try_send(vec![b'x']).is_ok())
+            .count();
+        assert!((64..=65).contains(&sent), "{sent}");
+    }
+
+    #[test]
+    fn destinations_move_to_the_gliff_port() {
+        let at = |d: &str| on_gliff_port(d);
+        assert_eq!(at("me@mac").as_deref(), Some("me@mac:2222"));
+        assert_eq!(at("mac:22").as_deref(), Some("mac:2222"));
+        assert_eq!(at("::1").as_deref(), Some("[::1]:2222"));
+        assert_eq!(at("me@[fe80::1]:22").as_deref(), Some("me@[fe80::1]:2222"));
+        assert_eq!(at("ssh://me@mac:22/").as_deref(), Some("me@mac:2222"));
+        assert_eq!(at("ssh://[::1]").as_deref(), Some("[::1]:2222"));
+        assert_eq!(at("mac:2222"), None);
+        for d in ["me@mac", "::1", "me@[fe80::1]:22"] {
+            assert_eq!(split_host_port(&at(d).unwrap()).1, Some(2222), "{d}");
+        }
     }
 
     #[test]

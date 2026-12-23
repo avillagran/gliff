@@ -23,8 +23,8 @@ use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::{
-    fallback_ssh_target, spawn_ssh, spawn_ssh_with_options, ssh_auth_probe, Framed, SshAuthInfo,
-    SshStream, SshTarget,
+    fallback_ssh_target, on_gliff_port, spawn_ssh, spawn_ssh_with_options, ssh_auth_probe, Framed,
+    SshAuthInfo, SshStream, SshTarget,
 };
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -170,10 +170,13 @@ fn diagnose_ssh_failure(
     if exit_code == Some(COMMAND_NOT_FOUND)
         || lower.contains("is not recognized as an internal or external command")
     {
-        return Some(SshFailure::Fatal(format!(
-            "gliff-server is not installed on the remote machine \
-             (if it runs gliff-win or gliff-osx alongside system SSH, connect to {host}:2222)"
-        )));
+        let mut message = "gliff-server is not installed on the remote machine".to_string();
+        if let Some(there) = on_gliff_port(host) {
+            message.push_str(&format!(
+                " (if it runs gliff-win or gliff-osx alongside system SSH, connect to {there})"
+            ));
+        }
+        return Some(SshFailure::Fatal(message));
     }
     if lower.contains("permission denied (") {
         if lower.contains("publickey") {
@@ -189,12 +192,13 @@ fn diagnose_ssh_failure(
             "SSH authentication failed (check username and SSH keys)".into(),
         ));
     }
-    if lower.contains("remote host identification has changed")
-        || lower.contains("host key verification failed")
-    {
-        if fallback_tofu_blocked {
+    let key_changed = lower.contains("remote host identification has changed");
+    if key_changed || lower.contains("host key verification failed") {
+        // Connecting there on purpose trusts an unknown key, never a changed one.
+        let there = on_gliff_port(host).filter(|_| fallback_tofu_blocked && !key_changed);
+        if let Some(there) = there {
             return Some(SshFailure::Fatal(format!(
-                "Host answered on port 2222 with an unknown key — connect as {host}:2222 to trust it"
+                "Host answered on port 2222 with an unknown key — connect as {there} to trust it"
             )));
         }
         return Some(SshFailure::Fatal(
@@ -1922,6 +1926,21 @@ mod session_tests {
                 must_not_probe,
             ),
             Some(SshFailure::Fatal(m)) if m.contains("mybox:2222")
+        ));
+        // A key that changed is not one to trust by connecting again.
+        assert!(matches!(
+            diagnose_ssh_failure(
+                "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
+                Some(255),
+                "mybox",
+                true,
+                must_not_probe,
+            ),
+            Some(SshFailure::Fatal(m)) if m.contains("known_hosts") && !m.contains("2222")
+        ));
+        assert!(matches!(
+            diagnose_ssh_failure("", Some(127), "mac:2222", false, must_not_probe),
+            Some(SshFailure::Fatal(m)) if !m.contains("2222")
         ));
         assert!(matches!(
             diagnose_ssh_failure("", Some(127), "mac", false, must_not_probe),

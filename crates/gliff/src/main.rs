@@ -1265,8 +1265,8 @@ fn offer_ssh_key_setup(ui: Rc<App>, s: Rc<Session>) {
         dialog.set_default_response(Some("create"));
         dialog.set_close_response("cancel");
         let response = dialog.choose_future(Some(&ui.window)).await;
-        ui.ssh_key_prompt_open.set(false);
         if response != "create" {
+            ui.ssh_key_prompt_open.set(false);
             let pending: Vec<Rc<Session>> = ui
                 .sessions
                 .borrow()
@@ -1300,6 +1300,9 @@ fn offer_ssh_key_setup(ui: Rc<App>, s: Rc<Session>) {
             .await
             .map_err(|_| "background task failed".to_string())
             .and_then(|r| r);
+        // Only now: a tab that found the key missing meanwhile is among those
+        // below, and needs no dialog of its own.
+        ui.ssh_key_prompt_open.set(false);
         let pending_after: Vec<Rc<Session>> = ui
             .sessions
             .borrow()
