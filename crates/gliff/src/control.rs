@@ -5,7 +5,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -21,6 +25,7 @@ use gliff_transport::Framed;
 use gliff_transport::{spawn_ssh, SshStream, SshTarget};
 use hypr_edge::{EdgeCmd, EdgeConfig, EdgeEvent, Edges, Side};
 use hypr_input::{Clipboard, ClipboardEvent};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use xkbcommon::xkb;
@@ -999,6 +1004,47 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// When a link's last bytes arrived. Kept per byte rather than per message,
+/// so a clipboard chunk that takes longer than [`SILENCE`] on a slow link
+/// does not pass for a machine that is gone.
+#[derive(Clone)]
+struct Heard(Arc<Mutex<Instant>>);
+
+impl Heard {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn mark(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+}
+
+/// Marks [`Heard`] each time bytes arrive.
+struct Listen<R> {
+    inner: R,
+    heard: Heard,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Listen<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.heard.mark();
+        }
+        read
+    }
+}
+
 enum Incoming {
     Ping(u64),
     EndedByHost(String),
@@ -1090,7 +1136,11 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut reader = Framed::new(stdout);
+    let heard = Heard::new();
+    let mut reader = Framed::new(Listen {
+        inner: stdout,
+        heard: heard.clone(),
+    });
     let mut writer = Framed::new(stdin);
     let _ = tokio::time::timeout(KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
     let first_keymap = keymap.borrow_and_update().clone();
@@ -1158,14 +1208,15 @@ where
         )),
     );
     // Read complete messages (including clipboard payloads) on a separate task
-    // so a stalled clipboard chunk never blocks outgoing input or `SILENCE`.
+    // so a stalled clipboard chunk never blocks outgoing input or the silence
+    // check, which counts the bytes `Listen` sees rather than whole messages.
     let (mut incoming, _reader_guard) = spawn_reader(reader);
     let mut keymap_alive = true;
     // The last layout and locks written. Keymaps and locks reach this loop by
     // separate ways, so the locks are written again after each keymap: a
     // layout the old keymap lacked would otherwise have been dropped.
     let mut locks: Option<ClientMsg> = None;
-    let mut heard = Instant::now();
+    heard.mark();
     let mut keepalive = tokio::time::interval(keepalive_every);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1195,7 +1246,7 @@ where
                 Err(_) => keymap_alive = false,
             },
             read = incoming.recv() => {
-                heard = Instant::now();
+                heard.mark();
                 match read {
                     Some(Ok(Some(Incoming::Ping(t)))) => {
                         write(&mut writer, &ClientMsg::Pong { t }).await?;
@@ -1488,6 +1539,87 @@ mod tests {
         server.await.unwrap();
         assert_eq!(ended, SessionEnd::EndedByHost("host stopped".into()));
         assert!(up_rx.recv().await.unwrap().extent.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_slow_clipboard_chunk_keeps_the_link_up() {
+        use tokio::io::AsyncWriteExt;
+
+        // The chunk takes twice the limit, with no gap near it.
+        const LIMIT: Duration = Duration::from_millis(1000);
+        const STEP: Duration = Duration::from_millis(50);
+        const STEPS: usize = 40;
+
+        let (c2s_w, _c2s_r) = tokio::io::duplex(64 * 1024);
+        let (mut s2c_w, s2c_r) = tokio::io::duplex(4096);
+        let (_km_tx, mut km_rx) = watch::channel(String::from("xkb"));
+        let (up_tx, _up_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared::default();
+        let server = tokio::spawn(async move {
+            Framed::new(&mut s2c_w)
+                .write_msg(&ServerMsg::HelloAck {
+                    version: PROTOCOL_VERSION,
+                    session: gliff_proto::SessionInfo {
+                        headless: false,
+                        output: "eDP-1".into(),
+                    },
+                    outputs: vec![gliff_proto::OutputInfo {
+                        name: "eDP-1".into(),
+                        width: 1920,
+                        height: 1080,
+                        scale_milli: 1000,
+                    }],
+                    features: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let payload = vec![0u8; 1024];
+            let mut frame = Vec::new();
+            Framed::new(&mut frame)
+                .write_msg_with_payloads(
+                    &ServerMsg::ClipboardData {
+                        id: 1,
+                        offset: 0,
+                        data_len: payload.len() as u32,
+                        done: true,
+                    },
+                    &[&payload],
+                )
+                .await
+                .unwrap();
+            for piece in frame.chunks(frame.len().div_ceil(STEPS)) {
+                tokio::time::sleep(STEP).await;
+                if s2c_w.write_all(piece).await.is_err() {
+                    return false;
+                }
+            }
+            Framed::new(&mut s2c_w)
+                .write_msg(&ServerMsg::Error {
+                    code: gliff_proto::ERROR_ENDED_BY_HOST,
+                    message: "chunk done".into(),
+                    version: None,
+                })
+                .await
+                .unwrap();
+            true
+        });
+
+        let ended = session_io(
+            Side::Right,
+            s2c_r,
+            c2s_w,
+            &mut km_rx,
+            &up_tx,
+            &mut out_rx,
+            &shared,
+            STEP,
+            LIMIT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended, SessionEnd::EndedByHost("chunk done".into()));
+        assert!(server.await.unwrap());
     }
 
     #[test]
