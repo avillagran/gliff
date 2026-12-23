@@ -131,9 +131,7 @@ pub async fn update_server(host: &str) -> Outcome {
         Err(e) => return Outcome::Failed(format!("Cannot read {}: {e}", server.display())),
     };
     // The same remote process receives, validates and adopts the binary.
-    // Quote the embedded program as one argument to the remote shell.
-    let script = format!("'{}'", SCRIPT.replace('\'', "'\\''"));
-    let argv = ssh_argv(host, &[], &["python3", "-I", "-c", &script, &size]);
+    let argv = ssh_argv(host, &[], &[&upload_command(&size)]);
     let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
     let launcher = gio::SubprocessLauncher::new(
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
@@ -155,6 +153,16 @@ pub async fn update_server(host: &str) -> Outcome {
             Outcome::Failed("The upload timed out".into())
         }
     }
+}
+
+/// The remote shell command that runs the script while stdin carries the
+/// server. The script is sent as base64, because login shells disagree on
+/// quoting: fish also reads backslashes inside single quotes.
+fn upload_command(size: &str) -> String {
+    let script = glib::base64_encode(SCRIPT.as_bytes());
+    format!(
+        "python3 -I -c 'import base64, sys; exec(base64.b64decode(sys.argv.pop(1)))' {script} {size}"
+    )
 }
 
 /// What `uname -m` says on `host`.
@@ -318,8 +326,10 @@ mod tests {
             .map(|dir| dir.join("python3"))
             .find(|p| p.is_file())
             .expect("python3 on PATH");
-        let mut python = Command::new(python)
-            .args(["-I", "-c", SCRIPT, &upload.len().to_string()])
+        let command = upload_command(&upload.len().to_string());
+        let command = command.replacen("python3", python.to_str().unwrap(), 1);
+        let mut python = Command::new("/bin/sh")
+            .args(["-c", &command])
             .env("HOME", home)
             .env("PATH", path)
             .stdin(Stdio::piped())
@@ -346,6 +356,15 @@ mod tests {
             "the upload is cleaned up"
         );
         outcome(&String::from_utf8_lossy(&output.stdout), "")
+    }
+
+    /// A login shell may be fish, which unescapes inside single quotes too.
+    #[test]
+    fn the_upload_command_means_the_same_in_every_shell() {
+        let command = upload_command("123");
+        assert_eq!(command.matches('\'').count(), 2, "{command}");
+        assert!(!command.contains(['\\', '"', '`', '$', '!']), "{command}");
+        assert!(command.ends_with(" 123"));
     }
 
     #[test]
