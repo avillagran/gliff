@@ -43,7 +43,9 @@ const STDERR_LINES: usize = 4;
 /// the remote login shell would not keep.
 ///
 /// Each run holds a shared lock on `.users` while it lasts, and `.muted` says
-/// that gliff muted the output, not its user. Both change under `.lock`.
+/// that gliff muted the output, not its user. Both change under `.lock`. The
+/// last run goes by `.muted` as it is then: a later run may have muted an
+/// output that this one found muted by its user.
 const REMOTE_SCRIPT: &str = r#"command -v pw-record >/dev/null || { echo "pw-record (PipeWire) is not installed there" >&2; exit 127; }
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 sink=$(pactl get-default-sink 2>/dev/null)
@@ -58,7 +60,7 @@ ours=; [ -e "$run.muted" ] && ours=1
 flock -u 9
 pw-record "$@" -P "{ stream.capture.sink = true }" - 8>&- 9>&- &
 rec=$!
-restore() { kill $rec 2>/dev/null; flock 9; flock -u 8; [ "$ours" ] && flock -n -x 8 && { rm -f "$run.muted"; pactl set-sink-mute "$sink" 0; }; }
+restore() { kill $rec 2>/dev/null; flock 9; flock -u 8; flock -n -x 8 && [ -e "$run.muted" ] && { rm -f "$run.muted"; pactl set-sink-mute "$sink" 0; }; }
 trap restore EXIT
 trap exit HUP INT TERM PIPE
 for i in 1 2 3 4 5 6 7 8 9 10; do pactl list short sinks 2>/dev/null | grep -F "$sink" | grep -q RUNNING && break; sleep 0.2; done
@@ -309,6 +311,20 @@ esac
         remote.hang_up(first);
         assert_eq!(remote.muted(), "yes", "the second run still plays here");
         remote.hang_up(second);
+        assert_eq!(remote.muted(), "no");
+    }
+
+    #[test]
+    fn a_run_that_found_the_output_muted_unmutes_it_for_a_later_one() {
+        let remote = Remote::new("yes");
+        let first = remote.listen(1);
+        // The user unmutes it, and the second run mutes it again.
+        std::fs::write(remote.path("mute"), "no").unwrap();
+        let second = remote.listen(2);
+        remote.until("the output to be muted", || remote.muted() == "yes");
+        remote.hang_up(second);
+        assert_eq!(remote.muted(), "yes", "the first run still plays here");
+        remote.hang_up(first);
         assert_eq!(remote.muted(), "no");
     }
 
