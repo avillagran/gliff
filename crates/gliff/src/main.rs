@@ -2053,7 +2053,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     show_disconnected(&ui, &s);
                     give_up(&ui, &s);
                     if matches!(s.endpoint, Endpoint::Stdio(_)) {
-                        fail_stdio(&ui, &message);
+                        ui.window.close();
                     }
                     return glib::ControlFlow::Break;
                 }
