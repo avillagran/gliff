@@ -54,6 +54,9 @@ pub struct InputConfig {
     pub output: String,
     /// Full xkb keymap text (format v1). `None` uses the compositor default.
     pub keymap: Option<String>,
+    /// Disable auto-repeat on the virtual keyboard's XKB keymap and synthesize
+    /// repeats from duplicate `Key { pressed: true }` events sent by the client.
+    pub disable_repeat: bool,
 }
 
 impl InputConfig {
@@ -62,6 +65,7 @@ impl InputConfig {
             target: Target::default(),
             output: output.into(),
             keymap: None,
+            disable_repeat: false,
         }
     }
 }
@@ -90,9 +94,14 @@ pub enum InputCmd {
         stop: bool,
     },
     SetKeymap(String),
+    /// Set Caps Lock and Num Lock to the client's.
+    SetLocks {
+        caps: bool,
+        num: bool,
+    },
     /// Lock the keymap's layout `layout` and exactly the modifiers named in
     /// `locked`, leaving held ones as they are.
-    SetLocks {
+    SetKeyboardLocks {
         layout: u32,
         locked: Vec<String>,
     },
