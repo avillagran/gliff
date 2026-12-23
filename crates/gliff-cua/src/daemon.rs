@@ -44,6 +44,8 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the proxy may keep answering after the client closed its input.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
+/// How long a client that stopped reading may hold up the end of its session.
+const CLIENT_FLUSH_WAIT: Duration = Duration::from_millis(500);
 /// How long a proxy that closed its stdout gets to report its exit status.
 const PROXY_EXIT_WAIT: Duration = Duration::from_secs(1);
 const STDERR_TAIL: usize = 20;
@@ -626,7 +628,8 @@ impl CuaManager {
         enum End {
             /// The client closed its input and the proxy had its grace.
             Drained,
-            /// The proxy closed its output.
+            /// The proxy closed its output, or exited with a client that did
+            /// not take the rest of it.
             ProxyClosed,
         }
         let outcome = {
@@ -643,6 +646,7 @@ impl CuaManager {
             };
             tokio::pin!(to_proxy, from_proxy);
             let mut drain_until: Option<Instant> = None;
+            let mut proxy_exited = false;
             let mut config_tick = tokio::time::interval(CONFIG_WATCH);
             config_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             config_tick.tick().await;
@@ -666,8 +670,16 @@ impl CuaManager {
                             break Err(CuaError::Stopped.into());
                         }
                     }
+                    // A client that stopped reading would keep `from_proxy`
+                    // from ever seeing the end of a proxy that is gone.
+                    _ = child.wait(), if !proxy_exited => {
+                        proxy_exited = true;
+                        drain_until.get_or_insert_with(|| Instant::now() + DRAIN_GRACE);
+                    }
                     _ = sleep_until(drain_until.unwrap_or_else(Instant::now)),
-                        if drain_until.is_some() => break Ok(End::Drained),
+                        if drain_until.is_some() => {
+                        break Ok(if proxy_exited { End::ProxyClosed } else { End::Drained });
+                    }
                 }
             }
         };
@@ -692,7 +704,12 @@ impl CuaManager {
             Err(e) => Err(e),
         };
         let _ = child.kill().await;
-        let _ = writer.flush().await;
+        // The caller stops the daemon after this returns, so a client that no
+        // longer reads must not keep it here, least of all once the session
+        // was cut.
+        if outcome.is_ok() {
+            let _ = timeout(CLIENT_FLUSH_WAIT, writer.flush()).await;
+        }
         outcome
     }
 
@@ -1776,7 +1793,7 @@ case "$1" in
         ;;
     mcp)
         env > "$0.mcp-env"
-        if [ -n "$FAKE_MCP_FAIL" ]; then
+        if [ -e "$0.mcp-fail" ]; then
             echo "mcp: lost the daemon" >&2
             exit 3
         fi
@@ -2065,25 +2082,22 @@ esac
         #[tokio::test]
         async fn a_failing_proxy_is_an_error() {
             let _lock = SPAWN_LOCK.lock().await;
-            let fx = fixture(
-                PermissionMode::Standard,
-                vec![("FAKE_MCP_FAIL".into(), "1".into())],
-            );
+            let fx = fixture(PermissionMode::Standard, Vec::new());
+            std::fs::write(fx.script.with_extension("mcp-fail"), b"").unwrap();
+            // The client's input stays open, so only the proxy ends this.
+            let (_client, reader) = tokio::io::duplex(64);
             let mut out = Vec::new();
             let err = timeout(
                 Duration::from_secs(10),
                 fx.mgr
-                    .handle_exec_command(CuaCommand::Mcp, tokio::io::empty(), &mut out),
+                    .handle_exec_command(CuaCommand::Mcp, reader, &mut out),
             )
             .await
-            .unwrap();
-            // The proxy exits at once: either before the client's EOF
-            // grace ran out (an error), or the grace won the race.
-            if let Err(err) = err {
-                let msg = format!("{err:#}");
-                assert!(msg.contains("cua-driver mcp exited"), "{msg}");
-                assert!(msg.contains("lost the daemon"), "{msg}");
-            }
+            .unwrap()
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("cua-driver mcp exited"), "{msg}");
+            assert!(msg.contains("lost the daemon"), "{msg}");
             fx.mgr.stop().await;
         }
 
@@ -2457,6 +2471,89 @@ esac
             // Cleanup must NOT bump `cua-stop-gen` again, or it would cut a
             // newly reconnected session that started at `gen_after_kill`.
             assert_eq!(read_stop_generation(fx.mgr.paths()), gen_after_kill);
+        }
+
+        /// Takes writes but never finishes a flush, as the stdout of an ssh
+        /// session does once its client stops reading.
+        struct StalledClient;
+
+        impl AsyncWrite for StalledClient {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stalled_client_does_not_keep_the_driver_running() {
+            let _lock = SPAWN_LOCK.lock().await;
+            let fx = fixture(PermissionMode::Standard, Vec::new());
+            let (mut client, reader) = tokio::io::duplex(64);
+            client.write_all(b"hello\n").await.unwrap();
+            let mgr = fx.mgr.clone();
+            let bridge =
+                tokio::spawn(async move { mgr.run_mcp_bridge(reader, StalledClient).await });
+            let started = Instant::now() + Duration::from_secs(10);
+            while !fx.script.with_extension("mcp-env").exists() {
+                assert!(Instant::now() < started, "the proxy never started");
+                sleep(Duration::from_millis(20)).await;
+            }
+
+            // Another process turns computer use off in cua.json.
+            let mut cfg = fx.mgr.config().unwrap();
+            cfg.enabled = false;
+            cfg.save(&fx.mgr.paths().config_file).unwrap();
+
+            let err = timeout(Duration::from_secs(10), bridge)
+                .await
+                .expect("the stalled client held the session open")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_STOPPED);
+            assert!(fx.mgr.inner.daemon.lock().await.is_none());
+            wait_until_quiet(fx.mgr.endpoint()).await;
+
+            // The same client closing its input also ends the session.
+            cfg.enabled = true;
+            cfg.save(&fx.mgr.paths().config_file).unwrap();
+            timeout(
+                Duration::from_secs(10),
+                fx.mgr.run_mcp_bridge(&b"hello\n"[..], StalledClient),
+            )
+            .await
+            .expect("the stalled client held the drained session open")
+            .unwrap();
+            assert!(fx.mgr.inner.daemon.lock().await.is_none());
+
+            // So does the proxy failing while the client's input stays open.
+            std::fs::write(fx.script.with_extension("mcp-fail"), b"").unwrap();
+            let (_client, reader) = tokio::io::duplex(64);
+            let err = timeout(
+                Duration::from_secs(10),
+                fx.mgr.run_mcp_bridge(reader, StalledClient),
+            )
+            .await
+            .expect("the stalled client hid the proxy's exit")
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("lost the daemon"), "{err:#}");
+            assert!(fx.mgr.inner.daemon.lock().await.is_none());
         }
 
         #[tokio::test]
