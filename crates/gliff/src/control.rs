@@ -1289,6 +1289,8 @@ async fn session(
         child: _child,
         stdin,
         stdout,
+        // Reaches the terminal on its own.
+        stderr: _,
     } = spawn_ssh(target).context("start ssh")?;
     converse(side, stdout, stdin, keymap, up, shared, PACE).await
 }
