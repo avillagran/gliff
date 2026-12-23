@@ -425,9 +425,17 @@ impl Shared {
 
     fn on_peer(&self, side: Side, msg: ClipboardMsg, payload: Bytes) {
         if let ClipboardMsg::Offer {
-            mime_types, files, ..
+            serial,
+            mime_types,
+            files,
+            ..
         } = &msg
         {
+            // Also for an offer not taken below: the server compares what a
+            // later copy from here had seen with the last one it made.
+            if let Some(bridge) = self.bridges.borrow().get(&side) {
+                bridge.saw_server_offer(*serial);
+            }
             if !mime_types.is_empty() || !files.is_empty() {
                 self.holder.set(Some(side));
                 if self.selection.borrow_mut().take().is_some() {
@@ -1131,7 +1139,7 @@ where
     let (clip_out_tx, mut clip_out) = outbound_channel();
     shared.connected(
         side,
-        Rc::new(Bridge::new(
+        Rc::new(Bridge::for_client(
             Transfers::new(clip_out_tx, clipboard::Side::Client),
             Jobs::new(|_, _| {}),
             shared.compositor.clone(),
@@ -1307,7 +1315,7 @@ mod tests {
             let mut peers = Vec::new();
             for side in [Side::Left, Side::Right] {
                 let (tx, rx) = outbound_channel();
-                shared.connected(side, Rc::new(Bridge::new(
+                shared.connected(side, Rc::new(Bridge::for_client(
                     Transfers::new(tx, clipboard::Side::Client),
                     Jobs::new(|_, _| {}),
                     None,
@@ -1328,6 +1336,60 @@ mod tests {
                 assert!(matches!(message, ClipboardMsg::Offer { mime_types, files, .. } if mime_types.is_empty() && files.is_empty()));
             }
         }).await;
+    }
+
+    #[tokio::test]
+    async fn offers_say_which_copy_of_the_other_machine_they_follow() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let shared = Shared::default();
+                let (tx, mut sent) = outbound_channel();
+                let bridge = Bridge::for_client(
+                    Transfers::new(tx, clipboard::Side::Client),
+                    Jobs::new(|_, _| {}),
+                    None,
+                );
+                shared.connected(Side::Left, Rc::new(bridge));
+                let copy = || {
+                    shared.on_compositor(ClipboardEvent::Selection {
+                        mime_types: vec!["text/plain".into()],
+                    })
+                };
+                let theirs = |serial, mime_types| {
+                    let offer = ClipboardMsg::Offer {
+                        serial,
+                        seen_server: None,
+                        mime_types,
+                        files: Vec::new(),
+                    };
+                    shared.on_peer(Side::Left, offer, Bytes::new());
+                };
+                let mut next = async || match sent.recv().await.unwrap().0 {
+                    ClipboardMsg::Offer {
+                        seen_server,
+                        mime_types,
+                        ..
+                    } => (seen_server, mime_types.is_empty()),
+                    other => panic!("{other:?}"),
+                };
+                // Before anything was copied there. A copy made there
+                // meanwhile makes that machine ignore this offer.
+                copy();
+                assert_eq!(next().await, (Some(0), false));
+                // Its copy arrives: ours is withdrawn, and the next follows it.
+                theirs(1, vec!["text/plain".into()]);
+                assert_eq!(next().await, (Some(1), true));
+                copy();
+                assert_eq!(next().await, (Some(1), false));
+                // A copy there with nothing to offer counts too, though the
+                // clipboard here stays as it is.
+                theirs(2, Vec::new());
+                assert_eq!(shared.holder.get(), None);
+                copy();
+                assert_eq!(next().await, (Some(2), false));
+            })
+            .await;
     }
 
     #[test]

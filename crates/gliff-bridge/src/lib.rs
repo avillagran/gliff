@@ -66,9 +66,14 @@ pub struct Bridge {
     remote: Rc<RefCell<RemoteOffer>>,
     /// Bumped per selection so a slow offer build for a stale one is dropped.
     selection_gen: Rc<Cell<u64>>,
+    /// The server's last offer that reached this client, sent along with ours
+    /// so the server can tell a copy that crossed its own; `None` on the
+    /// server.
+    seen_server: Cell<Option<u32>>,
 }
 
 impl Bridge {
+    /// The server's end.
     pub fn new(transfers: Transfers, jobs: Jobs, compositor: Option<Rc<Clipboard>>) -> Self {
         Self {
             transfers,
@@ -77,7 +82,23 @@ impl Bridge {
             local: Rc::default(),
             remote: Rc::default(),
             selection_gen: Rc::new(Cell::new(0)),
+            seen_server: Cell::new(None),
         }
+    }
+
+    /// The client's end. Its owner reports each offer of the server with
+    /// [`Bridge::saw_server_offer`].
+    pub fn for_client(transfers: Transfers, jobs: Jobs, compositor: Option<Rc<Clipboard>>) -> Self {
+        Self {
+            seen_server: Cell::new(Some(0)),
+            ..Self::new(transfers, jobs, compositor)
+        }
+    }
+
+    /// The server's offer `serial` got here, whether or not it is taken:
+    /// selections made from now on are newer.
+    pub fn saw_server_offer(&self, serial: u32) {
+        self.seen_server.set(Some(serial));
     }
 
     /// A message from the peer.
@@ -206,6 +227,7 @@ impl Bridge {
                         None
                     }
                 });
+        let seen_server = self.seen_server.get();
         let transfers = self.transfers.clone();
         let local = self.local.clone();
         let selection_gen = self.selection_gen.clone();
@@ -222,7 +244,7 @@ impl Bridge {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial: gen as u32,
-                    seen_server: None,
+                    seen_server,
                     mime_types: offered,
                     files: entries,
                 })
