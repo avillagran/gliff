@@ -210,10 +210,6 @@ impl Instance {
     }
 
     /// Apply a monitor rule for `name`, placed where Hyprland finds room.
-    /// A legacy (hyprlang) config takes the `monitor` keyword; a Lua config
-    /// rejects keywords and takes the same rule through `eval hl.monitor`.
-    /// Hyprland 0.57 removed the `keyword` request entirely, answering it
-    /// with "unknown request".
     pub fn set_monitor_mode(
         &self,
         name: &str,
@@ -228,7 +224,8 @@ impl Instance {
     /// Apply a monitor rule for `name` at `position`: `auto`, a side such as
     /// `auto-right`, or `XxY`. A legacy (hyprlang) config takes the `monitor`
     /// keyword; a Lua config rejects keywords and takes the same rule
-    /// through `eval hl.monitor`.
+    /// through `eval hl.monitor`. Hyprland 0.57 removed the `keyword`
+    /// request entirely, answering it with "unknown request".
     pub fn set_monitor_rule(
         &self,
         name: &str,

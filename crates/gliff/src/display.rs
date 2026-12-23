@@ -39,6 +39,8 @@ pub struct Target {
     pub host: String,
     /// The other machine's gliff.
     pub remote_bin: String,
+    /// A specific connector on the receiving machine, when requested.
+    pub output: Option<String>,
 }
 
 type ProbeFinish = Box<dyn FnOnce(Option<Vec<u8>>)>;
@@ -109,6 +111,7 @@ impl Display {
         let target = Target {
             host: target.host.clone(),
             remote_bin: target.remote_bin.clone(),
+            output: target.output.clone(),
         };
         let host = target.host.clone();
         let side = side.to_owned();
@@ -508,8 +511,9 @@ fn read_stderr_lines(stderr: impl Read, said: &Arc<Mutex<Vec<String>>>) {
 }
 
 /// Runs on the other machine as `sh -c` with its gliff as `$1` and this
-/// machine's name as `$2`. A gliff that knows `--stdio` takes the stream
-/// itself. An older one gets `ssh` on its PATH replaced by a relay: `ssh -G`
+/// machine's name as `$2`. When given a connector in `$3`, require the peer
+/// to support it so a different screen cannot be taken by mistake. A gliff
+/// that knows `--stdio` takes the stream itself. An older one gets `ssh` on its PATH replaced by a relay: `ssh -G`
 /// config probes (gliff >= 0.4.2) exit immediately without touching the
 /// stream, while the session call relays fds 3 and 4 and closes the window
 /// when the stream ends, as `--stdio` does. Its window is made fullscreen
@@ -520,7 +524,15 @@ fn read_stderr_lines(stderr: impl Read, said: &Arc<Mutex<Vec<String>>>) {
 /// on the CPU.
 ///
 /// It must hold no `'` or `\`, which the remote login shell would not keep.
-const REMOTE_SCRIPT: &str = r#"if "$1" --help 2>/dev/null | grep -q -- --stdio; then exec "$1" --stdio --fullscreen; fi
+const REMOTE_SCRIPT: &str = r#"if [ -n "$3" ]; then
+  if ! command -v "$1" >/dev/null 2>&1; then exit 127; fi
+  if ! "$1" --help 2>/dev/null | grep -q -- --fullscreen-output; then
+    echo "Update Gliff on the receiving machine to select a display connector" >&2
+    exit 2
+  fi
+  exec "$1" --stdio --fullscreen-output "$3"
+fi
+if "$1" --help 2>/dev/null | grep -q -- --stdio; then exec "$1" --stdio --fullscreen; fi
 d=$(mktemp -d) || exit 1
 cleanup() { rm -rf -- "$d"; }
 trap cleanup EXIT
@@ -618,6 +630,10 @@ fn ssh_command(target: &Target, accept_new_host_key: bool) -> Command {
         .args(["sh", "-c", &format!("'{REMOTE_SCRIPT}'"), "gliff"])
         .arg(&target.remote_bin)
         .arg(this_machine());
+    if let Some(output) = &target.output {
+        // OpenSSH sends command arguments to the remote shell as text.
+        cmd.arg(format!("'{}'", output.replace('\'', "'\\''")));
+    }
     cmd
 }
 
@@ -901,6 +917,7 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
         let target = Target {
             host: "new-host".into(),
             remote_bin: "gliff".into(),
+            output: None,
         };
         let with_default: Vec<_> = ssh_command(&target, true)
             .get_args()
@@ -919,6 +936,18 @@ got=$( printf "from-client\n" | "$1" -T -- example gliff-server -G )
         assert!(!with_override
             .iter()
             .any(|a| a.contains("StrictHostKeyChecking")));
+
+        // The connector goes last, quoted for the remote shell.
+        let on_output = Target {
+            output: Some("HDMI-A-1".into()),
+            ..target
+        };
+        let args: Vec<_> = ssh_command(&on_output, false)
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(args.last().unwrap(), "'HDMI-A-1'");
+        assert_eq!(args.len(), with_override.len() + 1);
     }
 
     #[test]

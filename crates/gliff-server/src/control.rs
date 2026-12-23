@@ -147,6 +147,7 @@ where
         let msg = tokio::select! {
             msg = unless_silent(heard, msg_rx.recv()) => msg?,
             () = &mut shutdown => {
+                let _ = input.send(InputCmd::ReleaseAll);
                 end_by_host(&mut writer).await;
                 break;
             }
@@ -252,6 +253,7 @@ async fn end_by_host<W: AsyncWrite + Unpin>(writer: &mut Framed<W>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gliff_proto::ERROR_ENDED_BY_HOST;
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_client_is_given_up_and_a_late_message_is_not_lost() {
@@ -274,5 +276,37 @@ mod tests {
         };
         assert!(answer(&mut writer, &pong).await.is_err());
         assert_eq!(started.elapsed(), CLIENT_SILENCE);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_handshake_notifies_client_and_exits() {
+        let (_client_rd, server_rd) = tokio::io::duplex(256);
+        let (server_wr, client_wr) = tokio::io::duplex(256);
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::task::spawn_local(run(
+                    server_rd,
+                    server_wr,
+                    Target::default(),
+                    Side::Right,
+                    async move {
+                        let _ = rx.await;
+                    },
+                ));
+                let _ = tx.send(());
+                task.await.unwrap().unwrap();
+                let mut client = Framed::new(client_wr);
+                let msg: ServerMsg = client.read_msg().await.unwrap();
+                assert!(matches!(
+                    msg,
+                    ServerMsg::Error {
+                        code: ERROR_ENDED_BY_HOST,
+                        ..
+                    }
+                ));
+            })
+            .await;
     }
 }

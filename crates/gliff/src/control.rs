@@ -5,7 +5,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -22,7 +26,7 @@ use gliff_transport::Framed;
 use gliff_transport::{spawn_ssh, SshStream, SshTarget};
 use hypr_edge::{EdgeCmd, EdgeConfig, EdgeEvent, Edges, Side};
 use hypr_input::{Clipboard, ClipboardEvent};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use xkbcommon::xkb;
@@ -44,6 +48,11 @@ const KEEPALIVE: Duration = Duration::from_secs(2);
 /// is dropped, so its edge stops taking the pointer to a machine that is
 /// gone without closing the connection.
 const SILENCE: Duration = Duration::from_secs(6);
+/// Most clipboard bytes sent in one message. Nothing else is written until a
+/// message is out, and the other machine speaks only when spoken to, so on a
+/// slow uplink a full [`CHUNK`] would outlast [`SILENCE`] and delay the input
+/// behind it. Each of these is acknowledged on its own.
+const UPLOAD_CHUNK: usize = 64 * 1024;
 /// How long after the pointer comes back from one side another side leaves
 /// it here, so a fast return does not carry it straight across this screen.
 const SETTLE: Duration = Duration::from_millis(350);
@@ -68,6 +77,17 @@ fn still_returning(returned: Option<(Instant, Side)>, side: Side, now: Instant) 
 pub struct Control {
     pub side: Side,
     pub host: String,
+    /// For a machine that runs RDP or RustDesk instead of gliff.
+    pub foreign: Option<Foreign>,
+}
+
+/// How to reach a machine that runs RDP or RustDesk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foreign {
+    pub target: gliff_foreign::Target,
+    /// `None` until read from the keyring.
+    pub credentials: Option<gliff_foreign::Credentials>,
+    pub known_certificate: Option<String>,
 }
 
 /// `SIDE:HOST`, as `--control` takes it.
@@ -80,9 +100,18 @@ pub fn parse(text: &str) -> Result<Control, String> {
     if host.is_empty() {
         return Err(format!("{text:?} names no host"));
     }
+    let foreign = match gliff_foreign::Target::parse(host) {
+        Some(target) => Some(Foreign {
+            target: target?,
+            credentials: None,
+            known_certificate: None,
+        }),
+        None => None,
+    };
     Ok(Control {
         side,
         host: host.to_string(),
+        foreign,
     })
 }
 
@@ -171,6 +200,15 @@ fn locks_of(keys: &xkb::State) -> (u32, Vec<String>) {
     (keys.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE), locked)
 }
 
+/// Why a link gave up for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GaveUp {
+    LoginRefused,
+    EndedByHost,
+    /// The other machine speaks another protocol.
+    Incompatible,
+}
+
 /// What a link reports to the controller.
 struct Up {
     side: Side,
@@ -178,8 +216,29 @@ struct Up {
     open: Option<Open>,
     /// Why the link went down, when it failed.
     error: Option<String>,
-    /// Why the link is over for good, when it is not tried again.
-    ended: Option<String>,
+    /// Why the link stopped trying, when it gave up for good.
+    gave_up: Option<GaveUp>,
+}
+
+impl Up {
+    /// What to tell whoever started the control, if anything yet: the run
+    /// ends with the reason of an incompatible machine once no link is left.
+    fn report(&self, host: String) -> Option<Report> {
+        let error = self.error.clone();
+        match (&self.open, self.gave_up) {
+            (Some(_), _) => Some(Report::Connected { host }),
+            (None, Some(GaveUp::LoginRefused)) => Some(Report::LoginRefused {
+                host,
+                error: error.unwrap_or_else(|| "the login was refused".into()),
+            }),
+            (None, Some(GaveUp::EndedByHost)) => Some(Report::EndedByHost {
+                host,
+                message: error.unwrap_or_else(|| "control was ended by the host".into()),
+            }),
+            (None, Some(GaveUp::Incompatible)) => None,
+            (None, None) => Some(Report::Disconnected { host, error }),
+        }
+    }
 }
 
 /// What a running control tells whoever started it.
@@ -189,6 +248,11 @@ pub enum Report {
     Connected { host: String },
     /// The machine cannot be reached now; gliff keeps trying.
     Disconnected { host: String, error: Option<String> },
+    /// An RDP or RustDesk machine refused the login: the control ended, and
+    /// asking again can help.
+    LoginRefused { host: String, error: String },
+    /// The other machine ended the control itself: it is not asked again.
+    EndedByHost { host: String, message: String },
     /// The control ended, with why when it failed.
     Ended { error: Option<String> },
 }
@@ -464,6 +528,28 @@ pub fn run(
     hotkey: &str,
     share_clipboard: bool,
 ) -> anyhow::Result<()> {
+    let mut controls = controls.to_vec();
+    let config = crate::Config::load(&crate::Config::default_path());
+    for c in &mut controls {
+        let Some(f) = c.foreign.as_mut() else {
+            continue;
+        };
+        let saved = crate::secrets::load(&c.host)
+            .with_context(|| format!("read {}'s password from the keyring", c.host))?
+            .with_context(|| {
+                format!(
+                    "no password saved for {}: connect to it once from the window and \
+                     keep the password in the keyring",
+                    c.host
+                )
+            })?;
+        f.credentials = Some(gliff_foreign::Credentials {
+            user: saved.user,
+            password: saved.password,
+        });
+        f.known_certificate = config.certificates.get(&c.host).cloned();
+    }
+    let controls = controls.as_slice();
     let ended = async {
         let Ok(mut term) =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -552,6 +638,22 @@ fn drive(
         });
         let mut links = BTreeMap::new();
         for c in controls {
+            if let Some(foreign) = c.foreign.clone() {
+                tokio::task::spawn_local(foreign_link(
+                    c.side,
+                    c.host.clone(),
+                    foreign,
+                    up_tx.clone(),
+                ));
+                links.insert(
+                    c.side,
+                    Link {
+                        host: c.host.clone(),
+                        open: None,
+                    },
+                );
+                continue;
+            }
             let mut target = SshTarget::new(c.host.clone());
             target.server_bin = server_bin.to_string();
             target.server_args = vec!["--control".into(), c.side.opposite().name().into()];
@@ -609,7 +711,9 @@ impl Controller {
                     None => anyhow::bail!("the screen edges stopped"),
                 },
                 Some(up) = ups.recv() => {
-                    let ended = up.ended.clone();
+                    let ended = up
+                        .gave_up
+                        .map(|_| up.error.clone().unwrap_or_else(|| "the control ended".into()));
                     self.on_link(up);
                     if let Some(why) = ended {
                         anyhow::ensure!(!self.links.is_empty(), why);
@@ -637,10 +741,11 @@ impl Controller {
         let Some(link) = self.links.get_mut(&up.side) else {
             return;
         };
+        let report = up.report(link.host.clone());
         link.open = up.open;
         let host = link.host.clone();
-        match link.extent() {
-            Some((w, h)) => {
+        match (link.extent(), up.gave_up) {
+            (Some((w, h)), _) => {
                 tracing::info!(
                     %host,
                     width = w,
@@ -648,24 +753,21 @@ impl Controller {
                     "move the pointer past the {} edge to control it",
                     up.side.name()
                 );
-                (self.report)(Report::Connected { host });
             }
-            // The run ends with the reason once no link is left.
-            None if up.ended.is_some() => {}
-            None => {
-                tracing::info!(%host, "not connected");
-                (self.report)(Report::Disconnected {
-                    host,
-                    error: up.error,
-                });
+            (None, Some(gave_up)) => {
+                tracing::warn!(%host, ?gave_up, error = ?up.error, "control ended");
             }
+            _ => tracing::info!(%host, "not connected"),
         }
         let _ = self.edges.send(EdgeCmd::Arm {
             side: up.side,
             armed: link.open.is_some(),
         });
-        if up.ended.is_some() {
+        if up.gave_up.is_some() {
             self.links.remove(&up.side);
+        }
+        if let Some(report) = report {
+            (self.report)(report);
         }
     }
 
@@ -923,8 +1025,17 @@ fn crossed_back(side: Side, pos: (f64, f64), (w, h): (f64, f64)) -> Option<f64> 
 enum End {
     /// It closed, and is worth trying again.
     Closed,
-    /// The other machine said why there is no point in trying again.
-    Final(String),
+    /// There is no point in trying again, for what the other machine said.
+    Final(GaveUp, String),
+}
+
+/// The error and the reason to give up that an end amounts to.
+fn outcome(ended: anyhow::Result<End>) -> (Option<String>, Option<GaveUp>) {
+    match ended {
+        Ok(End::Closed) => (None, None),
+        Ok(End::Final(gave_up, why)) => (Some(why), Some(gave_up)),
+        Err(e) => (Some(format!("{e:#}")), None),
+    }
 }
 
 /// Keep a connection to one machine, reconnecting with backoff until that
@@ -941,33 +1052,23 @@ async fn link(
         let started = Instant::now();
         let ended = session(side, &target, &mut keymap, &up, &shared).await;
         shared.disconnected(side);
-        let error = match ended {
-            Ok(End::Closed) => {
-                tracing::info!(host = %target.host, "connection closed");
-                None
-            }
-            Ok(End::Final(why)) => {
-                tracing::warn!(host = %target.host, %why, "control ended");
-                let _ = up.send(Up {
-                    side,
-                    open: None,
-                    error: None,
-                    ended: Some(why),
-                });
-                return;
-            }
-            Err(e) => {
-                let error = format!("{e:#}");
+        let (error, gave_up) = outcome(ended);
+        match (&error, gave_up) {
+            (_, Some(_)) => {}
+            (Some(error), None) => {
                 tracing::warn!(host = %target.host, %error, "connection failed");
-                Some(error)
             }
-        };
+            (None, None) => tracing::info!(host = %target.host, "connection closed"),
+        }
         let _ = up.send(Up {
             side,
             open: None,
             error,
-            ended: None,
+            gave_up,
         });
+        if gave_up.is_some() {
+            return;
+        }
         if started.elapsed() > STABLE {
             delay = RETRY_FIRST;
         }
@@ -975,6 +1076,207 @@ async fn link(
         delay = (delay * 2).min(RETRY_MAX);
     }
 }
+
+/// Keep `fingerprint` as `host`'s certificate in the config, as the window
+/// does after showing it, so later runs refuse another.
+fn keep_certificate(host: &str, fingerprint: &str) {
+    tracing::info!(%host, %fingerprint, "keeping the certificate");
+    let saved = crate::Config::update(&crate::Config::default_path(), |c| {
+        c.certificates
+            .insert(host.to_string(), fingerprint.to_string())
+    });
+    if let Err(e) = saved {
+        tracing::warn!(error = %e, "cannot save the certificate");
+    }
+}
+
+/// Keep a connection to a machine that runs RDP or RustDesk, reconnecting
+/// with backoff, until its login is refused: trying a refused password
+/// again would only lock the account.
+async fn foreign_link(side: Side, host: String, foreign: Foreign, up: UnboundedSender<Up>) {
+    use gliff_foreign::{Error, Event, Purpose};
+    let Some(credentials) = foreign.credentials.clone() else {
+        let _ = up.send(Up {
+            side,
+            open: None,
+            error: Some("no password given".into()),
+            gave_up: Some(GaveUp::LoginRefused),
+        });
+        return;
+    };
+    let mut delay = RETRY_FIRST;
+    // The certificate to hold the server to: the saved one, or the first
+    // one seen here, so a reconnect refuses another.
+    let mut known = foreign.known_certificate.clone();
+    loop {
+        let started = Instant::now();
+        let mut learned = None;
+        // Its own for each connection, as in [`Open`].
+        let (to, mut out) = unbounded_channel();
+        let result = gliff_foreign::run(
+            &foreign.target,
+            &credentials,
+            Purpose::Control,
+            known.as_deref(),
+            &mut out,
+            &mut |e| match e {
+                // Kept at once, so a control stopped mid-session still
+                // refuses another certificate next time.
+                Event::NewCertificate(fingerprint) => {
+                    keep_certificate(&host, &fingerprint);
+                    learned = Some(fingerprint);
+                }
+                Event::Connected { width, height, .. } | Event::Resized { width, height } => {
+                    let _ = up.send(Up {
+                        side,
+                        open: Some(Open {
+                            extent: (f64::from(width), f64::from(height)),
+                            to: to.clone(),
+                        }),
+                        error: None,
+                        gave_up: None,
+                    });
+                }
+                _ => {}
+            },
+        )
+        .await;
+        if let Some(fingerprint) = learned {
+            known = Some(fingerprint);
+        }
+        let (error, gave_up) = match result {
+            // The control stopped.
+            Ok(()) if up.is_closed() => return,
+            Ok(()) => (None, None),
+            Err(e @ (Error::Auth(_) | Error::CertificateChanged { .. })) => {
+                (Some(e.to_string()), Some(GaveUp::LoginRefused))
+            }
+            Err(Error::Other(e)) => (Some(format!("{e:#}")), None),
+        };
+        tracing::warn!(%host, error = ?error, "connection ended");
+        let _ = up.send(Up {
+            side,
+            open: None,
+            error,
+            gave_up,
+        });
+        if gave_up.is_some() {
+            return;
+        }
+        if started.elapsed() > STABLE {
+            delay = RETRY_FIRST;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(RETRY_MAX);
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// When a link's last bytes arrived. Kept per byte rather than per message,
+/// so a clipboard chunk that takes longer than [`SILENCE`] on a slow link
+/// does not pass for a machine that is gone.
+#[derive(Clone)]
+struct Heard(Arc<Mutex<Instant>>);
+
+impl Heard {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn mark(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+}
+
+/// Marks [`Heard`] each time bytes arrive.
+struct Listen<R> {
+    inner: R,
+    heard: Heard,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Listen<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.heard.mark();
+        }
+        read
+    }
+}
+
+enum Incoming {
+    Clipboard(ClipboardMsg, Bytes),
+    Other(ServerMsg),
+}
+
+/// What the other machine sends, `None` once it closed the connection.
+type Inbox = tokio::sync::mpsc::Receiver<anyhow::Result<Option<Incoming>>>;
+
+fn spawn_reader<R>(mut reader: Framed<R>) -> (Inbox, AbortOnDrop)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        loop {
+            let item = match reader.read_msg::<ServerMsg>().await {
+                Ok(msg) => match msg.into_clipboard() {
+                    Ok(clip) => {
+                        let payload = match &clip {
+                            ClipboardMsg::Data { data_len, .. } => {
+                                if *data_len as usize > CHUNK {
+                                    Err(anyhow::anyhow!(
+                                        "clipboard chunk of {data_len} bytes exceeds the limit"
+                                    ))
+                                } else {
+                                    reader.read_payload(*data_len).await.map_err(Into::into)
+                                }
+                            }
+                            _ => Ok(Bytes::new()),
+                        };
+                        payload.map(|p| Some(Incoming::Clipboard(clip, p)))
+                    }
+                    Err(msg) => Ok(Some(Incoming::Other(msg))),
+                },
+                Err(gliff_transport::Error::Closed) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+            let done = matches!(item, Ok(None) | Err(_));
+            if tx.send(item).await.is_err() || done {
+                return;
+            }
+        }
+    });
+    (rx, AbortOnDrop(handle))
+}
+
+/// How often a link is pinged, and how long it may bring no bytes.
+#[derive(Clone, Copy)]
+struct Pace {
+    keepalive: Duration,
+    silence: Duration,
+}
+
+const PACE: Pace = Pace {
+    keepalive: KEEPALIVE,
+    silence: SILENCE,
+};
 
 async fn session(
     side: Side,
@@ -988,7 +1290,7 @@ async fn session(
         stdin,
         stdout,
     } = spawn_ssh(target).context("start ssh")?;
-    converse(side, stdout, stdin, keymap, up, shared).await
+    converse(side, stdout, stdin, keymap, up, shared, PACE).await
 }
 
 /// The other machine's screen, as its answer to the hello describes it.
@@ -999,16 +1301,12 @@ struct Greeted {
     takes_locks: bool,
 }
 
-/// Say hello and wait for the answer, or for the reason there is none.
-async fn greet<R, W>(
-    reader: &mut Framed<R>,
+/// Say hello and wait for the answer, or for how the link ends without one.
+async fn greet<W: AsyncWrite + Unpin>(
+    incoming: &mut Inbox,
     writer: &mut Framed<W>,
     keymap: &mut watch::Receiver<String>,
-) -> anyhow::Result<Result<Greeted, String>>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+) -> anyhow::Result<Result<Greeted, End>> {
     let _ = tokio::time::timeout(KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
     let first_keymap = keymap.borrow_and_update().clone();
     writer
@@ -1025,7 +1323,13 @@ where
         })
         .await?;
     loop {
-        match reader.read_msg::<ServerMsg>().await? {
+        let msg = match incoming.recv().await {
+            Some(Ok(Some(Incoming::Other(msg)))) => msg,
+            Some(Ok(Some(Incoming::Clipboard(..)))) => continue,
+            Some(Ok(None)) | None => return Err(gliff_transport::Error::Closed.into()),
+            Some(Err(e)) => return Err(e),
+        };
+        match msg {
             ServerMsg::HelloAck {
                 version,
                 outputs,
@@ -1033,9 +1337,10 @@ where
                 ..
             } => {
                 if version != PROTOCOL_VERSION {
-                    return Ok(Err(format!(
+                    let why = format!(
                         "the other machine speaks protocol {version}, this one {PROTOCOL_VERSION}"
-                    )));
+                    );
+                    return Ok(Err(End::Final(GaveUp::Incompatible, why)));
                 }
                 let o = outputs
                     .first()
@@ -1050,34 +1355,42 @@ where
                     takes_locks: features.iter().any(|f| f == FEATURE_KEYBOARD_LOCKS),
                 }));
             }
-            ServerMsg::Error { code, message, .. } if is_final(code) => return Ok(Err(message)),
-            ServerMsg::Error { message, .. } => anyhow::bail!("{message}"),
+            ServerMsg::Error { code, message, .. } => match final_reason(code) {
+                Some(gave_up) => return Ok(Err(End::Final(gave_up, message))),
+                None => anyhow::bail!("{message}"),
+            },
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
             _ => {}
         }
     }
 }
 
-/// Whether an error with `code` would only come again on another try, or
-/// comes from someone who asked for the control to stop.
-fn is_final(code: u16) -> bool {
-    matches!(code, ERROR_ENDED_BY_HOST | ERROR_VERSION)
+/// Why an error with `code` ends the link for good: it would only come again
+/// on another try, or comes from someone who asked for the control to stop.
+fn final_reason(code: u16) -> Option<GaveUp> {
+    match code {
+        ERROR_ENDED_BY_HOST => Some(GaveUp::EndedByHost),
+        ERROR_VERSION => Some(GaveUp::Incompatible),
+        _ => None,
+    }
 }
 
 /// How long a link that failed is still read for the reason it ended.
 const LAST_WORD: Duration = Duration::from_millis(250);
 
-/// Why the other machine ended the control, if it said so before a write to
+/// How the other machine ended the control, if it said so before a write to
 /// it failed and nothing has read that yet.
-async fn last_word<R: AsyncRead + Unpin>(reader: &mut Framed<R>) -> Option<String> {
+async fn last_word(incoming: &mut Inbox) -> Option<End> {
     let said = async {
         loop {
-            match reader.read_msg::<ServerMsg>().await {
-                Ok(ServerMsg::Error { code, message, .. }) if is_final(code) => {
-                    return Some(message);
+            match incoming.recv().await {
+                Some(Ok(Some(Incoming::Other(ServerMsg::Error { code, message, .. })))) => {
+                    if let Some(gave_up) = final_reason(code) {
+                        return Some(End::Final(gave_up, message));
+                    }
                 }
-                Ok(_) => {}
-                Err(_) => return None,
+                Some(Ok(Some(_))) => {}
+                Some(Ok(None) | Err(_)) | None => return None,
             }
         }
     };
@@ -1091,131 +1404,139 @@ async fn converse<R, W>(
     keymap: &mut watch::Receiver<String>,
     up: &UnboundedSender<Up>,
     shared: &Shared,
+    pace: Pace,
 ) -> anyhow::Result<End>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let mut reader = Framed::new(stdout);
+    let heard = Heard::new();
+    // Read complete messages (including clipboard payloads) on a separate task
+    // so a stalled clipboard chunk never blocks outgoing input or the silence
+    // check, which counts the bytes `Listen` sees rather than whole messages.
+    let (mut incoming, _reader_guard) = spawn_reader(Framed::new(Listen {
+        inner: stdout,
+        heard: heard.clone(),
+    }));
     let mut writer = Framed::new(stdin);
-    match drive_over(side, &mut reader, &mut writer, keymap, up, shared).await {
-        Err(e) => match last_word(&mut reader).await {
-            Some(why) => Ok(End::Final(why)),
-            None => Err(e),
-        },
+    let link = Conversation {
+        side,
+        up,
+        shared,
+        heard,
+        pace,
+    };
+    match link.run(&mut incoming, &mut writer, keymap).await {
+        Err(e) => last_word(&mut incoming).await.ok_or(e),
         end => end,
     }
 }
 
-async fn drive_over<R, W>(
+/// What one connection works with besides its two streams.
+struct Conversation<'a> {
     side: Side,
-    reader: &mut Framed<R>,
-    writer: &mut Framed<W>,
-    keymap: &mut watch::Receiver<String>,
-    up: &UnboundedSender<Up>,
-    shared: &Shared,
-) -> anyhow::Result<End>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let greeted = tokio::time::timeout(GREETING, greet(reader, writer, keymap))
-        .await
-        .map_err(|_| anyhow::anyhow!("the other machine did not answer"))??;
-    let Greeted {
-        extent,
-        takes_locks,
-    } = match greeted {
-        Ok(greeted) => greeted,
-        Err(why) => return Ok(End::Final(why)),
-    };
-    let (to, mut out) = unbounded_channel();
-    let _ = up.send(Up {
-        side,
-        open: Some(Open { extent, to }),
-        error: None,
-        ended: None,
-    });
-    let (clip_out_tx, mut clip_out) = outbound_channel();
-    shared.connected(
-        side,
-        Rc::new(Bridge::for_client(
-            Transfers::new(clip_out_tx, clipboard::Side::Client),
-            Jobs::new(|_, _| {}),
-            shared.compositor.clone(),
-        )),
-    );
-    let mut keymap_alive = true;
-    // The last layout and locks written. Keymaps and locks reach this loop by
-    // separate ways, so the locks are written again after each keymap: a
-    // layout the old keymap lacked would otherwise have been dropped.
-    let mut locks: Option<ClientMsg> = None;
-    let mut heard = Instant::now();
-    let mut keepalive = tokio::time::interval(KEEPALIVE);
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            msg = out.recv() => match msg {
-                Some(ClientMsg::KeyboardLocks { .. }) if !takes_locks => {}
-                Some(msg @ ClientMsg::KeyboardLocks { .. }) => {
-                    write(writer, &msg).await?;
-                    locks = Some(msg);
+    up: &'a UnboundedSender<Up>,
+    shared: &'a Shared,
+    heard: Heard,
+    pace: Pace,
+}
+
+impl Conversation<'_> {
+    async fn run<W: AsyncWrite + Unpin>(
+        &self,
+        incoming: &mut Inbox,
+        writer: &mut Framed<W>,
+        keymap: &mut watch::Receiver<String>,
+    ) -> anyhow::Result<End> {
+        let greeted = tokio::time::timeout(GREETING, greet(incoming, writer, keymap))
+            .await
+            .map_err(|_| anyhow::anyhow!("the other machine did not answer"))??;
+        let Greeted {
+            extent,
+            takes_locks,
+        } = match greeted {
+            Ok(greeted) => greeted,
+            Err(end) => return Ok(end),
+        };
+        let (to, mut out) = unbounded_channel();
+        let _ = self.up.send(Up {
+            side: self.side,
+            open: Some(Open { extent, to }),
+            error: None,
+            gave_up: None,
+        });
+        let (clip_out_tx, mut clip_out) = outbound_channel();
+        self.shared.connected(
+            self.side,
+            Rc::new(Bridge::for_client(
+                Transfers::with_chunk(clip_out_tx, clipboard::Side::Client, UPLOAD_CHUNK),
+                Jobs::new(|_, _| {}),
+                self.shared.compositor.clone(),
+            )),
+        );
+        let mut keymap_alive = true;
+        // The last layout and locks written. Keymaps and locks reach this loop
+        // by separate ways, so the locks are written again after each keymap: a
+        // layout the old keymap lacked would otherwise have been dropped.
+        let mut locks: Option<ClientMsg> = None;
+        self.heard.mark();
+        let mut keepalive = tokio::time::interval(self.pace.keepalive);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                msg = out.recv() => match msg {
+                    Some(ClientMsg::KeyboardLocks { .. }) if !takes_locks => {}
+                    Some(msg @ ClientMsg::KeyboardLocks { .. }) => {
+                        write(writer, &msg).await?;
+                        locks = Some(msg);
+                    }
+                    Some(msg) => write(writer, &msg).await?,
+                    None => return Ok(End::Closed),
+                },
+                Some((msg, payload)) = clip_out.recv() => {
+                    write_with(writer, &ClientMsg::from(msg), &payload).await?;
                 }
-                Some(msg) => write(writer, &msg).await?,
-                None => return Ok(End::Closed),
-            },
-            Some((msg, payload)) = clip_out.recv() => {
-                write_with(writer, &ClientMsg::from(msg), &payload).await?;
-            }
-            changed = keymap.changed(), if keymap_alive => match changed {
-                Ok(()) => {
-                    let text = keymap.borrow_and_update().clone();
-                    if !text.is_empty() {
-                        write(writer, &ClientMsg::Keymap { keymap: text }).await?;
-                        if let Some(locks) = &locks {
-                            write(writer, locks).await?;
+                changed = keymap.changed(), if keymap_alive => match changed {
+                    Ok(()) => {
+                        let text = keymap.borrow_and_update().clone();
+                        if !text.is_empty() {
+                            write(writer, &ClientMsg::Keymap { keymap: text }).await?;
+                            if let Some(locks) = &locks {
+                                write(writer, locks).await?;
+                            }
                         }
                     }
-                }
-                Err(_) => keymap_alive = false,
-            },
-            read = reader.read_msg::<ServerMsg>() => {
-                heard = Instant::now();
-                match read {
-                    Ok(ServerMsg::Ping { t }) => write(writer, &ClientMsg::Pong { t }).await?,
-                    Ok(ServerMsg::Error { code, message, .. }) if is_final(code) => {
-                        return Ok(End::Final(message));
-                    }
-                    Ok(msg) => {
-                        if let Ok(clip) = msg.into_clipboard() {
-                            let payload = match &clip {
-                                ClipboardMsg::Data { data_len, .. } => {
-                                    anyhow::ensure!(
-                                        *data_len as usize <= CHUNK,
-                                        "clipboard chunk of {data_len} bytes exceeds the limit"
-                                    );
-                                    tokio::time::timeout(SILENCE, reader.read_payload(*data_len))
-                                        .await
-                                        .context("timed out reading the remote clipboard")??
-                                }
-                                _ => Bytes::new(),
-                            };
-                            shared.on_peer(side, clip, payload);
+                    Err(_) => keymap_alive = false,
+                },
+                read = incoming.recv() => {
+                    self.heard.mark();
+                    match read {
+                        Some(Ok(Some(Incoming::Other(ServerMsg::Ping { t })))) => {
+                            write(writer, &ClientMsg::Pong { t }).await?;
                         }
+                        Some(Ok(Some(Incoming::Other(ServerMsg::Error { code, message, .. })))) => {
+                            if let Some(gave_up) = final_reason(code) {
+                                return Ok(End::Final(gave_up, message));
+                            }
+                        }
+                        Some(Ok(Some(Incoming::Other(_)))) => {}
+                        Some(Ok(Some(Incoming::Clipboard(clip, payload)))) => {
+                            self.shared.on_peer(self.side, clip, payload);
+                        }
+                        Some(Ok(None)) | None => return Ok(End::Closed),
+                        Some(Err(e)) => return Err(e),
                     }
-                    Err(gliff_transport::Error::Closed) => return Ok(End::Closed),
-                    Err(e) => return Err(e.into()),
                 }
-            }
-            _ = keepalive.tick() => {
-                anyhow::ensure!(
-                    heard.elapsed() < SILENCE,
-                    "the other machine stopped answering"
-                );
-                let t = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                write(writer, &ClientMsg::Ping { t }).await?;
+                _ = keepalive.tick() => {
+                    anyhow::ensure!(
+                        self.heard.elapsed() < self.pace.silence,
+                        "the other machine stopped answering"
+                    );
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    write(writer, &ClientMsg::Ping { t }).await?;
+                }
             }
         }
     }
@@ -1280,7 +1601,7 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let end = tokio::select! {
-            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared) => end,
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared, PACE) => end,
             () = server => unreachable!(),
         };
         drop(up);
@@ -1437,18 +1758,27 @@ mod tests {
     async fn a_control_the_other_machine_ends_is_not_tried_again() {
         let ended = || ServerMsg::error(ERROR_ENDED_BY_HOST, "ended there");
         let (end, extents) = talk_to(vec![ack(), ended()]).await;
-        assert_eq!(end.unwrap(), End::Final("ended there".into()));
+        assert_eq!(
+            end.unwrap(),
+            End::Final(GaveUp::EndedByHost, "ended there".into())
+        );
         assert_eq!(extents, [Some((1920.0, 1080.0))]);
         // Nor when it ends before the answer to the hello.
         let (end, extents) = talk_to(vec![ended()]).await;
-        assert_eq!(end.unwrap(), End::Final("ended there".into()));
+        assert_eq!(
+            end.unwrap(),
+            End::Final(GaveUp::EndedByHost, "ended there".into())
+        );
         assert!(extents.is_empty());
     }
 
     #[tokio::test]
     async fn another_protocol_is_final_and_a_failed_setup_is_not() {
         let (end, _) = talk_to(vec![ServerMsg::error(ERROR_VERSION, "too old")]).await;
-        assert_eq!(end.unwrap(), End::Final("too old".into()));
+        assert_eq!(
+            end.unwrap(),
+            End::Final(GaveUp::Incompatible, "too old".into())
+        );
         let (end, _) = talk_to(vec![ServerMsg::error(
             gliff_proto::ERROR_SETUP,
             "no screen",
@@ -1477,10 +1807,13 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let end = tokio::select! {
-            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared) => end,
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared, PACE) => end,
             () = server => unreachable!(),
         };
-        assert_eq!(end.unwrap(), End::Final("ended there".into()));
+        assert_eq!(
+            end.unwrap(),
+            End::Final(GaveUp::EndedByHost, "ended there".into())
+        );
     }
 
     #[tokio::test]
@@ -1514,7 +1847,7 @@ mod tests {
                 }
             };
             let (open, first) = tokio::select! {
-                end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared) => {
+                end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared, PACE) => {
                     panic!("ended: {end:?}")
                 }
                 got = server => got,
@@ -1659,9 +1992,17 @@ mod tests {
             parse("left:node@NODE.local").unwrap(),
             Control {
                 side: Side::Left,
-                host: "node@NODE.local".into()
+                host: "node@NODE.local".into(),
+                foreign: None,
             }
         );
+        let c = parse("right:rustdesk://pc").unwrap();
+        assert_eq!(c.host, "rustdesk://pc");
+        assert_eq!(
+            c.foreign.map(|f| f.target.kind),
+            Some(gliff_foreign::Kind::RustDesk)
+        );
+        assert!(parse("right:rdp://").is_err());
         assert!(parse("node@NODE.local").is_err());
         assert!(parse("middle:host").is_err());
         assert!(parse("right:").is_err());
@@ -1762,5 +2103,232 @@ mod tests {
         assert_eq!(crossed_back(Side::Right, (5.0, 10.0), extent), None);
         assert_eq!(crossed_back(Side::Above, (0.0, 1080.0), extent), Some(0.0));
         assert_eq!(crossed_back(Side::Below, (959.5, -1.0), extent), Some(0.5));
+    }
+
+    #[tokio::test]
+    async fn stalled_clipboard_payload_does_not_block_input_or_silence_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let (c2s_w, c2s_r) = tokio::io::duplex(4096);
+        let (mut s2c_w, s2c_r) = tokio::io::duplex(4096);
+        let (mut km_tx, mut km_rx) = watch::channel(String::from("xkb"));
+        let _keep_km = &mut km_tx;
+        let (up_tx, mut up_rx) = unbounded_channel::<Up>();
+        let shared = Shared::default();
+
+        let server = tokio::spawn(async move {
+            let mut r = Framed::new(c2s_r);
+            let _hello: ClientMsg = r.read_msg().await.unwrap();
+            let mut w = Framed::new(&mut s2c_w);
+            w.write_msg(&ServerMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                session: gliff_proto::SessionInfo {
+                    headless: false,
+                    output: "eDP-1".into(),
+                },
+                outputs: vec![gliff_proto::OutputInfo {
+                    name: "eDP-1".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                }],
+                features: Vec::new(),
+            })
+            .await
+            .unwrap();
+            // Serialize a ClipboardData frame with 1024 payload bytes, then
+            // write only the header, body, and first 4 payload bytes and stall.
+            let mut framed_buf = Vec::new();
+            Framed::new(&mut framed_buf)
+                .write_msg_with_payloads(
+                    &ServerMsg::ClipboardData {
+                        id: 1,
+                        offset: 0,
+                        data_len: 1024,
+                        done: true,
+                    },
+                    &[&[0u8; 1024]],
+                )
+                .await
+                .unwrap();
+            let truncated = &framed_buf[..framed_buf.len() - 1020];
+            s2c_w.write_all(truncated).await.unwrap();
+            s2c_w.flush().await.unwrap();
+
+            // Key release sent while clipboard payload is stalled must arrive.
+            let mut saw_release = false;
+            while let Ok(msg) = r.read_msg::<ClientMsg>().await {
+                if matches!(
+                    msg,
+                    ClientMsg::Key {
+                        keycode: 29,
+                        pressed: false
+                    }
+                ) {
+                    saw_release = true;
+                    break;
+                }
+            }
+            // Keep stream open until the client gives up on `SILENCE`.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(s2c_w);
+            saw_release
+        });
+
+        let input = tokio::spawn(async move {
+            let open = up_rx.recv().await.unwrap().open.unwrap();
+            let release = ClientMsg::Key {
+                keycode: 29,
+                pressed: false,
+            };
+            open.to.send(release).unwrap();
+            // Kept, or the conversation would end for want of a controller.
+            open
+        });
+
+        let res = converse(
+            Side::Right,
+            s2c_r,
+            c2s_w,
+            &mut km_rx,
+            &up_tx,
+            &shared,
+            Pace {
+                keepalive: Duration::from_millis(20),
+                silence: Duration::from_millis(60),
+            },
+        )
+        .await;
+        assert!(res.is_err(), "expected silence timeout, got {res:?}");
+        assert!(
+            res.unwrap_err().to_string().contains("stopped answering"),
+            "expected silence timeout message"
+        );
+        assert!(
+            server.await.unwrap(),
+            "key release must reach peer during clipboard stall"
+        );
+        drop(input.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_slow_clipboard_chunk_keeps_the_link_up() {
+        use tokio::io::AsyncWriteExt;
+
+        // The chunk takes twice the limit, with no gap near it.
+        const LIMIT: Duration = Duration::from_millis(1000);
+        const STEP: Duration = Duration::from_millis(50);
+        const STEPS: usize = 40;
+
+        let (c2s_w, _c2s_r) = tokio::io::duplex(64 * 1024);
+        let (mut s2c_w, s2c_r) = tokio::io::duplex(4096);
+        let (_km_tx, mut km_rx) = watch::channel(String::from("xkb"));
+        let (up_tx, _up_rx) = unbounded_channel();
+        let shared = Shared::default();
+        let server = tokio::spawn(async move {
+            Framed::new(&mut s2c_w)
+                .write_msg(&ServerMsg::HelloAck {
+                    version: PROTOCOL_VERSION,
+                    session: gliff_proto::SessionInfo {
+                        headless: false,
+                        output: "eDP-1".into(),
+                    },
+                    outputs: vec![gliff_proto::OutputInfo {
+                        name: "eDP-1".into(),
+                        width: 1920,
+                        height: 1080,
+                        scale_milli: 1000,
+                    }],
+                    features: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let payload = vec![0u8; 1024];
+            let mut frame = Vec::new();
+            Framed::new(&mut frame)
+                .write_msg_with_payloads(
+                    &ServerMsg::ClipboardData {
+                        id: 1,
+                        offset: 0,
+                        data_len: payload.len() as u32,
+                        done: true,
+                    },
+                    &[&payload],
+                )
+                .await
+                .unwrap();
+            for piece in frame.chunks(frame.len().div_ceil(STEPS)) {
+                tokio::time::sleep(STEP).await;
+                if s2c_w.write_all(piece).await.is_err() {
+                    return false;
+                }
+            }
+            Framed::new(&mut s2c_w)
+                .write_msg(&ServerMsg::Error {
+                    code: gliff_proto::ERROR_ENDED_BY_HOST,
+                    message: "chunk done".into(),
+                    version: None,
+                })
+                .await
+                .unwrap();
+            true
+        });
+
+        let ended = converse(
+            Side::Right,
+            s2c_r,
+            c2s_w,
+            &mut km_rx,
+            &up_tx,
+            &shared,
+            Pace {
+                keepalive: STEP,
+                silence: LIMIT,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended, End::Final(GaveUp::EndedByHost, "chunk done".into()));
+        assert!(server.await.unwrap());
+    }
+
+    #[test]
+    fn up_report_and_outcome_keep_ended_by_host_separate_from_login_refused() {
+        assert_eq!(
+            outcome(Ok(End::Final(GaveUp::EndedByHost, "done".into()))),
+            (Some("done".into()), Some(GaveUp::EndedByHost))
+        );
+        assert_eq!(outcome(Ok(End::Closed)), (None, None));
+        assert!(matches!(
+            outcome(Err(anyhow::anyhow!("boom"))),
+            (Some(_), None)
+        ));
+
+        assert_eq!(
+            Up {
+                side: Side::Left,
+                open: None,
+                error: Some("stopped by host".into()),
+                gave_up: Some(GaveUp::EndedByHost),
+            }
+            .report("mac".into()),
+            Some(Report::EndedByHost {
+                host: "mac".into(),
+                message: "stopped by host".into(),
+            })
+        );
+        assert_eq!(
+            Up {
+                side: Side::Left,
+                open: None,
+                error: Some("bad pass".into()),
+                gave_up: Some(GaveUp::LoginRefused),
+            }
+            .report("rdp://pc".into()),
+            Some(Report::LoginRefused {
+                host: "rdp://pc".into(),
+                error: "bad pass".into(),
+            })
+        );
     }
 }

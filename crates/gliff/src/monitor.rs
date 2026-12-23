@@ -32,6 +32,10 @@ pub struct Settings {
     pub alignment: String,
     /// While driven from here, its sound plays here.
     pub sound: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub receiver: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub output: String,
 }
 
 impl Default for Settings {
@@ -40,17 +44,19 @@ impl Default for Settings {
             side: "right".into(),
             alignment: "start".into(),
             sound: false,
+            receiver: String::new(),
+            output: String::new(),
         }
     }
 }
 
-const SIDES: [(&str, &str, i32, i32); 4] = [
+pub(crate) const SIDES: [(&str, &str, i32, i32); 4] = [
     ("above", "Above", 1, 0),
     ("left", "Left", 0, 1),
     ("right", "Right", 2, 1),
     ("below", "Below", 1, 2),
 ];
-const ALIGNMENTS: [(&str, &str); 3] = [
+pub(crate) const ALIGNMENTS: [(&str, &str); 3] = [
     ("start", "Align top or left edges"),
     ("center", "Center"),
     ("end", "Align bottom or right edges"),
@@ -61,6 +67,75 @@ impl Settings {
         SIDES.iter().any(|(s, ..)| *s == self.side)
             && ALIGNMENTS.iter().any(|(a, _)| *a == self.alignment)
     }
+
+    fn has_receiver(&self) -> bool {
+        valid_receiver(&self.receiver) && valid_output(&self.output)
+    }
+}
+
+fn valid_receiver(text: &str) -> bool {
+    let (user, host) = text.split_once('@').unwrap_or(("", text));
+    (!text.contains('@') || !user.is_empty())
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[' || c == ':')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:[]".contains(&b))
+}
+
+fn valid_output(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Buttons around "This computer" for the side a screen stands on, with
+/// `side` pressed.
+pub(crate) fn side_picker(side: &str) -> (gtk::Grid, Vec<(&'static str, gtk::ToggleButton)>) {
+    let grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(6)
+        .halign(gtk::Align::Center)
+        .build();
+    grid.attach(&gtk::Label::new(Some("This computer")), 1, 1, 1, 1);
+    let mut sides: Vec<(&'static str, gtk::ToggleButton)> = Vec::new();
+    for (name, label, x, y) in SIDES {
+        let b = gtk::ToggleButton::with_label(label);
+        if let Some((_, first)) = sides.first() {
+            b.set_group(Some(first));
+        }
+        b.set_active(side == name);
+        grid.attach(&b, x, y, 1, 1);
+        sides.push((name, b));
+    }
+    (grid, sides)
+}
+
+pub(crate) fn picked_side(sides: &[(&'static str, gtk::ToggleButton)]) -> &'static str {
+    sides
+        .iter()
+        .find(|(_, b)| b.is_active())
+        .map_or("right", |(s, _)| *s)
+}
+
+/// How a screen lines up along its side, with `alignment` selected.
+pub(crate) fn alignment_picker(alignment: &str) -> gtk::DropDown {
+    let labels: Vec<&str> = ALIGNMENTS.iter().map(|(_, l)| *l).collect();
+    let align = gtk::DropDown::from_strings(&labels);
+    align.set_selected(
+        ALIGNMENTS
+            .iter()
+            .position(|(a, _)| *a == alignment)
+            .unwrap_or(0) as u32,
+    );
+    align
+}
+
+pub(crate) fn picked_alignment(align: &gtk::DropDown) -> &'static str {
+    ALIGNMENTS[(align.selected() as usize).min(ALIGNMENTS.len() - 1)].0
 }
 
 type Running = Rc<RefCell<Option<Display>>>;
@@ -122,23 +197,43 @@ impl<T> ActiveSlot<T> {
     }
 }
 
+/// Marks that a window uses a screen, so no other window starts another,
+/// until dropped: the display drops it however it ends.
+struct ScreenInUse(Rc<crate::WindowState>);
+
+impl ScreenInUse {
+    fn claim(windows: &Rc<crate::WindowState>) -> Self {
+        windows.screen_in_use.set(true);
+        Self(windows.clone())
+    }
+}
+
+impl Drop for ScreenInUse {
+    fn drop(&mut self) {
+        self.0.screen_in_use.set(false);
+    }
+}
+
 impl<T: Clone> ActiveSlot<T> {
     fn value(&self) -> Option<T> {
         self.current.borrow().as_ref().map(|(_, _, v)| v.clone())
     }
 }
 
+/// The tab the header's buttons act on.
 enum Selection {
-    Ssh(String),
-    NotSsh,
+    /// A machine reached by name: over ssh, RDP, VNC or RustDesk.
+    Listed(String),
+    /// A development connection or a stream on stdin.
+    Unlisted,
     None,
 }
 
 impl Selection {
     fn name(self) -> Option<String> {
         match self {
-            Self::Ssh(name) => Some(name),
-            Self::NotSsh | Self::None => None,
+            Self::Listed(name) => Some(name),
+            Self::Unlisted | Self::None => None,
         }
     }
 }
@@ -161,6 +256,8 @@ struct Driven {
     /// Its sound, while it plays here, with the id that tells this run's end
     /// from that of one stopped earlier.
     sound: Option<(u64, Rc<RefCell<Option<Sound>>>)>,
+    /// A login typed with "Remember" on, kept once the machine takes it.
+    remember_login: Option<gliff_foreign::Credentials>,
 }
 
 pub struct Controller {
@@ -169,6 +266,7 @@ pub struct Controller {
     settings_button: gtk::Button,
     /// The machine whose screen is starting or in use, and its display.
     running: ActiveSlot<Running>,
+    closing: Cell<bool>,
     /// The machine whose screen was used last. Its tab stays the selected
     /// one while no other machine is shown, so the button and the settings
     /// still apply to it after the screen stops.
@@ -202,6 +300,7 @@ impl Controller {
             button: button.clone(),
             settings_button: settings.clone(),
             running: ActiveSlot::new(),
+            closing: Cell::new(false),
             chosen: RefCell::new(None),
             control_button: control_button.clone(),
             driven: RefCell::new(BTreeMap::new()),
@@ -212,8 +311,11 @@ impl Controller {
             sound_button: sound_button.clone(),
             syncing: Cell::new(false),
         });
-        let c = this.clone();
+        let weak = Rc::downgrade(&this);
         sound_button.connect_toggled(move |b| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
             if c.syncing.get() {
                 return;
             }
@@ -227,17 +329,24 @@ impl Controller {
             }
             c.remember_sound(&name, b.is_active());
         });
-        let c = this.clone();
-        hide_button.connect_clicked(move |_| c.hide_window());
-        let c = this.clone();
+        let weak = Rc::downgrade(&this);
+        hide_button.connect_clicked(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.hide_window();
+            }
+        });
+        let weak = Rc::downgrade(&this);
         button.connect_clicked(move |_| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
             if c.running.is_busy() {
                 c.stop();
                 return;
             }
             let name = match c.selected() {
-                Selection::Ssh(name) => name,
-                Selection::NotSsh => {
+                Selection::Listed(name) => name,
+                Selection::Unlisted => {
                     c.note("Only a machine reached over SSH can be used as a screen.");
                     return;
                 }
@@ -246,22 +355,43 @@ impl Controller {
                     return;
                 }
             };
+            let detached =
+                c.ui.upgrade()
+                    .is_some_and(|ui| ui.detached_display.is_some());
+            if let Some(Ok(target)) = gliff_foreign::Target::parse(&name).filter(|_| !detached) {
+                c.note(&format!(
+                    "{name} runs {}, not gliff: it cannot show this computer's apps. \
+                     Control it with the mouse button instead.",
+                    target.kind.label()
+                ));
+                return;
+            }
             let saved = c.saved(&name);
-            match saved.filter(Settings::valid) {
+            match saved
+                .filter(|settings| settings.valid() && (!detached || settings.has_receiver()))
+            {
                 Some(settings) => c.start(name, &settings),
                 None => c.configure(name, Then::UseScreen),
             }
         });
-        let c = this.clone();
-        settings.connect_clicked(move |_| match c.selected() {
-            Selection::Ssh(name) => c.configure(name, Then::Nothing),
-            Selection::NotSsh => {
-                c.note("Only a machine reached over SSH can be used as a screen.");
+        let weak = Rc::downgrade(&this);
+        settings.connect_clicked(move |_| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
+            match c.selected() {
+                Selection::Listed(name) => c.configure(name, Then::Nothing),
+                Selection::Unlisted => {
+                    c.note("Only a machine reached over SSH can be used as a screen.");
+                }
+                Selection::None => c.note("Select a machine's tab first."),
             }
-            Selection::None => c.note("Select a machine's tab first."),
         });
-        let c = this.clone();
+        let weak = Rc::downgrade(&this);
         control_button.connect_clicked(move |_| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
             let Some(name) = c.selected().name() else {
                 c.note("Select a machine's tab first.");
                 return;
@@ -281,6 +411,7 @@ impl Controller {
         let weak = Rc::downgrade(&this);
         ui.window.connect_close_request(move |_| {
             if let Some(c) = weak.upgrade() {
+                c.closing.set(true);
                 c.checking.borrow_mut().clear();
                 c.stop();
                 // Joined here, so each pointer is back before the app goes.
@@ -292,22 +423,18 @@ impl Controller {
         this
     }
 
-    /// The machine of the selected tab, distinguishing non-SSH tabs from no
-    /// selection so the user gets an accurate message.
+    /// The machine of the selected tab, when it is reached by name: over
+    /// ssh, RDP or RustDesk. A tab that is not is told from no selection, so
+    /// the user gets an accurate message.
     fn selected(&self) -> Selection {
         let Some(ui) = self.ui.upgrade() else {
             return Selection::None;
         };
         let active = ui.active.borrow();
         match active.as_ref() {
-            Some(s) if matches!(s.endpoint, crate::Endpoint::Ssh(_)) => {
-                Selection::Ssh(s.name.clone())
-            }
-            Some(_) => Selection::NotSsh,
-            None => match self.chosen() {
-                Some(name) => Selection::Ssh(name),
-                None => Selection::None,
-            },
+            Some(s) if s.endpoint.is_listed() => Selection::Listed(s.name.clone()),
+            Some(_) => Selection::Unlisted,
+            None => self.chosen().map_or(Selection::None, Selection::Listed),
         }
     }
 
@@ -346,7 +473,15 @@ impl Controller {
 
     fn saved(&self, name: &str) -> Option<Settings> {
         let ui = self.ui.upgrade()?;
-        Config::load(&ui.config_path).monitors.get(name).cloned()
+        let config = Config::load(&ui.config_path);
+        match ui.detached_display {
+            Some(index) => config
+                .rustdesk_monitors
+                .get(name)?
+                .get(&index.to_string())
+                .cloned(),
+            None => config.monitors.get(name).cloned(),
+        }
     }
 
     /// Whether `name`'s screen is starting or in use.
@@ -437,10 +572,15 @@ impl Controller {
             }
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                // A click, or the icon gone with its thread: without the
-                // icon, the window is the only way to stop what runs.
-                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(()) => {
                     c.show_window();
+                    glib::ControlFlow::Break
+                }
+                // The icon's thread ended (the tray watcher left the bus):
+                // without an icon, the window is the only way to stop what runs.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    c.show_window();
+                    c.note("The tray went away, so the window is back.");
                     glib::ControlFlow::Break
                 }
             }
@@ -513,12 +653,12 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let mut config = Config::load(&ui.config_path);
-        let Some(settings) = config.monitors.get_mut(name) else {
-            return;
-        };
-        settings.sound = on;
-        if let Err(e) = config.save(&ui.config_path) {
+        let saved = Config::update(&ui.config_path, |c| {
+            if let Some(settings) = c.monitors.get_mut(name) {
+                settings.sound = on;
+            }
+        });
+        if let Err(e) = saved {
             self.note(&format!("Cannot save the sound setting: {e}"));
         }
     }
@@ -538,7 +678,10 @@ impl Controller {
             .and_then(|n| self.driven.borrow().get(n).map(|d| d.sound.is_some()))
             .unwrap_or(false);
         self.syncing.set(true);
-        self.sound_button.set_visible(driving);
+        let foreign = selected
+            .as_deref()
+            .is_some_and(|n| gliff_foreign::Target::parse(n).is_some());
+        self.sound_button.set_visible(driving && !foreign);
         self.sound_button.set_active(playing);
         self.syncing.set(false);
         self.sound_button.set_icon_name(if playing {
@@ -595,10 +738,29 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
+        let detached = ui.detached_display;
         let saved = self
             .saved(&name)
             .filter(Settings::valid)
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                let mut settings = Settings::default();
+                if let Some(index) = detached {
+                    if let Some(Ok(target)) = gliff_foreign::Target::parse(&name) {
+                        settings.receiver = target.host;
+                    }
+                    if let Some(session) = crate::find_session(&ui, &name) {
+                        if let Some(output) = session
+                            .rustdesk_displays
+                            .borrow()
+                            .name(index)
+                            .filter(|name| valid_output(name))
+                        {
+                            settings.output = output.to_owned();
+                        }
+                    }
+                }
+                settings
+            });
         let (title, body) = match then {
             Then::Control => (
                 "Control with this mouse",
@@ -620,35 +782,38 @@ impl Controller {
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
             .build();
-        let grid = gtk::Grid::builder()
-            .row_spacing(6)
-            .column_spacing(6)
-            .halign(gtk::Align::Center)
-            .build();
-        grid.attach(&gtk::Label::new(Some("This computer")), 1, 1, 1, 1);
-        let mut sides: Vec<(&'static str, gtk::ToggleButton)> = Vec::new();
-        for (side, label, x, y) in SIDES {
-            let b = gtk::ToggleButton::with_label(label);
-            if let Some((_, first)) = sides.first() {
-                b.set_group(Some(first));
-            }
-            b.set_active(saved.side == side);
-            grid.attach(&b, x, y, 1, 1);
-            sides.push((side, b));
-        }
+        let (grid, sides) = side_picker(&saved.side);
         content.append(&grid);
-        let labels: Vec<&str> = ALIGNMENTS.iter().map(|(_, l)| *l).collect();
-        let align = gtk::DropDown::from_strings(&labels);
-        align.set_selected(
-            ALIGNMENTS
-                .iter()
-                .position(|(a, _)| *a == saved.alignment)
-                .unwrap_or(0) as u32,
-        );
+        let align = alignment_picker(&saved.alignment);
         // Only a screen in use lines up along the side; the pointer crosses
         // anywhere along it.
         align.set_visible(then != Then::Control);
         content.append(&align);
+        let receiver = detached.map(|index| {
+            let explanation = gtk::Label::new(Some(&format!(
+                "To use monitor {} as an extension, connect to a compatible Gliff receiver over SSH.",
+                i64::from(index) + 1
+            )));
+            explanation.set_wrap(true);
+            explanation.set_xalign(0.0);
+            content.append(&explanation);
+            let ssh = adw::EntryRow::builder()
+                .title("SSH address (user@host)")
+                .text(&saved.receiver)
+                .build();
+            let output = adw::EntryRow::builder()
+                .title("Display connector (e.g. DP-1)")
+                .text(&saved.output)
+                .build();
+            let fields = gtk::ListBox::builder()
+                .css_classes(["boxed-list"])
+                .selection_mode(gtk::SelectionMode::None)
+                .build();
+            fields.append(&ssh);
+            fields.append(&output);
+            content.append(&fields);
+            (ssh, output)
+        });
         dialog.set_extra_child(Some(&content));
         dialog.add_responses(&[
             ("cancel", "Cancel"),
@@ -666,21 +831,39 @@ impl Controller {
         dialog.set_close_response("cancel");
         let c = self.clone();
         glib::spawn_future_local(async move {
-            if dialog.choose_future(Some(&ui.window)).await != "save" {
+            if dialog.choose_future(Some(&ui.window)).await != "save" || c.closing.get() {
                 return;
             }
             let settings = Settings {
-                side: sides
-                    .iter()
-                    .find(|(_, b)| b.is_active())
-                    .map_or("right", |(s, _)| *s)
-                    .into(),
-                alignment: ALIGNMENTS[(align.selected() as usize).min(2)].0.into(),
+                side: picked_side(&sides).into(),
+                alignment: picked_alignment(&align).into(),
                 sound: saved.sound,
+                receiver: receiver
+                    .as_ref()
+                    .map_or_else(String::new, |(ssh, _)| ssh.text().trim().to_owned()),
+                output: receiver
+                    .as_ref()
+                    .map_or_else(String::new, |(_, output)| output.text().trim().to_owned()),
             };
-            let mut config = Config::load(&ui.config_path);
-            config.monitors.insert(name.clone(), settings.clone());
-            if let Err(e) = config.save(&ui.config_path) {
+            if detached.is_some()
+                && (then == Then::UseScreen && !settings.has_receiver()
+                    || !settings.receiver.is_empty() && !valid_receiver(&settings.receiver)
+                    || !settings.output.is_empty() && !valid_output(&settings.output))
+            {
+                c.note("Enter a valid SSH address and display connector to use this screen.");
+                return;
+            }
+            let saved = Config::update(&ui.config_path, |c| {
+                if let Some(index) = detached {
+                    c.rustdesk_monitors
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(index.to_string(), settings.clone());
+                } else {
+                    c.monitors.insert(name.clone(), settings.clone());
+                }
+            });
+            if let Err(e) = saved {
                 c.note(&format!("Cannot save the screen settings: {e}"));
                 return;
             }
@@ -696,7 +879,11 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        if self.running.is_busy() {
+        if self.closing.get() || self.running.is_busy() {
+            return;
+        }
+        if ui.windows.screen_in_use.get() {
+            self.note("Stop using the screen in the other Gliff window first.");
             return;
         }
         if self.drives(&name) {
@@ -705,20 +892,50 @@ impl Controller {
         }
         // Showing that machine here while it shows this screen would put
         // the screen inside itself. Its tab stays selected, not the next one.
-        crate::show_lending(&ui, &name);
+        let detached = if ui.detached_display.is_some() {
+            if !settings.has_receiver() {
+                return;
+            }
+            let Some(session) = crate::find_session(&ui, &name) else {
+                return;
+            };
+            Some(session)
+        } else {
+            crate::show_lending(&ui, &name);
+            None
+        };
         let target = Target {
-            host: name.clone(),
+            host: if detached.is_some() {
+                settings.receiver.clone()
+            } else {
+                name.clone()
+            },
             remote_bin: ui.cli.remote_gliff.clone(),
+            output: detached.as_ref().map(|_| settings.output.clone()),
         };
         let generation = self.running.next_generation();
         let weak = Rc::downgrade(self);
+        let windows = ui.windows.clone();
         let ended_name = name.clone();
+        let in_use = ScreenInUse::claim(&windows);
         let display = Display::start(&target, &settings.side, &settings.alignment, move |why| {
+            drop(in_use);
             let Some(c) = weak.upgrade() else {
                 return;
             };
             if !c.running.clear_if(generation) {
                 return;
+            }
+            if c.closing.get() {
+                return;
+            }
+            if let Some(ui) = c.ui.upgrade().filter(|ui| ui.detached_display.is_some()) {
+                if let Some(session) = crate::find_session(&ui, &ended_name) {
+                    session.retries.set(0);
+                    session.gave_up.set(false);
+                    crate::start_session(ui.clone(), session.clone());
+                    crate::show_session(&ui, &session);
+                }
             }
             c.note(&match why {
                 Some(why) => format!("{ended_name}'s screen stopped: {why}"),
@@ -728,6 +945,10 @@ impl Controller {
         });
         let set = self.running.set(generation, name.clone(), display);
         debug_assert!(set);
+        if let Some(session) = detached {
+            self.choose(&name);
+            crate::pause_detached_view(&ui, &session);
+        }
         self.note(&format!("Using {name}'s screen. Stop gives it back."));
         self.refresh();
     }
@@ -761,24 +982,87 @@ impl Controller {
     /// Drive `name`, once its gliff-server can be, offering to update it
     /// when it is too old: left to fail, it would only retry for ever.
     fn start_control(self: &Rc<Self>, name: String, settings: &Settings) {
-        if self.control_refused(&name, settings) || self.checking.borrow().contains_key(&name) {
+        self.start_control_after(name, settings, None);
+    }
+
+    /// [`start_control`](Self::start_control); `refused` says why the last
+    /// login to an RDP or RustDesk machine was turned down.
+    fn start_control_after(
+        self: &Rc<Self>,
+        name: String,
+        settings: &Settings,
+        refused: Option<String>,
+    ) {
+        if self.closing.get()
+            || self.control_refused(&name, settings)
+            || self.checking.borrow().contains_key(&name)
+        {
             return;
         }
         let attempt = self.next_id.get() + 1;
         self.next_id.set(attempt);
         self.checking.borrow_mut().insert(name.clone(), attempt);
+        if let Some(target) = gliff_foreign::Target::parse(&name) {
+            let target = match target {
+                Ok(target) => target,
+                Err(why) => {
+                    self.checking.borrow_mut().remove(&name);
+                    self.note(&format!("Cannot control {name}: {why}"));
+                    return;
+                }
+            };
+            let settings = settings.clone();
+            let c = self.clone();
+            glib::spawn_future_local(async move {
+                let Some(ui) = c.ui.upgrade() else {
+                    return;
+                };
+                let login =
+                    crate::foreign_ui::credentials(&ui.window, &name, &target, refused.as_deref())
+                        .await;
+                if !c.finish_check(&name, attempt) {
+                    return;
+                }
+                let Some(login) = login else {
+                    c.note(&format!("Not logged in to {name}."));
+                    return;
+                };
+                if c.control_refused(&name, &settings) {
+                    return;
+                }
+                let known_certificate = Config::load(&ui.config_path)
+                    .certificates
+                    .get(&name)
+                    .cloned();
+                let remember = login.remember.then(|| login.credentials.clone());
+                let foreign = control::Foreign {
+                    target,
+                    credentials: Some(login.credentials),
+                    known_certificate,
+                };
+                c.drive(
+                    name.clone(),
+                    &settings,
+                    ui.cli.server_bin.clone(),
+                    Some(foreign),
+                );
+                if let Some(d) = c.driven.borrow_mut().get_mut(&name) {
+                    d.remember_login = remember;
+                }
+            });
+            return;
+        }
         self.note(&format!("Checking {name}…"));
         let settings = settings.clone();
         let c = self.clone();
         glib::spawn_future_local(async move {
             let server_bin = c.server_for(&name, attempt).await;
-            if !c.check_is_current(&name, attempt) {
+            if !c.finish_check(&name, attempt) {
                 return;
             }
-            c.cancel_check(&name);
             if let Some(server_bin) = server_bin {
                 if !c.control_refused(&name, &settings) {
-                    c.drive(name, &settings, server_bin);
+                    c.drive(name, &settings, server_bin, None);
                 }
             }
         });
@@ -839,7 +1123,16 @@ impl Controller {
         None
     }
 
-    fn drive(self: &Rc<Self>, name: String, settings: &Settings, server_bin: String) {
+    fn drive(
+        self: &Rc<Self>,
+        name: String,
+        settings: &Settings,
+        server_bin: String,
+        foreign: Option<control::Foreign>,
+    ) {
+        if self.closing.get() {
+            return;
+        }
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
@@ -851,6 +1144,7 @@ impl Controller {
             vec![control::Control {
                 side,
                 host: name.clone(),
+                foreign: foreign.clone(),
             }],
             server_bin,
             ui.cli.release_hotkey.clone(),
@@ -874,9 +1168,11 @@ impl Controller {
                 handle,
                 connected: false,
                 sound: None,
+                remember_login: None,
             },
         );
-        if settings.sound {
+        // Sound comes over ssh from a gliff machine only.
+        if settings.sound && foreign.is_none() {
             self.start_sound(&name);
         }
         // Showing that machine here as well would only take the pointer
@@ -899,7 +1195,7 @@ impl Controller {
 
     /// Act on a report from `name`'s control run `id`; false once that run
     /// is over.
-    fn on_report(&self, name: &str, id: u64, report: Report) -> bool {
+    fn on_report(self: &Rc<Self>, name: &str, id: u64, report: Report) -> bool {
         let current = self.driven.borrow().get(name).is_some_and(|d| d.id == id);
         if !current {
             return !matches!(report, Report::Ended { .. });
@@ -907,6 +1203,14 @@ impl Controller {
         let shown = self.chosen().as_deref() == Some(name);
         match report {
             Report::Connected { .. } => {
+                let remember = self
+                    .driven
+                    .borrow_mut()
+                    .get_mut(name)
+                    .and_then(|d| d.remember_login.take());
+                if let Some(c) = remember {
+                    crate::foreign_ui::remember(name, &c);
+                }
                 self.set_connected(name, true);
                 if shown {
                     self.note(&self.control_status(name));
@@ -920,6 +1224,23 @@ impl Controller {
                         None => format!("{name} went away. Trying again…"),
                     });
                 }
+            }
+            Report::LoginRefused { error, .. } => {
+                self.stop_control(name);
+                if gliff_foreign::Target::parse(name).is_some() {
+                    if let Some(settings) = self.saved(name).filter(Settings::valid) {
+                        self.start_control_after(name.to_string(), &settings, Some(error));
+                    }
+                } else {
+                    self.note(&format!("Cannot control {name}: {error}"));
+                }
+                return false;
+            }
+            Report::EndedByHost { message, .. } => {
+                tracing::info!(machine = %name, %message, "control ended by the host");
+                self.stop_control(name);
+                self.note(&format!("{name} ended the control."));
+                return false;
             }
             Report::Ended { error } => {
                 self.driven.borrow_mut().remove(name);
@@ -943,16 +1264,24 @@ impl Controller {
         }
     }
 
-    /// Stop driving `name`. Its thread gives the pointer back and is joined
-    /// off the main loop.
     fn check_is_current(&self, name: &str, attempt: u64) -> bool {
-        self.checking.borrow().get(name) == Some(&attempt)
+        !self.closing.get() && self.checking.borrow().get(name) == Some(&attempt)
+    }
+
+    fn finish_check(&self, name: &str, attempt: u64) -> bool {
+        if !self.check_is_current(name, attempt) {
+            return false;
+        }
+        self.cancel_check(name);
+        true
     }
 
     pub fn cancel_check(&self, name: &str) {
         self.checking.borrow_mut().remove(name);
     }
 
+    /// Stop driving `name`. Its thread gives the pointer back and is joined
+    /// off the main loop.
     pub fn stop_control(&self, name: &str) {
         self.cancel_check(name);
         let Some(mut driven) = self.driven.borrow_mut().remove(name) else {

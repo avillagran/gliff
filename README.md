@@ -163,6 +163,30 @@ The clipboard is shared with each machine in both directions, and
 this one, not another driven machine, and stops being available here if its
 machine drops.
 
+**Machines that run RDP, VNC or RustDesk.** A Windows PC, a Mac, or any
+machine with a Remote Desktop server, a VNC server or RustDesk instead of
+gliff, gets a tab like the others: pick RDP, VNC or RustDesk from the badge
+at the start of the address bar and type the machine, or type
+`rdp://user@host`, `vnc://host` or `rustdesk://host`. Its
+tab shows its screen, and the mouse button drives it across the edge you
+pick for it, as with `--control`. gliff asks for the password once and keeps
+it in the desktop's keyring. A machine added as `user@host` that does not let
+ssh in is checked for each, and gliff offers to use what answers. See
+[docs/foreign.md](docs/foreign.md) for what each needs and what to know about
+their security.
+
+**Any device as a screen.** `gliff-server --vnc` serves a new screen of
+this machine to VNC clients, so an old tablet or laptop with a VNC viewer
+can stand beside your monitors as one more of them:
+
+```
+gliff-server --vnc 0.0.0.0:5900 --headless --size 1024x768 \
+    --position right --vnc-password-file ~/.config/gliff/vnc-password
+```
+
+See [docs/vnc.md](docs/vnc.md) for the options, the clients it works with,
+and what to know about VNC's security.
+
 ## If something does not work
 
 - Run `gliff-probe all` on each machine. It checks the compositor, the GPU
@@ -191,5 +215,6 @@ machine drops.
   and Hyprland do, and what is tested where.
 - [docs/development.md](docs/development.md): building, running on one
   machine, and the tests.
+- [docs/vnc.md](docs/vnc.md): serving a screen to VNC clients.
 
 gliff is released under the MIT license.

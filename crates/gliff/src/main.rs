@@ -10,13 +10,19 @@ mod clipboard;
 mod clipboard_ui;
 mod control;
 mod display;
+mod foreign_ui;
 mod keymap;
 mod monitor;
 mod net;
 mod paintable;
+mod protocol_badge;
 mod recent;
 mod remote_install;
+mod rustdesk_audio;
+mod rustdesk_displays;
+mod secrets;
 mod sound;
+mod tablet;
 mod theme;
 mod tray;
 
@@ -24,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver};
 use std::time::{Duration, Instant};
@@ -74,6 +80,9 @@ struct Cli {
     /// Open the window fullscreen.
     #[arg(long)]
     fullscreen: bool,
+    /// Put a --stdio receiver on this local display connector (e.g. DP-1).
+    #[arg(long, requires = "stdio")]
+    fullscreen_output: Option<String>,
     /// Remote gliff-server path.
     #[arg(long, default_value = "gliff-server")]
     server_bin: String,
@@ -118,11 +127,16 @@ struct Cli {
 /// Everything the UI shares with its callbacks.
 struct App {
     window: adw::ApplicationWindow,
+    detached_display: Option<i32>,
+    windows: Rc<WindowState>,
     /// The picture, upcast; input controllers attach to it and we measure it.
     video: gtk::Widget,
     /// What the picture shows: the latest frame fitted to the window.
     frame: paintable::FramePaintable,
     stats: gtk::Label,
+    rustdesk_display_button: gtk::MenuButton,
+    rustdesk_display_number: gtk::Label,
+    rustdesk_audio_button: gtk::ToggleButton,
     /// Centred over the picture while the shown session is not streaming:
     /// connecting, reconnecting, an error, or no session at all.
     status: gtk::Label,
@@ -153,6 +167,8 @@ struct App {
     add_revealer: gtk::Revealer,
     /// The address bar: Enter connects to the machine typed.
     entry: gtk::Entry,
+    /// At the start of the address bar: the protocol it connects by.
+    protocol: Rc<protocol_badge::ProtocolBadge>,
     transfers: Rc<clipboard_ui::TransferBars>,
     /// The last number given to a worker. Paste bars are keyed by it, so
     /// jobs of different connections never share a row.
@@ -181,6 +197,18 @@ struct App {
     keymap: keymap::Keymap,
 }
 
+#[derive(Default)]
+struct WindowState {
+    screen_in_use: Cell<bool>,
+    // Several windows can show the same machine. Only one plays its sound.
+    rustdesk_audio: RefCell<Option<Listening>>,
+}
+
+struct Listening {
+    window: Weak<App>,
+    session: Weak<Session>,
+}
+
 /// One connection to a machine. Every session keeps streaming while the
 /// window shows another, so switching tabs is instant; only the shown one
 /// gets input.
@@ -189,6 +217,9 @@ struct Session {
     name: String,
     endpoint: Endpoint,
     input_tx: RefCell<Option<OutSender>>,
+    rustdesk_displays: RefCell<rustdesk_displays::State>,
+    rustdesk_audio_on: Cell<bool>,
+    rustdesk_audio_allowed: Cell<bool>,
     /// Bumped by every `start_session` and by `stop_session`, so pollers and
     /// delayed reconnects of an earlier worker can tell they are stale.
     generation: Cell<u64>,
@@ -234,9 +265,25 @@ struct Session {
     cursor: RefCell<Option<gdk::Cursor>>,
     status: RefCell<String>,
     stats: RefCell<String>,
+    /// An RDP or RustDesk machine's login, once given.
+    credentials: RefCell<Option<gliff_foreign::Credentials>>,
+    /// The login is being asked for; a second ask waits for it.
+    asking: Cell<bool>,
+    /// The login was typed with "Remember" on: keep it once it works.
+    remember_login: Cell<bool>,
+    /// An ssh machine that did not answer was checked for RDP and RustDesk.
+    probed: Cell<bool>,
 }
 
 impl Session {
+    fn set_rustdesk_audio(&self, enabled: bool) {
+        if self.rustdesk_audio_on.replace(enabled) != enabled {
+            if let Some(tx) = self.input_tx.borrow().as_ref() {
+                let _ = tx.send(clipboard::ToWorker::SetRustDeskAudio(enabled));
+            }
+        }
+    }
+
     fn reset_resize(&self) {
         self.resize_requested.set((0, 0));
         self.resize_scale.set(0.0);
@@ -247,6 +294,9 @@ impl Session {
             name: machine_name(&endpoint).to_string(),
             endpoint,
             input_tx: RefCell::new(None),
+            rustdesk_displays: RefCell::new(Default::default()),
+            rustdesk_audio_on: Cell::new(false),
+            rustdesk_audio_allowed: Cell::new(true),
             generation: Cell::new(0),
             conn: Cell::new(0),
             retries: Cell::new(0),
@@ -268,6 +318,10 @@ impl Session {
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
             stats: RefCell::new(String::new()),
+            credentials: RefCell::new(None),
+            asking: Cell::new(false),
+            remember_login: Cell::new(false),
+            probed: Cell::new(false),
         }
     }
 }
@@ -314,7 +368,8 @@ fn main() -> glib::ExitCode {
         gtk::Window::set_default_icon_name(APP_NAME);
         *theme_monitor.borrow_mut() = theme::follow_omarchy_theme();
     });
-    app.connect_activate(move |app| build_ui(app, &cli));
+    let windows = Rc::new(WindowState::default());
+    app.connect_activate(move |app| build_ui(app, &cli, None, windows.clone()));
     // GTK owns argv parsing; we already parsed with clap, so pass none.
     let empty: Vec<String> = vec![];
     let code = app.run_with_args(&empty);
@@ -364,8 +419,36 @@ fn endpoints_from_cli(cli: &Cli) -> Vec<Endpoint> {
     }
     cli.host
         .iter()
-        .map(|host| ssh_endpoint(cli, host))
+        .filter_map(|host| match endpoint_for(cli, host) {
+            Ok(endpoint) => Some(endpoint),
+            Err(why) => {
+                tracing::error!(%host, %why, "cannot connect");
+                None
+            }
+        })
         .collect()
+}
+
+/// The endpoint for a machine by the name it is typed or listed under:
+/// `rdp://…`, `vnc://…` and `rustdesk://…` are foreign machines, anything else an ssh
+/// host. `None`, with the reason, for a foreign address that does not parse.
+fn endpoint_for(cli: &Cli, name: &str) -> Result<Endpoint, String> {
+    match gliff_foreign::Target::parse(name) {
+        Some(Ok(target)) => Ok(Endpoint::Foreign {
+            name: name.to_string(),
+            target,
+        }),
+        Some(Err(why)) => Err(why),
+        None => Ok(ssh_endpoint(cli, name)),
+    }
+}
+
+/// Open a session for `name`, or say why its address is unusable.
+fn open_machine(ui: &Rc<App>, name: &str) {
+    match endpoint_for(&ui.cli, name) {
+        Ok(endpoint) => open_session(ui, endpoint),
+        Err(why) => show_hint(ui, &format!("Cannot connect to {name}: {why}")),
+    }
 }
 
 fn ssh_endpoint(cli: &Cli, host: &str) -> Endpoint {
@@ -393,6 +476,7 @@ fn machine_name(endpoint: &Endpoint) -> &str {
     match endpoint {
         Endpoint::Ssh(t) => t.host.as_str(),
         Endpoint::Tcp(addr) | Endpoint::Stdio(addr) => addr.as_str(),
+        Endpoint::Foreign { name, .. } => name.as_str(),
     }
 }
 
@@ -404,7 +488,31 @@ fn window_title(endpoint: &Endpoint) -> String {
 
 /// The one window: a header with a tab per machine and the address bar, the
 /// remote screen (black until connected) with any status over it.
-fn build_ui(app: &adw::Application, cli: &Cli) {
+fn build_ui(
+    app: &adw::Application,
+    cli: &Cli,
+    detached: Option<(Rc<Session>, i32)>,
+    windows: Rc<WindowState>,
+) {
+    let fullscreen_monitor = if let Some(output) = &cli.fullscreen_output {
+        let monitor = gdk::Display::default().and_then(|display| {
+            display
+                .monitors()
+                .iter::<gdk::Monitor>()
+                .filter_map(Result::ok)
+                .find(|monitor| monitor.connector().as_deref() == Some(output.as_str()))
+        });
+        let Some(monitor) = monitor else {
+            eprintln!("gliff: no display connector named {output:?} on this machine");
+            STDIO_FAILED.store(true, Ordering::Relaxed);
+            app.quit();
+            return;
+        };
+        Some(monitor)
+    } else {
+        None
+    };
+    let detached_display = detached.as_ref().map(|(_, display)| *display);
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Gliff")
@@ -416,7 +524,11 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .show_title(false)
         // No window buttons: closing is the compositor's job, and a stray
         // click on an X in the middle of a remote session is a bad surprise.
-        .decoration_layout("")
+        .decoration_layout(if detached_display.is_some() {
+            ":close"
+        } else {
+            ""
+        })
         .build();
     let entry = gtk::Entry::builder()
         .placeholder_text("user@host")
@@ -427,6 +539,8 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .tooltip_text("Connect")
         .build();
     let address_bar = gtk::Box::builder().css_classes(["linked"]).build();
+    let protocol = protocol_badge::ProtocolBadge::new(&entry, &address_bar);
+    address_bar.append(protocol.widget());
     address_bar.append(&entry);
     address_bar.append(&connect_btn);
     let add_revealer = gtk::Revealer::builder()
@@ -462,6 +576,21 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     header.pack_start(&add_revealer);
     header.pack_end(&fullscreen_btn);
     header.pack_end(&stats_btn);
+    let rustdesk_display_label = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    rustdesk_display_label.append(&gtk::Image::from_icon_name(
+        "video-joined-displays-symbolic",
+    ));
+    let rustdesk_display_number = gtk::Label::new(None);
+    rustdesk_display_number.add_css_class("remote-display-badge");
+    rustdesk_display_number.set_valign(gtk::Align::Center);
+    rustdesk_display_number.set_visible(false);
+    rustdesk_display_label.append(&rustdesk_display_number);
+    let rustdesk_display_button = gtk::MenuButton::builder()
+        .child(&rustdesk_display_label)
+        .tooltip_text("Choose RustDesk monitor")
+        .visible(false)
+        .build();
+    header.pack_end(&rustdesk_display_button);
     let monitor_btn = gtk::Button::builder()
         .icon_name("video-display-symbolic")
         .build();
@@ -476,6 +605,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .icon_name("audio-volume-muted-symbolic")
         .visible(false)
         .build();
+    let rustdesk_audio_button = gtk::ToggleButton::builder()
+        .icon_name("audio-volume-muted-symbolic")
+        .visible(false)
+        .build();
+    let tablet_btn = gtk::Button::builder()
+        .icon_name("tablet-symbolic")
+        .tooltip_text("Use a tablet as a screen")
+        .build();
     let hide_btn = gtk::Button::builder()
         .icon_name("go-bottom-symbolic")
         .tooltip_text("Hide this window in the bar while it works in the background")
@@ -484,10 +621,16 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     // A --stdio window is itself the other machine's screen.
     if !cli.stdio {
         header.pack_end(&monitor_btn);
-        header.pack_end(&sound_btn);
-        header.pack_end(&control_btn);
+        header.pack_end(&rustdesk_audio_button);
+        if detached_display.is_none() {
+            header.pack_end(&sound_btn);
+            header.pack_end(&control_btn);
+        }
         header.pack_end(&monitor_settings_btn);
-        header.pack_end(&hide_btn);
+        if detached_display.is_none() {
+            header.pack_end(&tablet_btn);
+            header.pack_end(&hide_btn);
+        }
     }
 
     let stats = gtk::Label::builder()
@@ -557,9 +700,14 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     });
     let ui = Rc::new(App {
         window: window.clone(),
+        detached_display,
+        windows,
         video: video.clone(),
         frame,
         stats: stats.clone(),
+        rustdesk_display_button,
+        rustdesk_display_number,
+        rustdesk_audio_button,
         status: status.clone(),
         hint,
         hint_generation: Cell::new(0),
@@ -575,6 +723,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         add_btn,
         add_revealer,
         entry: entry.clone(),
+        protocol,
         transfers,
         connections: Cell::new(0),
         sessions: RefCell::new(Vec::new()),
@@ -591,23 +740,48 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     });
 
     install_input_handlers(&ui, &video, &window, hotkey);
-    install_resize_handler(&ui);
-    install_address_bar(&ui, &connect_btn);
-    install_tab_drop(&ui);
-    *ui.monitor.borrow_mut() = Some(monitor::Controller::install(
-        &ui,
-        &monitor_btn,
-        &monitor_settings_btn,
-        &control_btn,
-        &hide_btn,
-        &sound_btn,
-    ));
+    let resize_timer = RefCell::new(Some(install_resize_handler(&ui)));
+    let weak_ui = Rc::downgrade(&ui);
+    ui.rustdesk_audio_button.connect_clicked(move |_| {
+        if let Some(ui) = weak_ui.upgrade() {
+            if let Some(s) = active(&ui) {
+                set_rustdesk_audio(&ui, &s, !s.rustdesk_audio_on.get());
+            }
+        }
+    });
+    if detached_display.is_none() {
+        install_address_bar(&ui, &connect_btn);
+        install_tab_drop(&ui);
+    }
+    if !ui.cli.stdio {
+        *ui.monitor.borrow_mut() = Some(monitor::Controller::install(
+            &ui,
+            &monitor_btn,
+            &monitor_settings_btn,
+            &control_btn,
+            &hide_btn,
+            &sound_btn,
+        ));
+        if detached_display.is_none() {
+            let dir = ui
+                .config_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default();
+            tablet::Tablet::install(&ui.window, &tablet_btn, dir);
+        }
+    }
     refresh_tabs(&ui);
 
     // Fullscreen toggle.
     {
         let window = window.clone();
         fullscreen_btn.connect_toggled(move |b| {
+            // The window also syncs this button when its state changes.
+            // Reissuing fullscreen there would discard the requested monitor.
+            if b.is_active() == window.is_fullscreen() {
+                return;
+            }
             if b.is_active() {
                 window.fullscreen();
             } else {
@@ -640,13 +814,58 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         ".machine-tab > button.tab-action:hover { color: currentColor; }",
         ".status-dot { min-width: 6px; min-height: 6px; border-radius: 50%; border: 1.5px solid alpha(currentColor, 0.6); }",
         ".status-dot.connected { background: var(--success-color); border-color: var(--success-color); }",
+        ".remote-display-badge { background: alpha(currentColor, 0.16); border-radius: 999px; font-size: 0.8em; font-weight: bold; min-width: 1em; padding: 0 3px; }",
     ));
-    if let Some(display) = gdk::Display::default() {
+    if let Some(display) = gdk::Display::default().filter(|_| detached_display.is_none()) {
         gtk::style_context_add_provider_for_display(
             &display,
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+
+    // Another window can keep the application running after this one closes.
+    // Shut down this window's workers without forgetting its usual tabs.
+    let weak_ui = Rc::downgrade(&ui);
+    window.connect_close_request(move |_| {
+        if let Some(timer) = resize_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        if let Some(ui) = weak_ui.upgrade() {
+            release_pressed_keys(&ui);
+            if let Some(s) = active(&ui) {
+                set_rustdesk_audio(&ui, &s, false);
+            }
+            for session in ui.sessions.borrow_mut().drain(..) {
+                session.generation.set(session.generation.get() + 1);
+                session.input_tx.borrow_mut().take();
+                session.last_frame.borrow_mut().take();
+                session.credentials.borrow_mut().take();
+            }
+            ui.active.borrow_mut().take();
+            ui.frame.clear();
+            if ui.detached_display.is_some() {
+                while let Some(tab) = ui.tabs.first_child() {
+                    ui.tabs.remove(&tab);
+                }
+                let controllers = ui.video.observe_controllers();
+                while let Some(controller) =
+                    controllers.item(0).and_downcast::<gtk::EventController>()
+                {
+                    ui.video.remove_controller(&controller);
+                }
+            }
+        }
+        glib::Propagation::Proceed
+    });
+
+    if let Some((session, _)) = detached {
+        show_address_bar(&ui, false);
+        ui.sessions.borrow_mut().push(session.clone());
+        start_session(ui.clone(), session.clone());
+        show_session(&ui, &session);
+        window.present();
+        return;
     }
 
     // Offer every local clipboard change to the shown server; our own proxy
@@ -677,7 +896,9 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         *ui.local_clipboard.borrow_mut() = watch;
     }
 
-    if cli.fullscreen {
+    if let Some(monitor) = fullscreen_monitor {
+        window.fullscreen_on_monitor(&monitor);
+    } else if cli.fullscreen {
         window.fullscreen();
     }
     window.present();
@@ -767,9 +988,10 @@ fn install_address_bar(ui: &Rc<App>, connect_btn: &gtk::Button) {
 /// neither: it closes with its one stream, and would take any other
 /// machine opened in it along.
 fn show_address_bar(ui: &App, show: bool) {
-    let show = !ui.cli.stdio && (show || ui.tabs.first_child().is_none());
+    let can_add = !ui.cli.stdio && ui.detached_display.is_none();
+    let show = can_add && (show || ui.tabs.first_child().is_none());
     ui.add_revealer.set_reveal_child(show);
-    ui.add_btn.set_visible(!show && !ui.cli.stdio);
+    ui.add_btn.set_visible(!show && can_add);
     // A folded address bar must not keep the focus GTK gave it when the
     // window opened, or hovering the picture would never capture.
     if !show && address_bar_in_use(&ui.window, &ui.entry) {
@@ -780,14 +1002,15 @@ fn show_address_bar(ui: &App, show: bool) {
 /// Connect to the machine in the address bar, or switch to its tab when it
 /// is already connected.
 fn connect_from_address_bar(ui: &Rc<App>) {
-    let machine = ui.entry.text().trim().to_string();
-    if machine.is_empty() || ui.cli.stdio {
+    if ui.entry.text().trim().is_empty() || ui.cli.stdio || ui.detached_display.is_some() {
         return;
     }
+    let machine = ui.protocol.address();
     ui.entry.set_text("");
+    ui.protocol.reset();
     match find_session(ui, &machine) {
         Some(s) => show_session(ui, &s),
-        None => open_session(ui, ssh_endpoint(&ui.cli, &machine)),
+        None => open_machine(ui, &machine),
     }
     show_address_bar(ui, false);
     if active(ui).is_some() {
@@ -799,6 +1022,7 @@ fn connect_from_address_bar(ui: &Rc<App>) {
 /// hand focus back to the remote screen when there is one.
 fn cancel_address_edit(ui: &App) {
     ui.entry.set_text("");
+    ui.protocol.reset();
     show_address_bar(ui, false);
     if active(ui).is_some() {
         ui.video.grab_focus();
@@ -942,7 +1166,7 @@ fn find_session(ui: &App, name: &str) -> Option<Rc<Session>> {
 /// in use or selected: a first connect still in progress, a dev `--connect`,
 /// a machine controlled or lending its screen before it was ever shown.
 fn tab_names(ui: &App) -> Vec<String> {
-    let saved = if ui.cli.stdio {
+    let saved = if ui.cli.stdio || ui.detached_display.is_some() {
         Vec::new()
     } else {
         Config::load(&ui.config_path).machines
@@ -994,7 +1218,7 @@ fn refresh_tabs(ui: &Rc<App>) {
     while let Some(tab) = ui.tabs.first_child() {
         ui.tabs.remove(&tab);
     }
-    let saved = if ui.cli.stdio {
+    let saved = if ui.cli.stdio || ui.detached_display.is_some() {
         Vec::new()
     } else {
         Config::load(&ui.config_path).machines
@@ -1015,6 +1239,7 @@ fn refresh_tabs(ui: &Rc<App>) {
     if let Some(m) = ui.monitor.borrow().as_ref() {
         m.update_control_button();
     }
+    refresh_rustdesk_audio(ui);
 }
 
 /// A machine's tab: its name, which shows that machine, and a button that
@@ -1029,8 +1254,12 @@ fn machine_tab(ui: &Rc<App>, name: &str, saved: bool) -> gtk::Box {
     let running = session.is_some() || screen_in_use || driven;
     // The name is a plain label and the whole tab takes the click, so no
     // part of a tab takes keyboard focus and grows a focus ring.
+    let tab_title = ui.detached_display.map_or_else(
+        || name.to_string(),
+        |index| format!("{name} · Monitor {}", i64::from(index) + 1),
+    );
     let label = gtk::Label::builder()
-        .label(name)
+        .label(&tab_title)
         .css_classes(["tab-label"])
         .build();
     if !running {
@@ -1331,6 +1560,9 @@ fn select_tab(ui: &Rc<App>, name: &str) {
     // A machine lending its screen is not also shown here unless asked
     // for: connecting to it would show this screen inside itself.
     let lending = ui.monitor.borrow().as_ref().is_some_and(|m| m.owns(name));
+    if lending && ui.detached_display.is_some() {
+        return;
+    }
     if lending && find_session(ui, name).is_none() {
         show_lending(ui, name);
         return;
@@ -1349,7 +1581,7 @@ fn select_tab(ui: &Rc<App>, name: &str) {
             }
             show_session(ui, &s);
         }
-        None => open_session(ui, ssh_endpoint(&ui.cli, name)),
+        None => open_machine(ui, name),
     }
 }
 
@@ -1392,6 +1624,83 @@ fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     show_session(ui, &s);
 }
 
+/// Open a second connection to the same machine while the source tab keeps streaming.
+fn open_rustdesk_display_window(ui: &Rc<App>, source: &Session, display: i32) {
+    let Some(app) = ui.window.application().and_downcast::<adw::Application>() else {
+        return;
+    };
+    let Some(credentials) = source.credentials.borrow().clone() else {
+        return;
+    };
+    release_pressed_keys(ui);
+    let session = Rc::new(Session::new(source.endpoint.clone()));
+    *session.credentials.borrow_mut() = Some(credentials);
+    build_ui(&app, &ui.cli, Some((session, display)), ui.windows.clone());
+}
+
+fn pause_detached_view(ui: &Rc<App>, session: &Session) {
+    show_nothing(ui);
+    session.generation.set(session.generation.get() + 1);
+    session.input_tx.borrow_mut().take();
+    session.last_frame.borrow_mut().take();
+    session.connected.set(false);
+}
+
+fn refresh_rustdesk_audio(ui: &App) {
+    let session = active(ui).filter(|s| {
+        matches!(&s.endpoint, Endpoint::Foreign { target, .. } if target.kind == gliff_foreign::Kind::RustDesk)
+            && s.connected.get()
+    });
+    let button = &ui.rustdesk_audio_button;
+    button.set_visible(session.is_some());
+    let Some(s) = session else {
+        return;
+    };
+    let on = s.rustdesk_audio_on.get();
+    let allowed = s.rustdesk_audio_allowed.get();
+    button.set_sensitive(allowed);
+    button.set_active(on);
+    button.set_icon_name(if on {
+        "audio-volume-high-symbolic"
+    } else {
+        "audio-volume-muted-symbolic"
+    });
+    button.set_tooltip_text(Some(if !allowed {
+        "Audio is disabled on the remote machine"
+    } else if on {
+        "Mute RustDesk audio"
+    } else {
+        "Listen to RustDesk audio"
+    }));
+}
+
+fn set_rustdesk_audio(ui: &Rc<App>, s: &Rc<Session>, enabled: bool) {
+    if enabled {
+        let previous = ui.windows.rustdesk_audio.replace(Some(Listening {
+            window: Rc::downgrade(ui),
+            session: Rc::downgrade(s),
+        }));
+        if let Some(previous) = previous {
+            if let Some(old) = previous.session.upgrade().filter(|old| !Rc::ptr_eq(old, s)) {
+                old.set_rustdesk_audio(false);
+                if let Some(window) = previous.window.upgrade() {
+                    refresh_rustdesk_audio(&window);
+                }
+            }
+        }
+    } else {
+        let mut owner = ui.windows.rustdesk_audio.borrow_mut();
+        if owner
+            .as_ref()
+            .is_some_and(|o| o.session.ptr_eq(&Rc::downgrade(s)))
+        {
+            owner.take();
+        }
+    }
+    s.set_rustdesk_audio(enabled);
+    refresh_rustdesk_audio(ui);
+}
+
 /// Make `s` the session the window shows and sends input to.
 fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if let Some(m) = ui.monitor.borrow().as_ref() {
@@ -1400,6 +1709,9 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
+        if let Some(previous) = previous.as_ref() {
+            set_rustdesk_audio(ui, previous, false);
+        }
         send_locks(ui, s);
         move_local_offer(
             previous.as_ref(),
@@ -1407,7 +1719,12 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
             ui.local_clipboard.borrow().as_ref(),
         );
     }
-    ui.window.set_title(Some(&window_title(&s.endpoint)));
+    let title = window_title(&s.endpoint);
+    let title = match ui.detached_display {
+        Some(index) => format!("{title} · Monitor {}", i64::from(index) + 1),
+        None => title,
+    };
+    ui.window.set_title(Some(&title));
     show_status(ui, &s.status.borrow());
     ui.stats.set_text(&s.stats.borrow());
     match &*s.last_frame.borrow() {
@@ -1419,6 +1736,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     // shown.
     request_resize(ui);
     request_zoom(ui);
+    rustdesk_displays::refresh(ui);
     refresh_tabs(ui);
     sync_capture(ui);
 }
@@ -1427,12 +1745,16 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
 fn show_nothing(ui: &Rc<App>) {
     release_pressed_keys(ui);
     let previous = ui.active.take();
+    if let Some(previous) = previous.as_ref() {
+        set_rustdesk_audio(ui, previous, false);
+    }
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
     ui.window.set_title(Some("Gliff"));
     show_status(ui, "Not connected");
     ui.stats.set_text("");
     ui.frame.clear();
     ui.video.set_cursor(None);
+    rustdesk_displays::refresh(ui);
     refresh_tabs(ui);
     sync_capture(ui);
 }
@@ -1447,7 +1769,7 @@ fn stop_session(ui: &Rc<App>, name: &str) {
         return;
     };
     // A --stdio window exists for its one session.
-    if matches!(s.endpoint, Endpoint::Stdio(_)) {
+    if matches!(s.endpoint, Endpoint::Stdio(_)) || ui.detached_display.is_some() {
         ui.window.close();
         return;
     }
@@ -1455,6 +1777,7 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     if was_active {
         release_pressed_keys(ui);
     }
+    set_rustdesk_audio(ui, &s, false);
     // Bumping the generation stops its pollers and pending reconnects, and
     // dropping the sender closes the worker's input, which ends it.
     s.generation.set(s.generation.get() + 1);
@@ -1483,9 +1806,10 @@ fn forget_machine(ui: &Rc<App>, name: &str) {
     if let Some(controller) = ui.monitor.borrow().as_ref() {
         controller.cancel_check(name);
     }
-    let mut config = Config::load(&ui.config_path);
-    config.forget(name);
-    save_config(ui, &config);
+    update_config(ui, |c| c.forget(name));
+    if gliff_foreign::Target::parse(name).is_some() {
+        foreign_ui::forget(name);
+    }
     if let Some(m) = ui.monitor.borrow().as_ref() {
         m.forget(name);
     }
@@ -1565,10 +1889,7 @@ fn install_tab_drop(ui: &Rc<App>) {
                 (None, Some(next)) => (next.widget_name(), false),
                 (None, None) => return true,
             };
-            let mut config = Config::load(&ui.config_path);
-            if config.move_machine(&name, &target, after) {
-                save_config(&ui, &config);
-            }
+            update_config(&ui, |c| c.move_machine(&name, &target, after));
             true
         });
     }
@@ -1610,10 +1931,13 @@ fn place_dragged_tab(tabs: &gtk::Box, dragged: &gtk::Widget, strip: &gtk::Widget
     }
 }
 
-fn save_config(ui: &App, config: &Config) {
-    if let Err(e) = config.save(&ui.config_path) {
-        tracing::warn!(path = %ui.config_path.display(), error = %e, "cannot save config");
-    }
+/// Change the saved config with `change`; `None` when it cannot be saved.
+fn update_config<R>(ui: &App, change: impl FnOnce(&mut Config) -> R) -> Option<R> {
+    Config::update(&ui.config_path, change)
+        .inspect_err(|e| {
+            tracing::warn!(path = %ui.config_path.display(), error = %e, "cannot save config");
+        })
+        .ok()
 }
 
 /// Set a session's status, showing it when the session is. A streaming
@@ -1653,6 +1977,10 @@ fn set_stats(ui: &App, s: &Rc<Session>, text: &str) {
 
 /// Go back to a black screen with no stream geometry.
 fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
+    *s.rustdesk_displays.borrow_mut() = Default::default();
+    if is_active(ui, s) {
+        rustdesk_displays::refresh(ui);
+    }
     if s.connected.replace(false) {
         refresh_tabs(ui);
         sync_capture(ui);
@@ -1673,9 +2001,36 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
 /// Start a worker for the session. Each call is a new generation; pollers
 /// and reconnects from an older one stop themselves.
 fn start_session(ui: Rc<App>, s: Rc<Session>) {
+    let login = match &s.endpoint {
+        Endpoint::Foreign { .. } => {
+            let Some(credentials) = s.credentials.borrow().clone() else {
+                ask_login(ui, s, None);
+                return;
+            };
+            let config = Config::load(&ui.config_path);
+            let (w, h) = ui.view_size.get();
+            Some(net::Login {
+                credentials,
+                known_certificate: config.certificates.get(&s.name).cloned(),
+                size: (
+                    u16::try_from(w).unwrap_or(1920).max(640),
+                    u16::try_from(h).unwrap_or(1080).max(480),
+                ),
+            })
+        }
+        _ => None,
+    };
     let (frame_tx, frame_rx) = sync_channel::<Picture>(2);
     let (status_tx, status_rx) = channel::<Status>();
     let (input_tx, input_rx) = unbounded_channel::<clipboard::ToWorker>();
+    if let Some(index) = ui.detached_display {
+        s.rustdesk_displays.borrow_mut().expect_display(index);
+        let _ = input_tx.send(clipboard::ToWorker::SelectRustDeskDisplay(index));
+    }
+    s.rustdesk_audio_allowed.set(true);
+    if s.rustdesk_audio_on.get() {
+        let _ = input_tx.send(clipboard::ToWorker::SetRustDeskAudio(true));
+    }
     // Replacing the sender closes the old worker's input, which ends it.
     *s.input_tx.borrow_mut() = Some(input_tx);
     s.zoom.set(1);
@@ -1705,6 +2060,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                login,
             }
             .run();
         })
@@ -1720,12 +2076,12 @@ const MAX_RETRIES: u32 = 5;
 /// reconnect when the window opens again, once per session. The connected
 /// status repeats on every stream reconfigure, such as a resize.
 fn remember_machine(ui: &Rc<App>, s: &Session) {
-    if !matches!(s.endpoint, Endpoint::Ssh(_)) || s.remembered.replace(true) {
+    if ui.detached_display.is_some() || !s.endpoint.is_listed() || s.remembered.replace(true) {
         return;
     }
-    let mut config = Config::load(&ui.config_path);
-    config.remember(&s.name);
-    save_config(ui, &config);
+    update_config(ui, |c| {
+        c.remember(&s.name);
+    });
     refresh_tabs(ui);
 }
 
@@ -1760,6 +2116,102 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
         if s.generation.get() == generation {
             start_session(ui, s);
         }
+    });
+}
+
+/// Get the login for a foreign session's machine, from the keyring or the
+/// user, then connect. `refused` says why the last one was turned down.
+fn ask_login(ui: Rc<App>, s: Rc<Session>, refused: Option<String>) {
+    let Endpoint::Foreign { target, .. } = &s.endpoint else {
+        return;
+    };
+    if s.asking.replace(true) {
+        return;
+    }
+    let target = target.clone();
+    let generation = s.generation.get();
+    set_status(&ui, &s, &format!("Logging in to {}…", s.name));
+    glib::spawn_future_local(async move {
+        let credentials =
+            foreign_ui::credentials(&ui.window, &s.name, &target, refused.as_deref()).await;
+        s.asking.set(false);
+        // Closed or restarted meanwhile.
+        let current = s.generation.get() == generation
+            && find_session(&ui, &s.name).is_some_and(|open| Rc::ptr_eq(&open, &s));
+        if !current {
+            return;
+        }
+        match credentials {
+            Some(login) => {
+                *s.credentials.borrow_mut() = Some(login.credentials);
+                s.remember_login.set(login.remember);
+                start_session(ui, s);
+            }
+            None => {
+                s.gave_up.set(true);
+                set_status(
+                    &ui,
+                    &s,
+                    &format!("Not logged in to {} — click the tab to try again", s.name),
+                );
+            }
+        }
+    });
+}
+
+/// After an ssh machine failed to let ssh in, look for RDP and RustDesk on
+/// it, once, and offer to use what answers.
+fn probe_foreign(ui: Rc<App>, s: Rc<Session>) {
+    let Endpoint::Ssh(target) = &s.endpoint else {
+        return;
+    };
+    if s.probed.replace(true) || s.connected.get() {
+        return;
+    }
+    // One that worked over ssh before is only down for now.
+    if Config::load(&ui.config_path)
+        .machines
+        .iter()
+        .any(|m| *m == s.name)
+    {
+        return;
+    }
+    let host = target.host.clone();
+    glib::spawn_future_local(async move {
+        let Some(kind) = foreign_ui::probe(&host).await else {
+            return;
+        };
+        tracing::info!(machine = %s.name, kind = kind.label(), "found instead of ssh");
+        // It connected meanwhile, or the tab was closed.
+        if s.connected.get() || find_session(&ui, &s.name).is_none_or(|o| !Rc::ptr_eq(&o, &s)) {
+            return;
+        }
+        if !foreign_ui::confirm_switch(&ui.window, &s.name, kind).await {
+            return;
+        }
+        let target = match gliff_foreign::Target::from_ssh_host(kind, &host) {
+            Ok(target) => target,
+            Err(why) => {
+                set_status(&ui, &s, &why);
+                return;
+            }
+        };
+        let new_name = target.to_string();
+        update_config(&ui, |c| c.rename(&s.name, &new_name));
+        stop_session(&ui, &s.name);
+        match find_session(&ui, &new_name) {
+            Some(open) => show_session(&ui, &open),
+            None => open_session(
+                &ui,
+                Endpoint::Foreign {
+                    name: new_name,
+                    target,
+                },
+            ),
+        }
+        // Closing the only tab opened the address bar; the machine has one
+        // again.
+        show_address_bar(&ui, false);
     });
 }
 
@@ -1866,6 +2318,13 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
             }
         }
         if let Some(p) = latest {
+            if ui
+                .detached_display
+                .is_some_and(|index| p.rustdesk_display != Some(index))
+                || !s.rustdesk_displays.borrow().accepts(p.rustdesk_display)
+            {
+                return glib::ControlFlow::Continue;
+            }
             match frame_texture(p.frame) {
                 Ok(texture) => {
                     // Geometry follows the frame that really paints, so the
@@ -1879,6 +2338,12 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
                             .set_frame(texture.clone(), device_scale(&ui), p.view);
                     }
                     *s.last_frame.borrow_mut() = Some((texture, p.view));
+                    if s.rustdesk_displays.borrow_mut().painted(p.rustdesk_display) {
+                        set_status(&ui, &s, "");
+                        if is_active(&ui, &s) {
+                            rustdesk_displays::refresh(&ui);
+                        }
+                    }
                 }
                 Err(e) => tracing::warn!(error = %e, "frame texture import failed"),
             }
@@ -1939,6 +2404,35 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
         }
         while let Ok(status) = rx.try_recv() {
             match status {
+                Status::RustDeskDisplays {
+                    displays,
+                    active,
+                    switch_failed,
+                } => {
+                    s.rustdesk_displays
+                        .borrow_mut()
+                        .update(displays, active, switch_failed);
+                    if switch_failed {
+                        set_status(&ui, &s, "RustDesk no longer offers that monitor");
+                    }
+                    if is_active(&ui, &s) {
+                        rustdesk_displays::refresh(&ui);
+                    }
+                }
+                Status::RustDeskAudioPermission(allowed) => {
+                    s.rustdesk_audio_allowed.set(allowed);
+                    if !allowed {
+                        set_rustdesk_audio(&ui, &s, false);
+                    }
+                    refresh_rustdesk_audio(&ui);
+                }
+                Status::RustDeskAudioError(why) => {
+                    tracing::warn!(machine = %s.name, %why, "RustDesk audio stopped");
+                    set_rustdesk_audio(&ui, &s, false);
+                    if is_active(&ui, &s) {
+                        show_hint(&ui, &format!("Cannot play RustDesk audio: {why}"));
+                    }
+                }
                 // Pointer-mapping geometry (stream_size/view/scale) is not
                 // read from the config: it follows each decoded frame, so a
                 // new config never remaps clicks against the old picture.
@@ -1949,6 +2443,12 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     fps_cap,
                     headless,
                 } => {
+                    // A foreign machine took the login typed for it.
+                    if s.remember_login.replace(false) {
+                        if let Some(c) = s.credentials.borrow().as_ref() {
+                            foreign_ui::remember(&s.name, c);
+                        }
+                    }
                     s.server_view.set((view_width, view_height));
                     s.fps_cap.set(fps_cap);
                     s.headless.set(headless);
@@ -1961,7 +2461,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         send_locks(&ui, &s);
                         sync_capture(&ui);
                     }
-                    set_status(&ui, &s, "");
+                    if !s.rustdesk_displays.borrow().switching() {
+                        set_status(&ui, &s, "");
+                    }
                     // Visible before the first per-second stats arrive.
                     set_stats(&ui, &s, &video);
                     remember_machine(&ui, &s);
@@ -2059,7 +2561,13 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                 }
                 Status::Error(e) => {
                     tracing::error!(machine = %s.name, error = %e, "connection failed");
+                    // A machine that never connected may run RDP or
+                    // RustDesk instead; ssh's own reason does not reach here.
+                    let never_connected = !s.connected.get();
                     show_disconnected(&ui, &s);
+                    if never_connected {
+                        probe_foreign(ui.clone(), s.clone());
+                    }
                     schedule_reconnect(ui.clone(), s.clone(), generation, Some(&e));
                     return glib::ControlFlow::Break;
                 }
@@ -2098,6 +2606,17 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     give_up(&ui, &s);
                     offer_install(ui.clone(), s.clone(), generation);
                     return glib::ControlFlow::Break;
+                }
+                Status::AuthFailed(why) => {
+                    tracing::warn!(machine = %s.name, %why, "login refused");
+                    show_disconnected(&ui, &s);
+                    s.credentials.borrow_mut().take();
+                    ask_login(ui.clone(), s.clone(), Some(why));
+                    return glib::ControlFlow::Break;
+                }
+                Status::NewCertificate(fingerprint) => {
+                    tracing::info!(machine = %s.name, %fingerprint, "keeping the RDP certificate");
+                    update_config(&ui, |c| c.certificates.insert(s.name.clone(), fingerprint));
                 }
                 Status::Closed => {
                     show_disconnected(&ui, &s);
@@ -2238,6 +2757,17 @@ fn send_locks(ui: &App, s: &Session) {
 }
 
 fn send_to(s: &Session, msg: ClientMsg) {
+    if s.rustdesk_displays.borrow().blocks_input()
+        && matches!(
+            msg,
+            ClientMsg::PointerMotion { .. }
+                | ClientMsg::PointerAxis { .. }
+                | ClientMsg::PointerButton { pressed: true, .. }
+                | ClientMsg::Key { pressed: true, .. }
+        )
+    {
+        return;
+    }
     if let Some(tx) = s.input_tx.borrow().as_ref() {
         let _ = tx.send(clipboard::ToWorker::Send(msg));
     }
@@ -2631,6 +3161,19 @@ fn install_input_handlers(
             if pressed {
                 ui.released.set(false);
                 video.grab_focus();
+                // A new monitor may have painted under a stationary pointer.
+                // Send its actual click position before the button down.
+                if active(&ui).is_some_and(|s| s.rustdesk_displays.borrow().has_display()) {
+                    if let Some((x, y)) = event.position() {
+                        if let Some(point) = ui
+                            .window
+                            .compute_point(&video, &gtk::graphene::Point::new(x as f32, y as f32))
+                        {
+                            let (x, y) = to_remote(&ui, f64::from(point.x()), f64::from(point.y()));
+                            send(&ui, ClientMsg::PointerMotion { x, y });
+                        }
+                    }
+                }
             }
             send(&ui, ClientMsg::PointerButton { button, pressed });
             glib::Propagation::Proceed
@@ -2825,7 +3368,7 @@ fn install_fullscreen_bars(
 /// no settling delay: on the GPU tier the change costs only a reallocation
 /// of the display images and a redraw, and the CPU tier picks it up with
 /// its next frame.
-fn install_resize_handler(ui: &Rc<App>) {
+fn install_resize_handler(ui: &Rc<App>) -> glib::SourceId {
     // A Picture has no resize signal, so poll its allocation; the one-shot
     // timer sends only once the size has held for 200 ms.
     let ui = ui.clone();
@@ -2852,7 +3395,7 @@ fn install_resize_handler(ui: &Rc<App>) {
             });
         }
         glib::ControlFlow::Continue
-    });
+    })
 }
 
 /// Ask the decoder for the integer zoom the current window allows, when it
@@ -3445,12 +3988,12 @@ mod trackpad_tests {
     fn tab_names_keep_unsaved_driven_lending_and_chosen_machines() {
         let saved = vec!["alice".to_string()];
         assert_eq!(
-            super::collect_tab_names(saved.clone(), [], None, ["carol"], Some("carol")),
-            vec!["alice", "carol"]
+            super::collect_tab_names(saved.clone(), [], None, ["rdp://box"], Some("rdp://box")),
+            vec!["alice", "rdp://box"]
         );
         assert_eq!(
-            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), ["carol"], None),
-            vec!["alice", "bob", "carol"]
+            super::collect_tab_names(saved.clone(), ["alice"], Some("bob"), ["rdp://box"], None),
+            vec!["alice", "bob", "rdp://box"]
         );
         assert_eq!(
             super::collect_tab_names(saved, ["alice"], Some("alice"), ["alice"], Some("alice")),
