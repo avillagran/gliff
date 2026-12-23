@@ -359,7 +359,8 @@ mod tests {
 
     #[test]
     fn a_server_that_does_not_start_is_not_called_present() {
-        let main = "import sys\nexec(sys.argv[1])";
+        // `main` takes the size of an upload as its argument: leave it none.
+        let main = "import sys\nexec(sys.argv.pop())";
         let missing = "echo 'error while loading shared libraries: libva.so.2' >&2; exit 127";
         let reply = run_script(&[("gliff-server", missing)], main);
         assert!(
