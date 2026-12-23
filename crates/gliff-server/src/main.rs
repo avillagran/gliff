@@ -10,6 +10,7 @@ mod cua;
 mod notify;
 mod rate;
 mod session;
+mod stdio;
 mod vnc;
 mod writer;
 
@@ -214,6 +215,9 @@ fn parse_cua_version(v: &str) -> Result<String, String> {
 }
 
 fn main() -> Result<()> {
+    // Keep multi-MB buffers (OpenH264 state) on mmap so freeing returns pages
+    // immediately to the OS instead of trapping them in glibc's brk heap.
+    gliff_sw::configure_allocator();
     let cli = Cli::parse();
     // In --stdio mode stdout IS the protocol: all logs go to stderr.
     tracing_subscriber::fmt()
@@ -295,8 +299,8 @@ fn main() -> Result<()> {
             let (rd, wr) = tokio::io::split(stream);
             serve(rd, wr, cfg, control).await
         } else {
-            let rd = tokio::io::stdin();
-            let wr = tokio::io::stdout();
+            let rd = stdio::stdin_reader();
+            let wr = stdio::stdout_writer();
             serve(rd, wr, cfg, control).await
         }
     });
