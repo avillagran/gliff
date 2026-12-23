@@ -174,9 +174,8 @@ fn locks_of(keys: &xkb::State) -> (u32, Vec<String>) {
 /// What a link reports to the controller.
 struct Up {
     side: Side,
-    /// The other machine's screen in logical pixels, or `None` when the link
-    /// is down.
-    extent: Option<(f64, f64)>,
+    /// The connection now open, or `None` when the link is down.
+    open: Option<Open>,
     /// Why the link went down, when it failed.
     error: Option<String>,
     /// Why the link is over for good, when it is not tried again.
@@ -253,10 +252,24 @@ impl Drop for Handle {
     }
 }
 
+/// One connection to another machine. Its queue is its own, so input the
+/// controller still sends for a connection that ended reaches nobody, however
+/// late it hears of the end, instead of the connection after it.
+struct Open {
+    /// The other machine's screen in logical pixels.
+    extent: (f64, f64),
+    to: UnboundedSender<ClientMsg>,
+}
+
 struct Link {
     host: String,
-    to: UnboundedSender<ClientMsg>,
-    extent: Option<(f64, f64)>,
+    open: Option<Open>,
+}
+
+impl Link {
+    fn extent(&self) -> Option<(f64, f64)> {
+        self.open.as_ref().map(|o| o.extent)
+    }
 }
 
 /// The input currently going to another machine.
@@ -510,21 +523,18 @@ fn drive(
             let mut target = SshTarget::new(c.host.clone());
             target.server_bin = server_bin.to_string();
             target.server_args = vec!["--control".into(), c.side.opposite().name().into()];
-            let (to, from) = unbounded_channel();
             tokio::task::spawn_local(link(
                 c.side,
                 target,
                 keymap_rx.clone(),
                 up_tx.clone(),
-                from,
                 shared.clone(),
             ));
             links.insert(
                 c.side,
                 Link {
                     host: c.host.clone(),
-                    to,
-                    extent: None,
+                    open: None,
                 },
             );
         }
@@ -581,23 +591,23 @@ impl Controller {
     }
 
     fn send(&self, side: Side, msg: ClientMsg) {
-        if let Some(link) = self.links.get(&side) {
-            let _ = link.to.send(msg);
+        if let Some(open) = self.links.get(&side).and_then(|l| l.open.as_ref()) {
+            let _ = open.to.send(msg);
         }
     }
 
     fn on_link(&mut self, up: Up) {
         // Return the pointer from a machine that is gone while its size
         // still says where along the edge it was.
-        if up.extent.is_none() && self.active.as_ref().is_some_and(|a| a.side == up.side) {
+        if up.open.is_none() && self.active.as_ref().is_some_and(|a| a.side == up.side) {
             self.release();
         }
         let Some(link) = self.links.get_mut(&up.side) else {
             return;
         };
-        link.extent = up.extent;
+        link.open = up.open;
         let host = link.host.clone();
-        match up.extent {
+        match link.extent() {
             Some((w, h)) => {
                 tracing::info!(
                     %host,
@@ -620,7 +630,7 @@ impl Controller {
         }
         let _ = self.edges.send(EdgeCmd::Arm {
             side: up.side,
-            armed: up.extent.is_some(),
+            armed: link.open.is_some(),
         });
         if up.ended.is_some() {
             self.links.remove(&up.side);
@@ -760,7 +770,7 @@ impl Controller {
             let _ = self.edges.send(EdgeCmd::Release { along });
             return;
         }
-        let Some((w, h)) = self.links.get(&side).and_then(|l| l.extent) else {
+        let Some((w, h)) = self.links.get(&side).and_then(Link::extent) else {
             let _ = self.edges.send(EdgeCmd::Release { along });
             return;
         };
@@ -800,7 +810,7 @@ impl Controller {
         let Some(a) = self.active.as_mut() else {
             return;
         };
-        let Some(extent) = self.links.get(&a.side).and_then(|l| l.extent) else {
+        let Some(extent) = self.links.get(&a.side).and_then(Link::extent) else {
             return;
         };
         a.x += dx;
@@ -858,7 +868,7 @@ impl Controller {
         let along = self
             .links
             .get(&a.side)
-            .and_then(|l| l.extent)
+            .and_then(Link::extent)
             .map_or(0.5, |(w, h)| along_edge(a.side, (a.x, a.y), (w, h)));
         self.release_at(along);
     }
@@ -915,13 +925,12 @@ async fn link(
     target: SshTarget,
     mut keymap: watch::Receiver<String>,
     up: UnboundedSender<Up>,
-    mut out: UnboundedReceiver<ClientMsg>,
     shared: Rc<Shared>,
 ) {
     let mut delay = RETRY_FIRST;
     loop {
         let started = Instant::now();
-        let ended = session(side, &target, &mut keymap, &up, &mut out, &shared).await;
+        let ended = session(side, &target, &mut keymap, &up, &shared).await;
         shared.disconnected(side);
         let error = match ended {
             Ok(End::Closed) => {
@@ -932,7 +941,7 @@ async fn link(
                 tracing::warn!(host = %target.host, %why, "control ended");
                 let _ = up.send(Up {
                     side,
-                    extent: None,
+                    open: None,
                     error: None,
                     ended: Some(why),
                 });
@@ -946,7 +955,7 @@ async fn link(
         };
         let _ = up.send(Up {
             side,
-            extent: None,
+            open: None,
             error,
             ended: None,
         });
@@ -963,7 +972,6 @@ async fn session(
     target: &SshTarget,
     keymap: &mut watch::Receiver<String>,
     up: &UnboundedSender<Up>,
-    out: &mut UnboundedReceiver<ClientMsg>,
     shared: &Shared,
 ) -> anyhow::Result<End> {
     let SshStream {
@@ -971,7 +979,7 @@ async fn session(
         stdin,
         stdout,
     } = spawn_ssh(target).context("start ssh")?;
-    converse(side, stdout, stdin, keymap, up, out, shared).await
+    converse(side, stdout, stdin, keymap, up, shared).await
 }
 
 /// The other machine's screen, as its answer to the hello describes it.
@@ -1073,7 +1081,6 @@ async fn converse<R, W>(
     stdin: W,
     keymap: &mut watch::Receiver<String>,
     up: &UnboundedSender<Up>,
-    out: &mut UnboundedReceiver<ClientMsg>,
     shared: &Shared,
 ) -> anyhow::Result<End>
 where
@@ -1082,7 +1089,7 @@ where
 {
     let mut reader = Framed::new(stdout);
     let mut writer = Framed::new(stdin);
-    match drive_over(side, &mut reader, &mut writer, keymap, up, out, shared).await {
+    match drive_over(side, &mut reader, &mut writer, keymap, up, shared).await {
         Err(e) => match last_word(&mut reader).await {
             Some(why) => Ok(End::Final(why)),
             None => Err(e),
@@ -1097,7 +1104,6 @@ async fn drive_over<R, W>(
     writer: &mut Framed<W>,
     keymap: &mut watch::Receiver<String>,
     up: &UnboundedSender<Up>,
-    out: &mut UnboundedReceiver<ClientMsg>,
     shared: &Shared,
 ) -> anyhow::Result<End>
 where
@@ -1114,12 +1120,10 @@ where
         Ok(greeted) => greeted,
         Err(why) => return Ok(End::Final(why)),
     };
-    // Input for the connection before this one, sent until its end reached the
-    // controller. None is sent for this one before `up` announces it.
-    while out.try_recv().is_ok() {}
+    let (to, mut out) = unbounded_channel();
     let _ = up.send(Up {
         side,
-        extent: Some(extent),
+        open: Some(Open { extent, to }),
         error: None,
         ended: None,
     });
@@ -1255,7 +1259,6 @@ mod tests {
         let (server_out, stdout) = tokio::io::duplex(4096);
         let (_keymap_tx, mut keymap) = watch::channel(String::from("keymap"));
         let (up, mut ups) = unbounded_channel();
-        let (_to, mut out) = unbounded_channel();
         let shared = Shared::default();
         let server = async {
             let mut reader = Framed::new(server_in);
@@ -1268,13 +1271,13 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let end = tokio::select! {
-            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &mut out, &shared) => end,
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared) => end,
             () = server => unreachable!(),
         };
         drop(up);
         let mut extents = Vec::new();
         while let Some(up) = ups.recv().await {
-            extents.push(up.extent);
+            extents.push(up.open.map(|o| o.extent));
         }
         (end, extents)
     }
@@ -1397,7 +1400,6 @@ mod tests {
         let (server_out, stdout) = tokio::io::duplex(4096);
         let (_keymap_tx, mut keymap) = watch::channel(String::from("keymap"));
         let (up, _ups) = unbounded_channel();
-        let (_to, mut out) = unbounded_channel();
         let shared = Shared::default();
         let server = async {
             let mut writer = Framed::new(server_out);
@@ -1412,7 +1414,7 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let end = tokio::select! {
-            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &mut out, &shared) => end,
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared) => end,
             () = server => unreachable!(),
         };
         assert_eq!(end.unwrap(), End::Final("ended there".into()));
@@ -1420,37 +1422,43 @@ mod tests {
 
     #[tokio::test]
     async fn input_for_the_last_connection_is_not_sent_on_the_next() {
-        let (stdin, server_in) = tokio::io::duplex(4096);
-        let (server_out, stdout) = tokio::io::duplex(4096);
         let (_keymap_tx, mut keymap) = watch::channel(String::from("keymap"));
-        let (up, mut ups) = unbounded_channel();
-        let (to, mut out) = unbounded_channel();
+        let (up, mut ups) = unbounded_channel::<Up>();
         let shared = Shared::default();
         let key = |keycode| ClientMsg::Key {
             keycode,
             pressed: true,
         };
-        to.send(key(30)).unwrap();
-        let server = async {
-            let mut writer = Framed::new(server_out);
-            let mut reader = Framed::new(server_in);
-            reader.read_msg::<ClientMsg>().await.unwrap();
-            writer.write_msg(&ack()).await.unwrap();
-            ups.recv().await.unwrap();
-            to.send(key(31)).unwrap();
-            loop {
-                if let ClientMsg::Key { keycode, .. } = reader.read_msg().await.unwrap() {
-                    return keycode;
+        let mut last: Option<Open> = None;
+        for keycode in [30, 31] {
+            let (stdin, server_in) = tokio::io::duplex(4096);
+            let (server_out, stdout) = tokio::io::duplex(4096);
+            let server = async {
+                let mut writer = Framed::new(server_out);
+                let mut reader = Framed::new(server_in);
+                reader.read_msg::<ClientMsg>().await.unwrap();
+                writer.write_msg(&ack()).await.unwrap();
+                let open = ups.recv().await.unwrap().open.unwrap();
+                // The controller has not heard yet that the last one ended.
+                if let Some(last) = &last {
+                    let _ = last.to.send(key(1));
                 }
-            }
-        };
-        let first = tokio::select! {
-            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &mut out, &shared) => {
-                panic!("ended: {end:?}")
-            }
-            first = server => first,
-        };
-        assert_eq!(first, 31);
+                open.to.send(key(keycode)).unwrap();
+                loop {
+                    if let ClientMsg::Key { keycode, .. } = reader.read_msg().await.unwrap() {
+                        return (open, keycode);
+                    }
+                }
+            };
+            let (open, first) = tokio::select! {
+                end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &shared) => {
+                    panic!("ended: {end:?}")
+                }
+                got = server => got,
+            };
+            assert_eq!(first, keycode);
+            last = Some(open);
+        }
     }
 
     #[tokio::test(start_paused = true)]
