@@ -879,7 +879,7 @@ impl SshConfigView {
 /// cannot be told. ssh prints the paths unquoted with a space between them,
 /// so a path with spaces looks like several: every run of neighbouring words
 /// is a candidate. One that is no file does no harm, and the real paths are
-/// always among them.
+/// always among them, relative ones included: ssh runs in this directory too.
 fn known_hosts_paths(value: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
     const MOST_WORDS: usize = 16;
     let words: Vec<&str> = value.split(' ').collect();
@@ -888,9 +888,6 @@ fn known_hosts_paths(value: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
     }
     let mut paths = Vec::new();
     for from in 0..words.len() {
-        if !words[from].starts_with(['/', '~']) {
-            continue;
-        }
         for to in from..words.len() {
             match expand_ssh_path(&words[from..=to].join(" "), home) {
                 ExpandedPath::Path(p) => paths.push(p),
@@ -898,8 +895,7 @@ fn known_hosts_paths(value: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
             }
         }
     }
-    let named = words.iter().any(|w| !w.eq_ignore_ascii_case("none"));
-    (!named || !paths.is_empty()).then_some(paths)
+    Some(paths)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1250,7 +1246,9 @@ debug2: match not found
                 .known_hosts_elsewhere
         };
         assert!(elsewhere("userknownhostsfile /keys/%h"));
-        assert!(elsewhere("userknownhostsfile relative"));
+        let mixed = known_hosts_paths("known_hosts /etc/ssh/kh", None).unwrap();
+        assert!(mixed.contains(&PathBuf::from("known_hosts")));
+        assert!(mixed.contains(&PathBuf::from("/etc/ssh/kh")));
         assert!(elsewhere("knownhostscommand /usr/bin/keys %H"));
         assert!(!elsewhere("userknownhostsfile none"));
     }
