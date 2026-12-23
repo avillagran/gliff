@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "gliff"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-cua"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-probe"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-proto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "minicbor",
  "proptest",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-sw"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "gliff-proto",
  "openh264",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-transport"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "gliff-proto",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-va"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "pkg-config",
  "thiserror",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-vk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ash",
  "drm-fourcc",
@@ -1155,7 +1155,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hypr-capture"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-input"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-ipc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rustix 1.1.4",
  "serde",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-wl"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
