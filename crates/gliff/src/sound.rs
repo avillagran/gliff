@@ -7,6 +7,8 @@
 //! stream ends: the script restores it on exit, and ssh going away ends it.
 //! The output muted and unmuted is the one that was the default when the
 //! sound started, even if another becomes the default meanwhile.
+//! Runs can overlap, such as a new one and the end of the one before, or two
+//! computers listening at once: the last to end unmutes the output.
 //! It mutes only once the capture has woken the output: WirePlumber restores
 //! a suspended output's saved mute when it wakes, which would undo it.
 
@@ -39,18 +41,28 @@ const STDERR_LINES: usize = 4;
 
 /// Runs on the other machine as `sh -c`. It must hold no `'` or `\`, which
 /// the remote login shell would not keep.
+///
+/// Each run holds a shared lock on `.users` while it lasts, and `.muted` says
+/// that gliff muted the output, not its user. Both change under `.lock`.
 const REMOTE_SCRIPT: &str = r#"command -v pw-record >/dev/null || { echo "pw-record (PipeWire) is not installed there" >&2; exit 127; }
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 sink=$(pactl get-default-sink 2>/dev/null)
 sink=${sink:-@DEFAULT_SINK@}
-was=$(pactl get-sink-mute "$sink" 2>/dev/null)
-pw-record "$@" -P "{ stream.capture.sink = true }" - &
+command -v flock >/dev/null || flock() { :; }
+run="$XDG_RUNTIME_DIR/gliff-sound.$sink"
+exec 8>"$run.users" 9>"$run.lock"
+flock 9
+flock -s 8
+[ "$(pactl get-sink-mute "$sink" 2>/dev/null)" = "Mute: no" ] && : >"$run.muted"
+ours=; [ -e "$run.muted" ] && ours=1
+flock -u 9
+pw-record "$@" -P "{ stream.capture.sink = true }" - 8>&- 9>&- &
 rec=$!
-restore() { kill $rec 2>/dev/null; [ "$was" = "Mute: no" ] && pactl set-sink-mute "$sink" 0; }
+restore() { kill $rec 2>/dev/null; flock 9; flock -u 8; [ "$ours" ] && flock -n -x 8 && { rm -f "$run.muted"; pactl set-sink-mute "$sink" 0; }; }
 trap restore EXIT
 trap exit HUP INT TERM PIPE
 for i in 1 2 3 4 5 6 7 8 9 10; do pactl list short sinks 2>/dev/null | grep -F "$sink" | grep -q RUNNING && break; sleep 0.2; done
-[ "$was" = "Mute: no" ] && { pactl set-sink-mute "$sink" 1; sleep 1; pactl set-sink-mute "$sink" 1; }
+[ "$ours" ] && { pactl set-sink-mute "$sink" 1; sleep 1; pactl set-sink-mute "$sink" 1; }
 wait $rec"#;
 
 /// Another machine's sound, playing here. Dropping it stops the sound.
@@ -216,6 +228,96 @@ mod tests {
     #[test]
     fn remote_script_survives_the_remote_shell() {
         assert!(!REMOTE_SCRIPT.contains(['\'', '\\']));
+    }
+
+    /// A machine whose output is a file, and the script running on it.
+    struct Remote(tempfile::TempDir);
+
+    impl Remote {
+        fn new(muted: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let remote = Self(tempfile::tempdir().unwrap());
+            std::fs::write(remote.path("mute"), muted).unwrap();
+            let pactl = r#"#!/bin/sh
+case "$1" in
+get-default-sink) echo speakers ;;
+get-sink-mute) echo "Mute: $(cat "$XDG_RUNTIME_DIR/mute")" ;;
+set-sink-mute) [ "$3" = 1 ] && v=yes || v=no; printf %s "$v" >"$0.$$"; mv "$0.$$" "$XDG_RUNTIME_DIR/mute" ;;
+list) echo "1 speakers RUNNING" ;;
+esac
+"#;
+            let record = "#!/bin/sh\necho >>\"$XDG_RUNTIME_DIR/runs\"\nexec sleep 30 >/dev/null\n";
+            for (name, body) in [("pactl", pactl), ("pw-record", record)] {
+                std::fs::write(remote.path(name), body).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(remote.path(name), mode).unwrap();
+            }
+            remote
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.0.path().join(name)
+        }
+
+        fn muted(&self) -> String {
+            std::fs::read_to_string(self.path("mute")).unwrap()
+        }
+
+        fn until(&self, what: &str, done: impl Fn() -> bool) {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed().as_secs() < 20, "waited for {what}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// Start the script and wait until it records, as run number `nth`.
+        fn listen(&self, nth: usize) -> Child {
+            let path = std::env::var("PATH").unwrap();
+            let child = Command::new("sh")
+                .args(["-c", REMOTE_SCRIPT, "gliff"])
+                .env("PATH", format!("{}:{path}", self.0.path().display()))
+                .env("XDG_RUNTIME_DIR", self.0.path())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            self.until("a recording", || {
+                std::fs::read(self.path("runs")).is_ok_and(|runs| runs.len() == nth)
+            });
+            child
+        }
+
+        /// End a run as ssh going away does.
+        fn hang_up(&self, mut run: Child) {
+            let pid = run.id().to_string();
+            assert!(Command::new("kill")
+                .args(["-HUP", &pid])
+                .status()
+                .unwrap()
+                .success());
+            run.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_last_run_to_end_unmutes_the_output() {
+        let remote = Remote::new("no");
+        let first = remote.listen(1);
+        remote.until("the output to be muted", || remote.muted() == "yes");
+        // Started again before the first has cleaned up.
+        let second = remote.listen(2);
+        remote.hang_up(first);
+        assert_eq!(remote.muted(), "yes", "the second run still plays here");
+        remote.hang_up(second);
+        assert_eq!(remote.muted(), "no");
+    }
+
+    #[test]
+    fn an_output_its_user_muted_stays_muted() {
+        let remote = Remote::new("yes");
+        let run = remote.listen(1);
+        remote.hang_up(run);
+        assert_eq!(remote.muted(), "yes");
     }
 
     #[test]

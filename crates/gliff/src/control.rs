@@ -268,6 +268,60 @@ struct Active {
     buttons: BTreeSet<u32>,
     /// The layout and locks last sent there.
     locks: Option<(u32, Vec<String>)>,
+    /// Keys the compositor listed as down when keyboard focus arrived, until
+    /// the following `Modifiers` event says which of them are truly depressed.
+    listed: Option<Vec<u32>>,
+    /// Keys held there on the word of `listed`, not of a key press seen here.
+    adopted: BTreeSet<u32>,
+}
+
+/// The modifiers `code` holds down while pressed, in the layout of `keys`;
+/// `0` for a key that is no plain modifier. Lock keys return `0` too: pressing
+/// them remotely would toggle the lock, which `KeyboardLocks` already carries.
+fn modifiers_of(keys: &xkb::State, code: u32) -> u32 {
+    let mut alone = xkb::State::new(&keys.get_keymap());
+    alone.update_mask(
+        0,
+        0,
+        0,
+        0,
+        0,
+        keys.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+    );
+    alone.update_key(
+        xkb::Keycode::new(code.saturating_add(8)),
+        xkb::KeyDirection::Down,
+    );
+    if alone.serialize_mods(xkb::STATE_MODS_LATCHED | xkb::STATE_MODS_LOCKED) != 0 {
+        return 0;
+    }
+    alone.serialize_mods(xkb::STATE_MODS_DEPRESSED)
+}
+
+fn holds(keys: &xkb::State, code: u32, depressed: u32) -> bool {
+    let mods = modifiers_of(keys, code);
+    mods != 0 && mods & depressed == mods
+}
+
+impl Active {
+    /// Reconcile keys listed on keyboard entry and previously adopted keys
+    /// against `depressed`, returning `(keys_to_release, keys_to_press)`.
+    fn sync_held(&mut self, keys: Option<&xkb::State>, depressed: u32) -> (Vec<u32>, Vec<u32>) {
+        let held = |c: u32| keys.is_some_and(|k| holds(k, c, depressed));
+        let lifted: Vec<u32> = self.adopted.iter().copied().filter(|&c| !held(c)).collect();
+        for c in &lifted {
+            self.adopted.remove(c);
+            self.keys.remove(c);
+        }
+        let mut pressed = Vec::new();
+        for c in self.listed.take().unwrap_or_default() {
+            if held(c) && self.keys.insert(c) {
+                self.adopted.insert(c);
+                pressed.push(c);
+            }
+        }
+        (lifted, pressed)
+    }
 }
 
 /// This machine's clipboard, shared with every machine it drives: what is
@@ -598,6 +652,8 @@ impl Controller {
                 let Some(a) = self.active.as_mut() else {
                     return;
                 };
+                a.listed = None;
+                a.adopted.remove(&code);
                 if pressed {
                     a.keys.insert(code);
                 } else if !a.keys.remove(&code) {
@@ -614,6 +670,11 @@ impl Controller {
                     },
                 );
             }
+            EdgeEvent::HeldKeys(keys) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.listed = Some(keys);
+                }
+            }
             EdgeEvent::Modifiers {
                 depressed,
                 latched,
@@ -622,6 +683,30 @@ impl Controller {
             } => {
                 if let Some(keys) = self.keys.as_mut() {
                     keys.update_mask(depressed, latched, locked, 0, 0, group);
+                }
+                let synced = self
+                    .active
+                    .as_mut()
+                    .map(|a| (a.side, a.sync_held(self.keys.as_ref(), depressed)));
+                if let Some((side, (lifted, pressed))) = synced {
+                    for code in lifted {
+                        self.send(
+                            side,
+                            ClientMsg::Key {
+                                keycode: code,
+                                pressed: false,
+                            },
+                        );
+                    }
+                    for code in pressed {
+                        self.send(
+                            side,
+                            ClientMsg::Key {
+                                keycode: code,
+                                pressed: true,
+                            },
+                        );
+                    }
                 }
                 self.send_locks();
             }
@@ -687,6 +772,8 @@ impl Controller {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             locks: None,
+            listed: None,
+            adopted: BTreeSet::new(),
         });
         self.send(side, ClientMsg::PointerMotion { x, y });
         self.send_locks();
@@ -1285,6 +1372,84 @@ mod tests {
         // Going straight back where it came from is not a mistake.
         assert!(!still_returning(returned, Side::Left, at));
         assert!(!still_returning(None, Side::Right, at));
+    }
+
+    #[test]
+    fn holds_filters_stale_non_modifier_and_lock_keys() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let state = |layout: &str, options: Option<String>| {
+            let keymap = xkb::Keymap::new_from_names(
+                &ctx,
+                "",
+                "",
+                layout,
+                "",
+                options,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap();
+            let state = xkb::State::new(&keymap);
+            (keymap, state)
+        };
+        let (km, us) = state("us", None);
+        let shift = 1u32 << km.mod_get_index(xkb::MOD_NAME_SHIFT);
+        let lock = 1u32 << km.mod_get_index(xkb::MOD_NAME_CAPS);
+        let mod4 = 1u32 << km.mod_get_index(xkb::MOD_NAME_LOGO);
+        const LEFT_SHIFT: u32 = 42;
+        const RIGHT_META: u32 = 126;
+        const LEFT_META: u32 = 125;
+        const KEY_A: u32 = 30;
+        const CAPS: u32 = 58;
+
+        assert!(holds(&us, LEFT_SHIFT, shift));
+        assert!(!holds(&us, RIGHT_META, shift), "stale RightMeta rejected");
+        assert!(!holds(&us, RIGHT_META, 0));
+        assert!(holds(&us, RIGHT_META, mod4));
+        assert!(!holds(&us, KEY_A, shift), "plain letter rejected");
+        assert!(!holds(&us, CAPS, lock), "lock key rejected");
+        assert!(!holds(&us, 9999, !0));
+
+        // Remaps (ctrl:nocaps, German AltGr/Mod5) derive from the keymap.
+        let (km_nc, nc) = state("us", Some("ctrl:nocaps".into()));
+        let ctrl = 1u32 << km_nc.mod_get_index(xkb::MOD_NAME_CTRL);
+        assert!(holds(&nc, CAPS, ctrl));
+
+        let (km_de, de) = state("de", None);
+        let mod5 = 1u32 << km_de.mod_get_index("Mod5");
+        let mod1 = 1u32 << km_de.mod_get_index(xkb::MOD_NAME_ALT);
+        const RIGHT_ALT: u32 = 100;
+        assert!(holds(&de, RIGHT_ALT, mod5));
+        assert!(!holds(&de, RIGHT_ALT, mod1));
+
+        // Active::sync_held reconciles listed keys and later Modifiers updates.
+        let mut a = Active {
+            side: Side::Right,
+            x: 0.0,
+            y: 0.0,
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+            locks: None,
+            listed: Some(vec![LEFT_SHIFT, RIGHT_META, KEY_A]),
+            adopted: BTreeSet::new(),
+        };
+        assert_eq!(a.sync_held(Some(&us), shift), (vec![], vec![LEFT_SHIFT]));
+        assert_eq!(a.sync_held(Some(&us), 0), (vec![LEFT_SHIFT], vec![]));
+
+        // Stale RightMeta alongside real LeftMeta is lifted once Mod4 clears.
+        a.listed = Some(vec![LEFT_META, RIGHT_META]);
+        assert_eq!(
+            a.sync_held(Some(&us), mod4),
+            (vec![], vec![LEFT_META, RIGHT_META])
+        );
+        a.adopted.remove(&LEFT_META);
+        a.keys.remove(&LEFT_META);
+        assert_eq!(a.sync_held(Some(&us), 0), (vec![RIGHT_META], vec![]));
+
+        // Real presses are never lifted by sync_held, and missing keymap fails closed.
+        a.keys.insert(KEY_A);
+        a.listed = Some(vec![LEFT_SHIFT]);
+        assert_eq!(a.sync_held(None, shift), (vec![], vec![]));
+        assert!(a.keys.contains(&KEY_A));
     }
 
     #[test]
