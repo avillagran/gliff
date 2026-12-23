@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::{self, Report};
 use crate::display::{Display, Target};
+use crate::remote_install::{self, Outcome};
 use crate::sound::Sound;
 use crate::tray::Tray;
 use crate::{App, Config};
@@ -176,6 +177,8 @@ pub struct Controller {
     /// The machines driven from this computer's edges, by name.
     driven: RefCell<BTreeMap<String, Driven>>,
     next_id: Cell<u64>,
+    /// Machines being checked, or updated, before they are driven.
+    checking: RefCell<BTreeMap<String, u64>>,
     hide_button: gtk::Button,
     /// The tray icon, while the window is hidden in it.
     tray: RefCell<Option<Tray>>,
@@ -203,6 +206,7 @@ impl Controller {
             control_button: control_button.clone(),
             driven: RefCell::new(BTreeMap::new()),
             next_id: Cell::new(0),
+            checking: RefCell::default(),
             hide_button: hide_button.clone(),
             tray: RefCell::new(None),
             sound_button: sound_button.clone(),
@@ -277,6 +281,7 @@ impl Controller {
         let weak = Rc::downgrade(&this);
         ui.window.connect_close_request(move |_| {
             if let Some(c) = weak.upgrade() {
+                c.checking.borrow_mut().clear();
                 c.stop();
                 // Joined here, so each pointer is back before the app goes.
                 c.driven.borrow_mut().clear();
@@ -728,15 +733,13 @@ impl Controller {
     }
 
     /// Drive `name` from the edge on `settings.side`, until stopped.
-    fn start_control(self: &Rc<Self>, name: String, settings: &Settings) {
-        let Some(ui) = self.ui.upgrade() else {
-            return;
-        };
-        if self.owns(&name) {
+    /// Why `name` cannot be driven with `settings` now, already shown.
+    fn control_refused(&self, name: &str, settings: &Settings) -> bool {
+        if self.owns(name) {
             self.note(&format!(
                 "{name}'s screen is in use as a screen of this computer. Stop that first."
             ));
-            return;
+            return true;
         }
         let taken = self
             .driven
@@ -750,8 +753,96 @@ impl Controller {
                  on another side.",
                 settings.side
             ));
+            return true;
+        }
+        false
+    }
+
+    /// Drive `name`, once its gliff-server can be, offering to update it
+    /// when it is too old: left to fail, it would only retry for ever.
+    fn start_control(self: &Rc<Self>, name: String, settings: &Settings) {
+        if self.control_refused(&name, settings) || self.checking.borrow().contains_key(&name) {
             return;
         }
+        let attempt = self.next_id.get() + 1;
+        self.next_id.set(attempt);
+        self.checking.borrow_mut().insert(name.clone(), attempt);
+        self.note(&format!("Checking {name}…"));
+        let settings = settings.clone();
+        let c = self.clone();
+        glib::spawn_future_local(async move {
+            let server_bin = c.server_for(&name, attempt).await;
+            if !c.check_is_current(&name, attempt) {
+                return;
+            }
+            c.cancel_check(&name);
+            if let Some(server_bin) = server_bin {
+                if !c.control_refused(&name, &settings) {
+                    c.drive(name, &settings, server_bin);
+                }
+            }
+        });
+    }
+
+    /// The gliff-server to drive `name` with, after updating it if the user
+    /// agrees; `None` when it cannot be driven. A machine that does not
+    /// answer counts: connecting says why it failed.
+    async fn server_for(&self, name: &str, attempt: u64) -> Option<String> {
+        let ui = self.ui.upgrade()?;
+        let server_bin = ui.cli.server_bin.clone();
+        if let Some(found) = self.server_that_controls(name, &server_bin).await {
+            return Some(found);
+        }
+        if !self.check_is_current(name, attempt) {
+            return None;
+        }
+        let confirmed = remote_install::confirm_update(&ui.window, name).await;
+        if !self.check_is_current(name, attempt) {
+            return None;
+        }
+        if !confirmed {
+            self.note(&format!(
+                "{name} needs a newer gliff-server to be controlled."
+            ));
+            return None;
+        }
+        self.note(&format!("Installing gliff-server on {name}…"));
+        match remote_install::update_server(name).await {
+            Outcome::Ready(_) | Outcome::Shadowed(_) => {}
+            Outcome::Failed(why) => {
+                self.note(&format!("Could not install gliff-server: {why}"));
+                return None;
+            }
+        }
+        if let Some(found) = self.server_that_controls(name, &server_bin).await {
+            return Some(found);
+        }
+        self.note(&format!(
+            "{name} still runs an older gliff-server, which comes first on its PATH \
+             over ssh."
+        ));
+        None
+    }
+
+    /// `server_bin` when it can control `name`, or did not say; else the
+    /// one gliff installs for the user there, when that one can, as an
+    /// older package first on that machine's PATH would hide it.
+    async fn server_that_controls(&self, name: &str, server_bin: &str) -> Option<String> {
+        if remote_install::supports_control(name, server_bin).await != Some(false) {
+            return Some(server_bin.to_string());
+        }
+        let user_server = remote_install::USER_SERVER;
+        if remote_install::supports_control(name, user_server).await == Some(true) {
+            tracing::info!(machine = %name, server = user_server, "driving with the user install");
+            return Some(user_server.to_string());
+        }
+        None
+    }
+
+    fn drive(self: &Rc<Self>, name: String, settings: &Settings, server_bin: String) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
         let Some(side) = hypr_edge::Side::parse(&settings.side) else {
             return;
         };
@@ -761,7 +852,7 @@ impl Controller {
                 side,
                 host: name.clone(),
             }],
-            ui.cli.server_bin.clone(),
+            server_bin,
             ui.cli.release_hotkey.clone(),
             !ui.cli.no_clipboard,
             tx,
@@ -854,7 +945,16 @@ impl Controller {
 
     /// Stop driving `name`. Its thread gives the pointer back and is joined
     /// off the main loop.
+    fn check_is_current(&self, name: &str, attempt: u64) -> bool {
+        self.checking.borrow().get(name) == Some(&attempt)
+    }
+
+    pub fn cancel_check(&self, name: &str) {
+        self.checking.borrow_mut().remove(name);
+    }
+
     pub fn stop_control(&self, name: &str) {
+        self.cancel_check(name);
         let Some(mut driven) = self.driven.borrow_mut().remove(name) else {
             return;
         };

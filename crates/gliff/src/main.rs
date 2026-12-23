@@ -1440,6 +1440,9 @@ fn show_nothing(ui: &Rc<App>) {
 /// End a machine's session. When it was the one shown, the window moves to
 /// the nearest running tab, to the right first.
 fn stop_session(ui: &Rc<App>, name: &str) {
+    if let Some(controller) = ui.monitor.borrow().as_ref() {
+        controller.cancel_check(name);
+    }
     let Some(s) = find_session(ui, name) else {
         return;
     };
@@ -1477,6 +1480,9 @@ fn stop_session(ui: &Rc<App>, name: &str) {
 
 /// Drop a machine that is not running from the remembered list.
 fn forget_machine(ui: &Rc<App>, name: &str) {
+    if let Some(controller) = ui.monitor.borrow().as_ref() {
+        controller.cancel_check(name);
+    }
     let mut config = Config::load(&ui.config_path);
     config.forget(name);
     save_config(ui, &config);
@@ -1791,6 +1797,12 @@ fn offer_install(ui: Rc<App>, s: Rc<Session>, generation: u64) {
                     s.retries.set(0);
                     s.gave_up.set(false);
                     start_session(ui.clone(), s.clone());
+                }
+            }
+            remote_install::Outcome::Shadowed(why) => {
+                tracing::warn!(machine = %s.name, %why, "remote install hidden");
+                if current() {
+                    set_status(&ui, &s, &why);
                 }
             }
             remote_install::Outcome::Failed(why) => {

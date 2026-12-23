@@ -5,14 +5,18 @@ back. It downloads the gliff package from the Omarchy repository configured in
 /etc/pacman.conf, checks it against the repository database and the machine's
 own pacman keyring, and copies the binaries to ~/.local. Nothing runs as root
 and nothing outside the user's home changes; the download is deleted.
+
+With a size argument, it instead reads a gliff-server binary from stdin.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -32,6 +36,7 @@ FILES = {
     "usr/bin/gliff-server": ".local/bin/gliff-server",
 }
 BINARIES = ["usr/bin/gliff", "usr/bin/gliff-server"]
+SERVER = FILES["usr/bin/gliff-server"]
 
 
 class Refused(Exception):
@@ -128,6 +133,13 @@ def missing_libraries(paths):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def on_path(target):
+    """Whether `gliff-server` over ssh here is `target`: ~/.local/bin may be
+    missing from PATH, or an older package may come first on it."""
+    found = shutil.which("gliff-server")
+    return bool(found) and os.path.realpath(found) == os.path.realpath(target)
 
 
 def read_manifest():
@@ -228,7 +240,84 @@ def why_broken(server):
     return lines[-1] if lines else f"exit status {r.returncode}"
 
 
+def check_upload(upload, size):
+    """The version of the uploaded gliff-server, once it has proved it runs here."""
+    if upload.stat().st_size != size:
+        raise Refused("upload", "The upload did not finish")
+    os.chmod(upload, 0o755)
+    try:
+        help_text = run([str(upload), "--help"])
+        version = run([str(upload), "--version"]).stdout.split()
+    except OSError as e:
+        raise Refused("incompatible", f"This gliff-server does not run on that machine: {e.strerror}") from None
+    if help_text.returncode or "--control" not in help_text.stdout:
+        why = help_text.stderr.strip().splitlines()[-1:] or ["it failed to start"]
+        raise Refused("incompatible", f"This gliff-server does not run on that machine: {why[0]}")
+    return version[-1] if version else "?"
+
+
+def adopt(size):
+    """Replace ~/.local/bin/gliff-server with the one just uploaded.
+
+    Like `install` it replaces only gliff's own file, and the upload has to
+    run here first, so a failure leaves the working server in place."""
+    bin_dir = (HOME / SERVER).parent
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".gliff-upload-", dir=bin_dir) as work:
+        upload = pathlib.Path(work) / "gliff-server"
+        with upload.open("wb") as stream:
+            remaining = size
+            while remaining:
+                chunk = sys.stdin.buffer.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise Refused("upload", "The upload did not finish")
+                stream.write(chunk)
+                remaining -= len(chunk)
+            if sys.stdin.buffer.read(1):
+                raise Refused("upload", "The upload exceeded its expected size")
+        version = check_upload(upload, size)
+        with install_lock() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            adopt_verified(upload, version)
+    target = HOME / SERVER
+    reply(ok=True, status="installed", version=version, path=str(target), on_path=on_path(target))
+
+
+def install_lock():
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    return MANIFEST.with_suffix(".lock").open("a")
+
+
+def adopt_verified(upload, version):
+    manifest = read_manifest()
+    target = HOME / SERVER
+    if os.path.lexists(target):
+        meta = target.lstat()
+        ours = (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                and digest(target) in owned_hashes(manifest, SERVER))
+        if not ours:
+            raise Refused("conflict", f"~/{SERVER} already exists and was not installed by gliff")
+    data = upload.read_bytes()
+    files = dict(manifest.get("files", {}))
+    pending = {SERVER: hashlib.sha256(data).hexdigest()}
+    write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
+    write_atomic(target, data, 0o755)
+    files[SERVER] = pending[SERVER]
+    write_manifest({"version": version, "complete": True, "files": files})
+
+
+def interrupted_upload(_signal, _frame):
+    raise Refused("upload", "The upload was interrupted")
+
+
 def main():
+    if len(sys.argv) > 1:
+        size = int(sys.argv[1])
+        if size <= 0:
+            raise Refused("upload", "The upload size is invalid")
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, interrupted_upload)
+        return adopt(size)
     found = shutil.which("gliff-server")
     if found and not unfinished(read_manifest()):
         broken = why_broken(found)
@@ -262,10 +351,10 @@ def main():
         missing = missing_libraries(staged / b for b in BINARIES)
         if missing:
             raise Refused("libraries", "Missing libraries on that machine: " + ", ".join(missing))
-        install(staged, version)
-    bin_dir = str(HOME / ".local/bin")
-    reply(ok=True, status="installed", version=version, path=str(HOME / FILES["usr/bin/gliff-server"]),
-          on_path=bin_dir in os.environ.get("PATH", "").split(":"))
+        with install_lock() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            install(staged, version)
+    reply(ok=True, status="installed", version=version, path=str(HOME / SERVER), on_path=on_path(HOME / SERVER))
 
 
 if __name__ == "__main__":
