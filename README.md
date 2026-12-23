@@ -187,6 +187,21 @@ gliff-server --vnc 0.0.0.0:5900 --headless --size 1024x768 \
 See [docs/vnc.md](docs/vnc.md) for the options, the clients it works with,
 and what to know about VNC's security.
 
+**Computer use.** An AI agent such as Claude Code, Codex, or Cursor can use
+a remote machine's desktop through MCP (enabled by default in `standard` mode;
+turn it off anytime with `gliff-server --cua-disable` on Linux, the menu bar
+toggle on macOS, or `gliff-win --disable-cua` on Windows). gliff carries the
+session over ssh:
+
+```
+gliff mcp --config user@host   # MCP client configuration to paste
+gliff mcp --status user@host   # is it on, and is the driver installed?
+```
+
+The computer button in the title bar shows the same for the machine you are
+looking at. [docs/cua.md](docs/cua.md) covers macOS and Windows hosts, the
+permission modes, and the kill switch.
+
 ## If something does not work
 
 - Run `gliff-probe all` on each machine. It checks the compositor, the GPU
@@ -216,5 +231,7 @@ and what to know about VNC's security.
 - [docs/development.md](docs/development.md): building, running on one
   machine, and the tests.
 - [docs/vnc.md](docs/vnc.md): serving a screen to VNC clients.
+- [docs/cua.md](docs/cua.md): computer use for AI agents, its security
+  model, and MCP client setup.
 
 gliff is released under the MIT license.
