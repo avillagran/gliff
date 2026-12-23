@@ -5,10 +5,12 @@
 
 use std::future::Future;
 use std::rc::Rc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use gliff_bridge::Bridge;
 use gliff_proto::{
@@ -28,6 +30,11 @@ use crate::notify;
 use crate::session::{
     ended_by_host, handshake, now_ms, report_setup, spawn_reader, Inbound, END_NOTICE_TIMEOUT,
 };
+
+/// How long the client may say nothing. It pings every two seconds and gives
+/// a link up after six, so one that is silent for longer is gone, and the keys
+/// and buttons it held are to be let go.
+const CLIENT_SILENCE: Duration = Duration::from_secs(10);
 
 pub async fn run<R, W>(
     rd: R,
@@ -135,9 +142,10 @@ where
     );
     let mut msg_rx = spawn_reader(reader);
     let mut clip_open = true;
+    let mut heard = Instant::now();
     loop {
         let msg = tokio::select! {
-            msg = msg_rx.recv() => msg,
+            msg = unless_silent(heard, msg_rx.recv()) => msg?,
             () = &mut shutdown => {
                 end_by_host(&mut writer).await;
                 break;
@@ -145,11 +153,15 @@ where
             out = clip_out_rx.recv() => {
                 if let Some((msg, payload)) = out {
                     let msg = ServerMsg::from(msg);
-                    if payload.is_empty() {
-                        writer.write_msg(&msg).await?;
-                    } else {
-                        writer.write_msg_with_payloads(&msg, &[&payload]).await?;
-                    }
+                    // A client that takes nothing is as gone as a silent one.
+                    let written = async {
+                        if payload.is_empty() {
+                            writer.write_msg(&msg).await
+                        } else {
+                            writer.write_msg_with_payloads(&msg, &[&payload]).await
+                        }
+                    };
+                    unless_silent(Instant::now(), written).await??;
                 }
                 continue;
             }
@@ -163,6 +175,7 @@ where
                 continue;
             }
         };
+        heard = Instant::now();
         let msg = match msg {
             Some(Inbound::Msg(msg)) => msg,
             Some(Inbound::Clipboard(msg, payload)) => {
@@ -216,8 +229,31 @@ where
     Ok(())
 }
 
+/// What `read` gives, or an error once the client has been silent for
+/// [`CLIENT_SILENCE`] since `heard`.
+async fn unless_silent<T>(heard: Instant, read: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout_at(heard + CLIENT_SILENCE, read)
+        .await
+        .context("the client stopped answering")
+}
+
 /// Tell the client that this machine ended the control.
 async fn end_by_host<W: AsyncWrite + Unpin>(writer: &mut Framed<W>) {
     tracing::info!("control ended by signal");
     let _ = tokio::time::timeout(END_NOTICE_TIMEOUT, writer.write_msg(&ended_by_host())).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_given_up_and_a_late_message_is_not_lost() {
+        let heard = Instant::now();
+        let silent = unless_silent(heard, std::future::pending::<()>()).await;
+        assert!(silent.is_err());
+        assert_eq!(heard.elapsed(), CLIENT_SILENCE);
+        // What had arrived by the time this looks still counts.
+        assert_eq!(unless_silent(heard, async { 7 }).await.unwrap(), 7);
+    }
 }

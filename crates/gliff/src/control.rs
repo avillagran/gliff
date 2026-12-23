@@ -13,7 +13,8 @@ use bytes::Bytes;
 use gliff_bridge::Bridge;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
-    ClientCaps, ClientMsg, ClipboardMsg, ServerMsg, FEATURE_KEYBOARD_LOCKS, PROTOCOL_VERSION,
+    ClientCaps, ClientMsg, ClipboardMsg, ServerMsg, ERROR_ENDED_BY_HOST, ERROR_VERSION,
+    FEATURE_KEYBOARD_LOCKS, PROTOCOL_VERSION,
 };
 use gliff_transport::clipboard::progress::Jobs;
 use gliff_transport::clipboard::{self, outbound_channel, Transfers};
@@ -21,6 +22,7 @@ use gliff_transport::Framed;
 use gliff_transport::{spawn_ssh, SshStream, SshTarget};
 use hypr_edge::{EdgeCmd, EdgeConfig, EdgeEvent, Edges, Side};
 use hypr_input::{Clipboard, ClipboardEvent};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use xkbcommon::xkb;
@@ -28,6 +30,9 @@ use xkbcommon::xkb;
 /// How long a connection waits for the local keymap before saying hello
 /// without one.
 const KEYMAP_WAIT: Duration = Duration::from_secs(2);
+/// How long the other machine has to answer the hello. ssh may be waiting for
+/// a password meanwhile, and sshd gives a login two minutes by default.
+const GREETING: Duration = Duration::from_secs(120);
 /// Reconnection backoff after a link drops.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -174,6 +179,8 @@ struct Up {
     extent: Option<(f64, f64)>,
     /// Why the link went down, when it failed.
     error: Option<String>,
+    /// Why the link is over for good, when it is not tried again.
+    ended: Option<String>,
 }
 
 /// What a running control tells whoever started it.
@@ -505,7 +512,13 @@ impl Controller {
                     Some(event) => self.on_edge(event),
                     None => anyhow::bail!("the screen edges stopped"),
                 },
-                Some(up) = ups.recv() => self.on_link(up),
+                Some(up) = ups.recv() => {
+                    let ended = up.ended.clone();
+                    self.on_link(up);
+                    if let Some(why) = ended {
+                        anyhow::ensure!(!self.links.is_empty(), why);
+                    }
+                }
                 _ = &mut stop => break,
             }
         }
@@ -541,6 +554,8 @@ impl Controller {
                 );
                 (self.report)(Report::Connected { host });
             }
+            // The run ends with the reason once no link is left.
+            None if up.ended.is_some() => {}
             None => {
                 tracing::info!(%host, "not connected");
                 (self.report)(Report::Disconnected {
@@ -553,6 +568,9 @@ impl Controller {
             side: up.side,
             armed: up.extent.is_some(),
         });
+        if up.ended.is_some() {
+            self.links.remove(&up.side);
+        }
     }
 
     fn on_edge(&mut self, event: EdgeEvent) {
@@ -794,7 +812,17 @@ fn crossed_back(side: Side, pos: (f64, f64), (w, h): (f64, f64)) -> Option<f64> 
     crossed.then(|| along_edge(side, pos, (w, h)))
 }
 
-/// Keep a connection to one machine, reconnecting with backoff.
+/// How a connection that worked came to its end.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// It closed, and is worth trying again.
+    Closed,
+    /// The other machine said why there is no point in trying again.
+    Final(String),
+}
+
+/// Keep a connection to one machine, reconnecting with backoff until that
+/// machine ends the control or turns out to speak another protocol.
 async fn link(
     side: Side,
     target: SshTarget,
@@ -806,10 +834,22 @@ async fn link(
     let mut delay = RETRY_FIRST;
     loop {
         let started = Instant::now();
-        let error = match session(side, &target, &mut keymap, &up, &mut out, &shared).await {
-            Ok(()) => {
+        let ended = session(side, &target, &mut keymap, &up, &mut out, &shared).await;
+        shared.disconnected(side);
+        let error = match ended {
+            Ok(End::Closed) => {
                 tracing::info!(host = %target.host, "connection closed");
                 None
+            }
+            Ok(End::Final(why)) => {
+                tracing::warn!(host = %target.host, %why, "control ended");
+                let _ = up.send(Up {
+                    side,
+                    extent: None,
+                    error: None,
+                    ended: Some(why),
+                });
+                return;
             }
             Err(e) => {
                 let error = format!("{e:#}");
@@ -817,11 +857,11 @@ async fn link(
                 Some(error)
             }
         };
-        shared.disconnected(side);
         let _ = up.send(Up {
             side,
             extent: None,
             error,
+            ended: None,
         });
         while out.try_recv().is_ok() {}
         if started.elapsed() > STABLE {
@@ -839,14 +879,33 @@ async fn session(
     up: &UnboundedSender<Up>,
     out: &mut UnboundedReceiver<ClientMsg>,
     shared: &Shared,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<End> {
     let SshStream {
         child: _child,
         stdin,
         stdout,
     } = spawn_ssh(target).context("start ssh")?;
-    let mut reader = Framed::new(stdout);
-    let mut writer = Framed::new(stdin);
+    converse(side, stdout, stdin, keymap, up, out, shared).await
+}
+
+/// The other machine's screen, as its answer to the hello describes it.
+struct Greeted {
+    extent: (f64, f64),
+    /// Whether that server takes `KeyboardLocks`; one that does not is not
+    /// sent them.
+    takes_locks: bool,
+}
+
+/// Say hello and wait for the answer, or for the reason there is none.
+async fn greet<R, W>(
+    reader: &mut Framed<R>,
+    writer: &mut Framed<W>,
+    keymap: &mut watch::Receiver<String>,
+) -> anyhow::Result<Result<Greeted, String>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let _ = tokio::time::timeout(KEYMAP_WAIT, keymap.wait_for(|k| !k.is_empty())).await;
     let first_keymap = keymap.borrow_and_update().clone();
     writer
@@ -862,9 +921,7 @@ async fn session(
             },
         })
         .await?;
-    // Whether that server takes `KeyboardLocks`; one that does not is not
-    // sent them.
-    let (extent, takes_locks) = loop {
+    loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
                 version,
@@ -872,32 +929,68 @@ async fn session(
                 features,
                 ..
             } => {
-                anyhow::ensure!(
-                    version == PROTOCOL_VERSION,
-                    "the other machine speaks protocol {version}, this one {PROTOCOL_VERSION}"
-                );
+                if version != PROTOCOL_VERSION {
+                    return Ok(Err(format!(
+                        "the other machine speaks protocol {version}, this one {PROTOCOL_VERSION}"
+                    )));
+                }
                 let o = outputs
                     .first()
                     .context("the other machine named no screen")?;
                 let s = f64::from(o.scale_milli.max(500)) / 1000.0;
                 tracing::debug!(output = %o.name, "controlling");
-                break (
-                    (
+                return Ok(Ok(Greeted {
+                    extent: (
                         (f64::from(o.width) / s).round().max(1.0),
                         (f64::from(o.height) / s).round().max(1.0),
                     ),
-                    features.iter().any(|f| f == FEATURE_KEYBOARD_LOCKS),
-                );
+                    takes_locks: features.iter().any(|f| f == FEATURE_KEYBOARD_LOCKS),
+                }));
             }
+            ServerMsg::Error { code, message, .. } if is_final(code) => return Ok(Err(message)),
             ServerMsg::Error { message, .. } => anyhow::bail!("{message}"),
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
             _ => {}
         }
+    }
+}
+
+/// Whether an error with `code` would only come again on another try, or
+/// comes from someone who asked for the control to stop.
+fn is_final(code: u16) -> bool {
+    matches!(code, ERROR_ENDED_BY_HOST | ERROR_VERSION)
+}
+
+async fn converse<R, W>(
+    side: Side,
+    stdout: R,
+    stdin: W,
+    keymap: &mut watch::Receiver<String>,
+    up: &UnboundedSender<Up>,
+    out: &mut UnboundedReceiver<ClientMsg>,
+    shared: &Shared,
+) -> anyhow::Result<End>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = Framed::new(stdout);
+    let mut writer = Framed::new(stdin);
+    let greeted = tokio::time::timeout(GREETING, greet(&mut reader, &mut writer, keymap))
+        .await
+        .map_err(|_| anyhow::anyhow!("the other machine did not answer"))??;
+    let Greeted {
+        extent,
+        takes_locks,
+    } = match greeted {
+        Ok(greeted) => greeted,
+        Err(why) => return Ok(End::Final(why)),
     };
     let _ = up.send(Up {
         side,
         extent: Some(extent),
         error: None,
+        ended: None,
     });
     let (clip_out_tx, mut clip_out) = outbound_channel();
     shared.connected(
@@ -925,7 +1018,7 @@ async fn session(
                     locks = Some(msg);
                 }
                 Some(msg) => write(&mut writer, &msg).await?,
-                None => return Ok(()),
+                None => return Ok(End::Closed),
             },
             Some((msg, payload)) = clip_out.recv() => {
                 write_with(&mut writer, &ClientMsg::from(msg), &payload).await?;
@@ -946,6 +1039,9 @@ async fn session(
                 heard = Instant::now();
                 match read {
                     Ok(ServerMsg::Ping { t }) => write(&mut writer, &ClientMsg::Pong { t }).await?,
+                    Ok(ServerMsg::Error { code, message, .. }) if is_final(code) => {
+                        return Ok(End::Final(message));
+                    }
                     Ok(msg) => {
                         if let Ok(clip) = msg.into_clipboard() {
                             let payload = match &clip {
@@ -963,7 +1059,7 @@ async fn session(
                             shared.on_peer(side, clip, payload);
                         }
                     }
-                    Err(gliff_transport::Error::Closed) => return Ok(()),
+                    Err(gliff_transport::Error::Closed) => return Ok(End::Closed),
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -982,7 +1078,7 @@ async fn session(
 }
 
 /// Write `msg`, giving up on a link that takes longer than [`SILENCE`].
-async fn write<W: tokio::io::AsyncWrite + Unpin>(
+async fn write<W: AsyncWrite + Unpin>(
     writer: &mut Framed<W>,
     msg: &ClientMsg,
 ) -> anyhow::Result<()> {
@@ -1018,6 +1114,54 @@ mod tests {
             seen_server: None,
             mime_types: mime.iter().map(|m| m.to_string()).collect(),
             files: Vec::new(),
+        }
+    }
+
+    /// Talk to a server that answers the hello with `answers` and then says
+    /// nothing more, keeping the connection open.
+    async fn talk_to(answers: Vec<ServerMsg>) -> (anyhow::Result<End>, Vec<Option<(f64, f64)>>) {
+        let (stdin, server_in) = tokio::io::duplex(4096);
+        let (server_out, stdout) = tokio::io::duplex(4096);
+        let (_keymap_tx, mut keymap) = watch::channel(String::from("keymap"));
+        let (up, mut ups) = unbounded_channel();
+        let (_to, mut out) = unbounded_channel();
+        let shared = Shared::default();
+        let server = async {
+            let mut reader = Framed::new(server_in);
+            let mut writer = Framed::new(server_out);
+            let hello = reader.read_msg::<ClientMsg>().await.unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { .. }));
+            for msg in &answers {
+                writer.write_msg(msg).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        let end = tokio::select! {
+            end = converse(Side::Left, stdout, stdin, &mut keymap, &up, &mut out, &shared) => end,
+            () = server => unreachable!(),
+        };
+        drop(up);
+        let mut extents = Vec::new();
+        while let Some(up) = ups.recv().await {
+            extents.push(up.extent);
+        }
+        (end, extents)
+    }
+
+    fn ack() -> ServerMsg {
+        ServerMsg::HelloAck {
+            version: PROTOCOL_VERSION,
+            session: gliff_proto::SessionInfo {
+                headless: false,
+                output: "eDP-1".into(),
+            },
+            outputs: vec![gliff_proto::OutputInfo {
+                name: "eDP-1".into(),
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+            }],
+            features: Vec::new(),
         }
     }
 
@@ -1090,6 +1234,41 @@ mod tests {
             mime_types: vec!["text/plain".into(), "x-kde-passwordManagerHint".into()],
         });
         assert_eq!(shared.selection.borrow().as_deref(), Some(&[][..]));
+    }
+
+    #[tokio::test]
+    async fn a_control_the_other_machine_ends_is_not_tried_again() {
+        let ended = || ServerMsg::error(ERROR_ENDED_BY_HOST, "ended there");
+        let (end, extents) = talk_to(vec![ack(), ended()]).await;
+        assert_eq!(end.unwrap(), End::Final("ended there".into()));
+        assert_eq!(extents, [Some((1920.0, 1080.0))]);
+        // Nor when it ends before the answer to the hello.
+        let (end, extents) = talk_to(vec![ended()]).await;
+        assert_eq!(end.unwrap(), End::Final("ended there".into()));
+        assert!(extents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_protocol_is_final_and_a_failed_setup_is_not() {
+        let (end, _) = talk_to(vec![ServerMsg::error(ERROR_VERSION, "too old")]).await;
+        assert_eq!(end.unwrap(), End::Final("too old".into()));
+        let (end, _) = talk_to(vec![ServerMsg::error(
+            gliff_proto::ERROR_SETUP,
+            "no screen",
+        )])
+        .await;
+        assert_eq!(end.unwrap_err().to_string(), "no screen");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_on_a_machine_that_never_answers_the_hello() {
+        let started = tokio::time::Instant::now();
+        let (end, _) = talk_to(Vec::new()).await;
+        assert_eq!(
+            end.unwrap_err().to_string(),
+            "the other machine did not answer"
+        );
+        assert_eq!(started.elapsed(), GREETING);
     }
 
     #[test]

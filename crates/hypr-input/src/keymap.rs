@@ -173,12 +173,9 @@ impl KeyState {
 
     /// Lock `layout` and the modifiers named in `locked`; names this keymap
     /// lacks are ignored, and a layout it lacks is the first. Returns the new
-    /// `(depressed, latched, locked, group)` when it changed.
-    pub fn set_keyboard_locks(
-        &mut self,
-        layout: u32,
-        locked: &[String],
-    ) -> Option<(u32, u32, u32, u32)> {
+    /// `(depressed, latched, locked, group)`, to send even when unchanged
+    /// here, for the reason [`Self::set_locks`] gives.
+    pub fn set_keyboard_locks(&mut self, layout: u32, locked: &[String]) -> (u32, u32, u32, u32) {
         let layout = if layout < self.keymap.num_layouts() {
             layout
         } else {
@@ -199,13 +196,8 @@ impl KeyState {
             self.state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
             layout,
         );
-        let mods = self.mods();
-        if mods != self.last_mods {
-            self.last_mods = mods;
-            Some(mods)
-        } else {
-            None
-        }
+        self.last_mods = self.mods();
+        self.last_mods
     }
 
     /// Lock or unlock Caps Lock and Num Lock, leaving the other modifiers
@@ -340,20 +332,15 @@ mod tests {
         .unwrap();
         let mut ks = KeyState::from_text(&text).unwrap();
         let lock = 1 << ks.keymap.mod_get_index(xkb::MOD_NAME_CAPS);
-        let (_, _, locked, group) = ks
-            .set_keyboard_locks(1, &[xkb::MOD_NAME_CAPS.into(), "NoSuchMod".into()])
-            .unwrap();
+        // A new keyboard's locks are told even when nothing is locked: the
+        // compositor may have locked Num Lock on it by itself.
+        assert_eq!(ks.set_keyboard_locks(0, &[]), (0, 0, 0, 0));
+        let (_, _, locked, group) =
+            ks.set_keyboard_locks(1, &[xkb::MOD_NAME_CAPS.into(), "NoSuchMod".into()]);
         assert_eq!((locked, group), (lock, 1));
-        assert_eq!(
-            ks.set_keyboard_locks(1, &[xkb::MOD_NAME_CAPS.into()]),
-            None,
-            "no change"
-        );
         // A layout the keymap lacks is the first; no names unlock.
-        assert_eq!(
-            ks.set_keyboard_locks(7, &[]).map(|m| (m.2, m.3)),
-            Some((0, 0))
-        );
+        let (_, _, locked, group) = ks.set_keyboard_locks(7, &[]);
+        assert_eq!((locked, group), (0, 0));
     }
 
     #[test]
