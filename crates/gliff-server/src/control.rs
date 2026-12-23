@@ -147,12 +147,11 @@ where
                 InputCmd::SetKeyboardLocks { layout, locked }
             }
             ClientMsg::Ping { t } => {
-                writer
-                    .write_msg(&ServerMsg::Pong {
-                        t,
-                        server_now_ms: now_ms(),
-                    })
-                    .await?;
+                let pong = ServerMsg::Pong {
+                    t,
+                    server_now_ms: now_ms(),
+                };
+                answer(&mut writer, &pong).await?;
                 continue;
             }
             ClientMsg::Bye => break,
@@ -174,6 +173,13 @@ async fn unless_silent<T>(heard: Instant, read: impl Future<Output = T>) -> Resu
         .context("the client stopped answering")
 }
 
+/// Write `msg`. A client that takes nothing for [`CLIENT_SILENCE`] is as gone
+/// as a silent one, and must not keep its keys and buttons held.
+async fn answer<W: AsyncWrite + Unpin>(writer: &mut Framed<W>, msg: &ServerMsg) -> Result<()> {
+    unless_silent(Instant::now(), writer.write_msg(msg)).await??;
+    Ok(())
+}
+
 /// Tell the client that this machine ended the control.
 async fn end_by_host<W: AsyncWrite + Unpin>(writer: &mut Framed<W>) {
     tracing::info!("control ended by signal");
@@ -192,5 +198,18 @@ mod tests {
         assert_eq!(heard.elapsed(), CLIENT_SILENCE);
         // What had arrived by the time this looks still counts.
         assert_eq!(unless_silent(heard, async { 7 }).await.unwrap(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_takes_no_answers_is_given_up() {
+        let (ours, _theirs) = tokio::io::duplex(1);
+        let mut writer = Framed::new(ours);
+        let started = Instant::now();
+        let pong = ServerMsg::Pong {
+            t: 1,
+            server_now_ms: 2,
+        };
+        assert!(answer(&mut writer, &pong).await.is_err());
+        assert_eq!(started.elapsed(), CLIENT_SILENCE);
     }
 }
