@@ -1,6 +1,6 @@
-# gliff-perf full patch (`patch-gliff-perf-v5`)
+# gliff-perf full patch (`patch-gliff-perf-v7`)
 
-Reversible pre-built binary overlay (`x86_64` and `aarch64`) on top of stock Gliff `0.5.0` / `0.5.1`, bundling all 19 open feature and performance pull requests from [avillagran/gliff](https://github.com/avillagran/gliff).
+Reversible pre-built binary overlay (`x86_64` and `aarch64`) on top of stock Gliff `0.5.0` / `0.5.1`, bundling all 20 open feature and performance pull requests from [avillagran/gliff](https://github.com/avillagran/gliff).
 
 ## Install or upgrade
 
@@ -34,6 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/i
 - **[#131](https://github.com/omacom/gliff/pull/131), [#135](https://github.com/omacom/gliff/pull/135), [#147](https://github.com/omacom/gliff/pull/147), [#148](https://github.com/omacom/gliff/pull/148)**: Native RDP, VNC, and RustDesk tabs, RustDesk multi-monitor picker and detached monitor windows, and RustDesk remote audio playback.
 - **[#133](https://github.com/omacom/gliff/pull/133), [#134](https://github.com/omacom/gliff/pull/134)**: `gliff-server --vnc` and using a tablet as an external screen from the window.
 
+### SSH setup
+- **[omacom/gliff#209](https://github.com/omacom/gliff/pull/209)**: Inline ports (`user@host:2222`), falling back to port 2222 (gliff-osx, gliff-win) when port 22 refuses, clear SSH errors, and one-click SSH key creation.
+
 ### Computer Use (MCP)
 - **[omacom/gliff#195](https://github.com/omacom/gliff/pull/195)**: `gliff mcp` and title-bar CUA control over SSH.
 
@@ -42,4 +45,4 @@ curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/i
 - Verifies that `/usr/bin/gliff*` matches an unmodified `gliff` `0.5.0` / `0.5.1` pacman package on first install, and preserves the original backup in `/var/lib/omarchy-patches/gliff-perf/backup` across in-place upgrades.
 - Removes stale local overrides (`~/.local/opt/gliff`, `~/.local/bin/gliff*`, `/usr/local/bin/gliff*`, and `~/.local/share/applications/gliff.desktop`) on both install and `--uninstall` so the launcher always uses the official `/usr/share/applications/gliff.desktop` and `/usr/bin/gliff`.
 - Installs missing runtime packages (`libvpx`, `opus`) via `pacman -S --needed` when needed.
-- Checks SHA-256 hashes of both the release archive from [`patch-gliff-perf-v5`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v5) and each extracted binary (`gliff`, `gliff-server`, `gliff-probe`), rolling back automatically on error.
+- Checks SHA-256 hashes of both the release archive from [`patch-gliff-perf-v7`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v7) and each extracted binary (`gliff`, `gliff-server`, `gliff-probe`), rolling back automatically on error.

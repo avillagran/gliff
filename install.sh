@@ -5,6 +5,7 @@
 #   - External screens & edge control: #99, #101, #102, #103, #105, #106, #108, #109
 #   - Foreign desktops & VNC server: #131, #133, #134, #135, #147, #148
 #   - Computer use (MCP): #195
+#   - SSH setup (port 2222 fallback, clear errors, key creation): #209
 #
 # Also removes stale local overrides (~/.local/opt/gliff, ~/.local/bin/gliff*,
 # /usr/local/bin/gliff*, ~/.local/share/applications/gliff.desktop) so the
@@ -14,23 +15,23 @@
 # Usage: install.sh [--check | --uninstall]
 set -euo pipefail
 
-RELEASE_TAG="patch-gliff-perf-v6"
+RELEASE_TAG="patch-gliff-perf-v7"
 BASE_URL="https://github.com/avillagran/gliff/releases/download/${RELEASE_TAG}"
 STATE_DIR="/var/lib/omarchy-patches/gliff-perf"
 BINS=(gliff gliff-server gliff-probe)
 RUNTIME_PKGS=(libvpx opus)
 
 X86_TAR="gliff-perf-0.5.1-x86_64.tar.gz"
-X86_TAR_SHA="0781f868f1a250b1539aaed83a33f0245712cefc818b4fe08d78670e1ef9bea5"
-X86_GLIFF_SHA="98aab64af40132dc5cfba266a7cdd49df76909df2d5fac7d38bc536efe69474b"
-X86_SERVER_SHA="da219bcf38e9161542a61f8bc6607743bb11ee1543323e64a8ff49b6314634ff"
-X86_PROBE_SHA="227d4727e34f5c9784bc3f6f0a7fcc75124f825b0372c1351e216b36a95a9f55"
+X86_TAR_SHA="e4eaa5a05156845b3254f70e13e406528e34e5c18bc08dba49e90638d21c1933"
+X86_GLIFF_SHA="01e497767de4d62bb43bfd20c7608e6a5fdaf0fe813b4981e2b99998e19890a7"
+X86_SERVER_SHA="cf1fe75f0a75c34837d715751ba8cc56af7c52baef2189646379f32ad38983be"
+X86_PROBE_SHA="b05af39df48d77ef88d6e114c2e16995e1f610b5877a857dfc771c1e9932d65b"
 
 ARM_TAR="gliff-perf-0.5.1-aarch64.tar.gz"
-ARM_TAR_SHA="25e6fa5bcee736eb52e6c473e7b628c5a39fcda26a88901fdec7b9e0f5e76ce5"
-ARM_GLIFF_SHA="1ba43f4e373f32d3ca813b71eed232e5b932381cc8ef8b292aa79b992c7a946f"
-ARM_SERVER_SHA="62bbb47061ebb1ddcf9b867da1ee74919810b7a288ed683abc1a82b8c867b580"
-ARM_PROBE_SHA="4e6a9d5d746d306d5309f40c3e544bfafdf376fc3fb0a1d13f78ec785aa01047"
+ARM_TAR_SHA="2b34db051db0f17dab07282cabbfdbcf752b62c713d616fdee2bdf052b7ccfa8"
+ARM_GLIFF_SHA="97a1e7b0e5523b201a0da3ab00b40f282c14cd22ce8359a8120c9e5776434dbd"
+ARM_SERVER_SHA="cf34bb345a78ef28a8a7564ece9b06b95d18d62d28ee4c7c4100b6f9153c4801"
+ARM_PROBE_SHA="f9c243af437505870a43f4752b114059b613d32b96ec0b960923d2e8b93f2c43"
 
 mode="install"
 case "${1:-}" in
