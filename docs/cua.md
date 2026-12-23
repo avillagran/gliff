@@ -51,6 +51,7 @@ what the computer-use setting protects:
   `%ProgramData%\gliff-win\cua.json` on Windows. A missing file means enabled
   in `standard` mode; setting `enabled: false` (or using `--cua-disable` /
   the tray toggle) refuses every remote CUA request and cuts active agents.
+  A damaged file counts as off, and the status says what is wrong with it.
 - **Clients cannot override a disabled host.** While it is off on the host,
   `--cua-mcp` and `--cua-install` over ssh are refused, and the status
   check runs no driver at all. On Linux, `--allow-cua` and a

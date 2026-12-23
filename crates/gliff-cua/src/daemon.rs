@@ -26,7 +26,7 @@ use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use crate::config::{
-    ensure_private_dir, write_atomic, CuaConfig, CuaPaths, PermissionMode,
+    create_private_dir, ensure_private_dir, write_atomic, CuaConfig, CuaPaths, PermissionMode,
     DEFAULT_CUA_DRIVER_VERSION,
 };
 use crate::download::{
@@ -70,6 +70,8 @@ const STOP_GEN_FILE: &str = "cua-stop-gen";
 /// How long an install or daemon startup waits for another process's install
 /// lock before giving up.
 const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// How long a settings change waits for another process's change to finish.
+const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Every daemon pipe this crate creates starts with this.
 const PIPE_PREFIX: &str = r"\\.\pipe\gliff-cua-";
 
@@ -191,7 +193,6 @@ struct Inner {
     /// This process's own daemon endpoint.
     endpoint: PathBuf,
     daemon: Mutex<Option<Daemon>>,
-    config_lock: StdMutex<()>,
     /// Serialises installs, so two never replace the driver at once.
     install_lock: Mutex<()>,
     /// Bumped by [`CuaManager::stop`]; every bridge and startup watches it.
@@ -213,7 +214,6 @@ impl CuaManager {
                 opts,
                 endpoint,
                 daemon: Mutex::new(None),
-                config_lock: StdMutex::new(()),
                 install_lock: Mutex::new(()),
                 kill: watch::channel(0).0,
                 active: Arc::new(AtomicUsize::new(0)),
@@ -253,16 +253,12 @@ impl CuaManager {
     /// that cannot be read with a disabled default one.
     pub async fn set_enabled(&self, enabled: bool) -> Result<CuaConfig> {
         if enabled {
-            self.update_config(|cfg| cfg.enabled = true)?;
+            self.update_config(|cfg| cfg.enabled = true).await?;
             return self.config();
         }
         self.stop().await;
         {
-            let _guard = self
-                .inner
-                .config_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _lock = self.lock_config().await?;
             let path = &self.paths().config_file;
             let cfg = match CuaConfig::load(path) {
                 Ok(cfg) => CuaConfig {
@@ -291,8 +287,8 @@ impl CuaManager {
     /// daemon stopped (see [`CuaManager::stop`]); the next session starts
     /// one in the new mode. No idle daemon is started for it.
     pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<CuaConfig> {
-        let before = self.config().ok().map(|cfg| cfg.permission_mode);
-        self.update_config(|cfg| cfg.permission_mode = mode)?;
+        let before = self.update_config(|cfg| cfg.permission_mode = mode).await?;
+        let before = self.apply_overrides(before).permission_mode;
         let cfg = self.config()?;
         let stale = self
             .inner
@@ -301,7 +297,7 @@ impl CuaManager {
             .await
             .as_ref()
             .is_some_and(|d| d.mode != cfg.permission_mode);
-        if stale || before != Some(cfg.permission_mode) {
+        if stale || before != cfg.permission_mode {
             self.stop().await;
         }
         Ok(cfg)
@@ -309,9 +305,16 @@ impl CuaManager {
 
     pub async fn status(&self) -> CuaStatus {
         let mut notes = Vec::new();
-        let cfg = self.config().unwrap_or_else(|e| {
-            notes.push(format!("{e:#}"));
-            self.apply_overrides(CuaConfig::default())
+        let config = self.config();
+        let unreadable = config.is_err();
+        // Sessions and remote installs refuse a config that cannot be read,
+        // so it counts as disabled here, whatever the overrides say.
+        let cfg = config.unwrap_or_else(|e| {
+            notes.push(format!("computer use is off until this is fixed: {e:#}"));
+            CuaConfig {
+                enabled: false,
+                ..self.apply_overrides(CuaConfig::default())
+            }
         });
         let paths = self.paths();
         if let Some(bin) = cfg.driver_bin.as_deref().filter(|p| !p.is_file()) {
@@ -347,7 +350,7 @@ impl CuaManager {
             },
             _ => None,
         };
-        if !cfg.enabled {
+        if !cfg.enabled && !unreadable {
             notes.push(
                 CuaError::Disabled {
                     config: paths.config_file.clone(),
@@ -968,16 +971,31 @@ impl CuaManager {
         cfg
     }
 
-    fn update_config(&self, change: impl FnOnce(&mut CuaConfig)) -> Result<()> {
-        let _guard = self
-            .inner
-            .config_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    /// Apply `change` to the config file and return what it held before.
+    async fn update_config(&self, change: impl FnOnce(&mut CuaConfig)) -> Result<CuaConfig> {
+        let _lock = self.lock_config().await?;
         let path = &self.paths().config_file;
-        let mut cfg = CuaConfig::load(path)?;
+        let before = CuaConfig::load(path)?;
+        let mut cfg = before.clone();
         change(&mut cfg);
-        cfg.save(path)
+        cfg.save(path)?;
+        Ok(before)
+    }
+
+    /// Hold off every other change to the config file, in this process or
+    /// another, so a read-modify-write never saves over one it did not see.
+    async fn lock_config(&self) -> Result<CrossProcessLock> {
+        let path = config_lock_path(self.paths());
+        if let Some(dir) = path.parent() {
+            create_private_dir(dir)?;
+        }
+        acquire_lock(
+            &path,
+            "computer use settings change",
+            CONFIG_LOCK_WAIT,
+            None,
+        )
+        .await
     }
 }
 
@@ -1359,6 +1377,12 @@ fn hide_windows_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_windows_console(_cmd: &mut Command) {}
 
+/// The lock beside the config file. The file itself cannot be locked: every
+/// save replaces it.
+fn config_lock_path(paths: &CuaPaths) -> PathBuf {
+    paths.config_file.with_extension("json.lock")
+}
+
 fn install_lock_path(paths: &CuaPaths) -> PathBuf {
     paths
         .managed_bin
@@ -1468,23 +1492,34 @@ fn try_lock_exclusive(path: &Path) -> std::io::Result<Option<CrossProcessLock>> 
 async fn acquire_install_lock(
     paths: &CuaPaths,
     wait: Duration,
-    mut kill: Option<&mut watch::Receiver<u64>>,
+    kill: Option<&mut watch::Receiver<u64>>,
 ) -> Result<CrossProcessLock> {
     let lock_path = install_lock_path(paths);
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    acquire_lock(&lock_path, "cua-driver install", wait, kill).await
+}
+
+/// Wait up to `wait` for the exclusive lock on `lock_path`, whose directory
+/// exists. `holder` names what holds it, for the error.
+async fn acquire_lock(
+    lock_path: &Path,
+    holder: &str,
+    wait: Duration,
+    mut kill: Option<&mut watch::Receiver<u64>>,
+) -> Result<CrossProcessLock> {
     let deadline = Instant::now() + wait;
     loop {
-        match try_lock_exclusive(&lock_path)
+        match try_lock_exclusive(lock_path)
             .with_context(|| format!("acquiring {}", lock_path.display()))?
         {
             Some(lock) => return Ok(lock),
             None => {
                 if Instant::now() >= deadline {
                     bail!(
-                        "timed out waiting for another cua-driver install ({})",
+                        "timed out waiting for another {holder} ({})",
                         lock_path.display()
                     );
                 }
@@ -1663,6 +1698,67 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn status_counts_an_unreadable_config_as_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = manager(dir.path(), None).options().clone();
+        opts.override_enabled = Some(true);
+        for mgr in [manager(dir.path(), None), CuaManager::new(opts)] {
+            std::fs::write(&mgr.paths().config_file, "{ not json").unwrap();
+            let status = mgr.status().await;
+            assert!(!status.enabled);
+            assert_eq!(status.driver_version, None);
+            let note = &status.notes[0];
+            assert!(note.contains("cua.json"), "{note}");
+            // The host owner did not turn it off, so no note says so.
+            assert!(!status.notes.iter().any(|n| n.contains("is disabled")));
+        }
+    }
+
+    /// Two managers on one config file stand in for two server processes.
+    #[tokio::test]
+    async fn changes_from_two_processes_keep_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path(), None);
+        let path = &mgr.paths().config_file;
+        let expected = CuaConfig {
+            enabled: false,
+            permission_mode: PermissionMode::Unrestricted,
+            ..CuaConfig::default()
+        };
+        let hold = || try_lock_exclusive(&config_lock_path(mgr.paths())).unwrap();
+        let brief = Duration::from_millis(300);
+
+        // A mode change waits for the other process to finish disabling.
+        let lock = hold().expect("nobody else holds it");
+        let change = mgr.set_permission_mode(PermissionMode::Unrestricted);
+        tokio::pin!(change);
+        assert!(timeout(brief, &mut change).await.is_err());
+        let disabled = CuaConfig {
+            enabled: false,
+            ..CuaConfig::default()
+        };
+        disabled.save(path).unwrap();
+        drop(lock);
+        change.await.unwrap();
+        assert_eq!(CuaConfig::load(path).unwrap(), expected);
+
+        // Disabling keeps a mode the other process is saving.
+        CuaConfig::default().save(path).unwrap();
+        let lock = hold().expect("nobody else holds it");
+        let disable = mgr.set_enabled(false);
+        tokio::pin!(disable);
+        assert!(timeout(brief, &mut disable).await.is_err());
+        let unrestricted = CuaConfig {
+            enabled: true,
+            ..expected.clone()
+        };
+        unrestricted.save(path).unwrap();
+        drop(lock);
+        disable.await.unwrap();
+        assert_eq!(CuaConfig::load(path).unwrap(), expected);
+    }
+
     #[test]
     fn endpoints_are_per_process_and_never_the_shared_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1672,6 +1768,12 @@ mod tests {
         assert_ne!(a.endpoint(), b.endpoint());
         let pid = std::process::id().to_string();
         for mgr in [&a, &b] {
+            if cfg!(windows) {
+                let name = mgr.endpoint().display().to_string();
+                let base = mgr.paths().socket_path.display();
+                assert!(name.starts_with(&format!("{base}-{pid}-")), "{name}");
+                continue;
+            }
             let name = mgr.endpoint().file_name().unwrap().to_string_lossy();
             assert!(
                 name.starts_with(&format!("p-{pid}")) && name.ends_with(".sock"),
