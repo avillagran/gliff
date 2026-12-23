@@ -20,9 +20,10 @@ gliff rdp://ann@office-pc
 gliff --control right:rustdesk://laptop
 ```
 
-A tab shows the machine's screen; the mouse button in the header drives it
-from the edge of this computer's screens you pick, with no window. Sound,
-the clipboard and "Use as a screen" need gliff on the other machine.
+A tab shows the machine's screen. The mouse button in the header lets you
+drive it from the edge of this computer's screens. RustDesk tabs can play
+audio. The clipboard and "Use as a screen" require Gliff on the remote
+machine.
 
 ## Logging in
 
@@ -63,6 +64,12 @@ front of you.
 
 ## RustDesk
 
+When a RustDesk tab receives more than one monitor, its header shows a monitor
+picker. Choose a screen by name or resolution. The picture and mouse coordinates
+follow the selected screen in the same connection. Input pauses until the first
+picture from that monitor is drawn. Right-click a different monitor in the
+list to open it in a separate window while the current tab keeps streaming.
+
 The other machine needs RustDesk's "Enable direct IP access" option; gliff
 does not use RustDesk's rendezvous servers or IDs. Its permanent password or
 the one-time password it shows both work. RustDesk replaces a one-time
@@ -89,6 +96,16 @@ as RustDesk does and cannot change that alone.
 On Wayland, the RustDesk machine asks its user to pick the screen to share
 at each connection; gliff waits up to two minutes for that, or for the user
 to accept the connection when RustDesk is set to ask.
+
+The speaker button plays the remote desktop's RustDesk audio through
+PipeWire. It starts muted and works in a tab or a separate monitor window.
+Listening in another window mutes the first one.
+
+In a monitor opened in its own window, the screen settings save its side
+and alignment. To use that monitor as another screen for this computer,
+enter the receiver's SSH address and display connector (for example, `DP-1`).
+The receiver needs a Gliff build with `--fullscreen-output`. Stop returns
+the screen and resumes the RustDesk view in that window.
 
 ## VNC
 

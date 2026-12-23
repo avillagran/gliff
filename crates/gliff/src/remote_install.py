@@ -6,11 +6,9 @@ back. It downloads the gliff package from the Omarchy repository configured in
 own pacman keyring, and copies the binaries to ~/.local. Nothing runs as root
 and nothing outside the user's home changes; the download is deleted.
 
-Given a size as its argument it instead puts in place a gliff-server of that
-size the client has just uploaded, for a machine whose server is too old.
+With a size argument, it instead reads a gliff-server binary from stdin.
 """
 
-import contextlib
 import fcntl
 import hashlib
 import json
@@ -30,7 +28,6 @@ PACMAN_CONF = pathlib.Path("/etc/pacman.conf")
 KEYRING = pathlib.Path("/etc/pacman.d/gnupg")
 HOME = pathlib.Path.home()
 MANIFEST = HOME / ".local/share/gliff/user-install.json"
-LOCK = HOME / ".local/share/gliff/user-install.lock"
 # Package path -> where it goes, relative to the home directory, in the order
 # they are written. gliff-server goes last: the client offers to install only
 # while it is missing, so an install that stops part way is offered again.
@@ -42,27 +39,6 @@ FILES = {
 }
 BINARIES = ["usr/bin/gliff", "usr/bin/gliff-server"]
 SERVER = FILES["usr/bin/gliff-server"]
-# Where the client uploads its own gliff-server for `adopt`.
-UPLOAD_DIR = HOME / ".local/bin"
-DEFAULT_UPLOAD = ".gliff-server.upload"
-
-
-@contextlib.contextmanager
-def install_lock():
-    """Serialize changes to ~/.local/bin/gliff-server and the manifest."""
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOCK, "a+") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-
-def resolve_upload(name):
-    if not re.fullmatch(r"\.gliff-server\.upload(?:\.[0-9A-Za-z._-]+)?", name):
-        raise Refused("upload", "Unexpected upload path")
-    return UPLOAD_DIR / name
 
 
 class Refused(Exception):
@@ -298,11 +274,8 @@ def install(staged, version):
 
 
 def check_upload(upload, size):
-    """The version and verified bytes of the uploaded gliff-server."""
+    """The version of the uploaded gliff-server, once it has proved it runs here."""
     if upload.stat().st_size != size:
-        raise Refused("upload", "The upload did not finish")
-    data = upload.read_bytes()
-    if len(data) != size:
         raise Refused("upload", "The upload did not finish")
     os.chmod(upload, 0o755)
     try:
@@ -313,55 +286,79 @@ def check_upload(upload, size):
     if help_text.returncode or "--control" not in help_text.stdout:
         why = help_text.stderr.strip().splitlines()[-1:] or ["it failed to start"]
         raise Refused("incompatible", f"This gliff-server does not run on that machine: {why[0]}")
-    return (version[-1] if version else "?"), data
+    return version[-1] if version else "?"
 
 
-def adopt(size, upload_name=DEFAULT_UPLOAD):
+def adopt(size):
     """Replace ~/.local/bin/gliff-server with the one just uploaded.
 
     Like `install` it replaces only gliff's own file, and the upload has to
     run here first, so a failure leaves the working server in place."""
-    upload = resolve_upload(upload_name)
-    try:
-        version, data = check_upload(upload, size)
-        with install_lock():
-            manifest = read_manifest()
-            files = mapping(manifest, "files")
-            pending = mapping(manifest, "pending")
-            current = verify_owned_file(manifest, SERVER)
-            if current is not None:
-                files[SERVER] = current
-            else:
-                pending.pop(SERVER, None)
-            target = HOME / SERVER
-            pending[SERVER] = hashlib.sha256(data).hexdigest()
-            write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
-            write_atomic(target, data, 0o755)
-            files[SERVER] = pending.pop(SERVER)
-            complete = not pending and (
-                manifest.get("complete", True)
-                or set(files) == {SERVER}
-                or all(d in files for d in FILES.values())
-            )
-            done = {"version": version, "complete": complete, "files": files}
-            if pending:
-                done["pending"] = pending
-            write_manifest(done)
-    finally:
-        upload.unlink(missing_ok=True)
+    bin_dir = (HOME / SERVER).parent
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".gliff-upload-", dir=bin_dir) as work:
+        upload = pathlib.Path(work) / "gliff-server"
+        with upload.open("wb") as stream:
+            remaining = size
+            while remaining:
+                chunk = sys.stdin.buffer.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise Refused("upload", "The upload did not finish")
+                stream.write(chunk)
+                remaining -= len(chunk)
+            if sys.stdin.buffer.read(1):
+                raise Refused("upload", "The upload exceeded its expected size")
+        version = check_upload(upload, size)
+        with install_lock() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            adopt_verified(upload, version)
+    target = HOME / SERVER
     reply(ok=True, status="installed", version=version, path=str(target), on_path=on_path(target))
 
 
-def _interrupted(_signum, _frame):
+def install_lock():
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    return MANIFEST.with_suffix(".lock").open("a")
+
+
+def adopt_verified(upload, version):
+    manifest = read_manifest()
+    files = mapping(manifest, "files")
+    pending = mapping(manifest, "pending")
+    current = verify_owned_file(manifest, SERVER)
+    if current is not None:
+        files[SERVER] = current
+    else:
+        pending.pop(SERVER, None)
+    target = HOME / SERVER
+    data = upload.read_bytes()
+    pending[SERVER] = hashlib.sha256(data).hexdigest()
+    write_manifest({"version": version, "complete": False, "files": files, "pending": pending})
+    write_atomic(target, data, 0o755)
+    files[SERVER] = pending.pop(SERVER)
+    complete = not pending and (
+        manifest.get("complete", True)
+        or set(files) == {SERVER}
+        or all(d in files for d in FILES.values())
+    )
+    done = {"version": version, "complete": complete, "files": files}
+    if pending:
+        done["pending"] = pending
+    write_manifest(done)
+
+
+def interrupted_upload(_signal, _frame):
     raise Refused("upload", "The upload was interrupted")
 
 
 def main():
     if len(sys.argv) > 1:
-        signal.signal(signal.SIGHUP, _interrupted)
-        signal.signal(signal.SIGTERM, _interrupted)
-        upload_name = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_UPLOAD
-        return adopt(int(sys.argv[1]), upload_name)
+        size = int(sys.argv[1])
+        if size <= 0:
+            raise Refused("upload", "The upload size is invalid")
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, interrupted_upload)
+        return adopt(size)
     found = shutil.which("gliff-server")
     if found and not unfinished(read_manifest()):
         return reply(ok=True, status="present", path=found)
@@ -390,7 +387,8 @@ def main():
         missing = missing_libraries(staged / b for b in BINARIES)
         if missing:
             raise Refused("libraries", "Missing libraries on that machine: " + ", ".join(missing))
-        with install_lock():
+        with install_lock() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             install(staged, version)
     reply(ok=True, status="installed", version=version, path=str(HOME / SERVER), on_path=on_path(HOME / SERVER))
 

@@ -16,60 +16,16 @@ use gtk4 as gtk;
 use libadwaita as adw;
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const SCRIPT: &str = include_str!("remote_install.py");
 /// Downloading and checking a few megabytes on a slow link.
 const TIMEOUT: Duration = Duration::from_secs(180);
 /// Asking a machine what its gliff-server can do.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Best-effort cleanup of a temporary upload on the remote host.
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Prefix for temporary server uploads in `~/.local/bin/` on the remote host.
-const UPLOAD_PREFIX: &str = ".gliff-server.upload";
-/// Runs on the remote machine via `sh -c`. Must contain no `'` or `\` so
-/// POSIX shells and `fish` pass the exact same script to `sh`.
-const UPLOAD_SCRIPT: &str = r#"dest="$HOME/.local/bin/$1"; clean() { rm -f "$dest"; exit 1; }; trap clean HUP INT TERM; mkdir -p "$HOME/.local/bin" && (umask 077 && set -C && cat > "$dest") && [ "$(wc -c < "$dest")" -eq "$2" ] || clean"#;
-const REMOVE_UPLOAD_SCRIPT: &str = r#"rm -f "$HOME/.local/bin/$1""#;
 /// Where the script puts gliff-server, as a command for the remote shell:
 /// the one to run when another comes first on that machine's PATH.
 pub const USER_SERVER: &str = "~/.local/bin/gliff-server";
-
-fn upload_remote_command(
-    script: &'static str,
-    upload_name: &str,
-    extra: Option<&str>,
-) -> Vec<String> {
-    let mut cmd = vec![
-        "sh".into(),
-        "-c".into(),
-        format!("'{script}'"),
-        "gliff".into(),
-        upload_name.into(),
-    ];
-    if let Some(arg) = extra {
-        cmd.push(arg.into());
-    }
-    cmd
-}
-
-async fn remove_upload(host: &str, upload_name: &str) {
-    let remote = upload_remote_command(REMOVE_UPLOAD_SCRIPT, upload_name, None);
-    let remote_refs: Vec<&str> = remote.iter().map(String::as_str).collect();
-    let ssh_args = ["-o".to_string(), "ConnectTimeout=5".to_string()];
-    let argv = ssh_argv(host, &ssh_args, &remote_refs);
-    let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
-    let Ok(process) = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDERR_SILENCE) else {
-        return;
-    };
-    if glib::future_with_timeout(CLEANUP_TIMEOUT, process.wait_future())
-        .await
-        .is_err()
-    {
-        process.force_exit();
-    }
-}
 
 fn probe_supports_control(exit_status: Option<i32>, stdout: &str) -> Option<bool> {
     match exit_status {
@@ -78,16 +34,6 @@ fn probe_supports_control(exit_status: Option<i32>, stdout: &str) -> Option<bool
         Some(_) => Some(false),
     }
 }
-
-fn unique_upload_name() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{UPLOAD_PREFIX}.{}.{seq}.{nanos}", std::process::id())
-}
-
 /// What the remote script reports, as one JSON line.
 #[derive(Debug, Deserialize, PartialEq)]
 struct Reply {
@@ -190,12 +136,16 @@ pub async fn update_server(host: &str) -> Outcome {
         Ok(meta) => meta.len().to_string(),
         Err(e) => return Outcome::Failed(format!("Cannot read {}: {e}", server.display())),
     };
-    let upload_name = unique_upload_name();
-    let remote = upload_remote_command(UPLOAD_SCRIPT, &upload_name, Some(&size));
+    // The same remote process receives, validates and adopts the binary.
+    // Encode the script as hex so no backslashes or nested quotes pass through
+    // the remote login shell (Fish interprets `\\` inside single quotes).
+    let remote = update_server_remote_command(&size);
     let remote_refs: Vec<&str> = remote.iter().map(String::as_str).collect();
     let argv = ssh_argv(host, &[], &remote_refs);
     let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_ref()).collect();
-    let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::STDERR_PIPE);
+    let launcher = gio::SubprocessLauncher::new(
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
+    );
     launcher.set_stdin_file_path(Some(&server));
     let process = match launcher.spawn(&argv) {
         Ok(p) => p,
@@ -203,28 +153,30 @@ pub async fn update_server(host: &str) -> Outcome {
     };
     let output = glib::future_with_timeout(TIMEOUT, process.communicate_utf8_future(None)).await;
     match output {
-        Ok(Ok((_, stderr))) if !process.is_successful() => {
-            remove_upload(host, &upload_name).await;
-            let stderr = stderr.as_deref().unwrap_or("");
-            let why = stderr.lines().rev().find(|l| !l.trim().is_empty());
-            return Outcome::Failed(why.unwrap_or("The upload failed").trim().to_string());
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            remove_upload(host, &upload_name).await;
-            return Outcome::Failed(format!("ssh failed: {e}"));
-        }
+        Ok(Ok((stdout, stderr))) => outcome(
+            stdout.as_deref().unwrap_or(""),
+            stderr.as_deref().unwrap_or(""),
+        ),
+        Ok(Err(e)) => Outcome::Failed(format!("ssh failed: {e}")),
         Err(_) => {
             process.force_exit();
-            remove_upload(host, &upload_name).await;
-            return Outcome::Failed("The upload timed out".into());
+            Outcome::Failed("The upload timed out".into())
         }
     }
-    let outcome = run_script(host, &[], &[&size, &upload_name]).await;
-    if matches!(outcome, Outcome::Failed(_)) {
-        remove_upload(host, &upload_name).await;
-    }
-    outcome
+}
+
+/// Build the remote `python3` command for [`update_server`], passing the
+/// embedded script as hex so POSIX shells and Fish parse it identically.
+fn update_server_remote_command(size: &str) -> [String; 6] {
+    let hex: String = SCRIPT.bytes().map(|b| format!("{b:02x}")).collect();
+    [
+        "python3".into(),
+        "-I".into(),
+        "-c".into(),
+        "'import sys;exec(bytes.fromhex(sys.argv.pop(1)).decode())'".into(),
+        hex,
+        size.into(),
+    ]
 }
 
 /// What `uname -m` says on `host`.
@@ -373,7 +325,7 @@ mod tests {
 
     /// The script's answer to adopting `upload`, with `home` as its home
     /// and `first` before `~/.local/bin` on PATH, or alone on it.
-    fn adopt(
+    fn adopt_raw(
         home: &std::path::Path,
         upload: &str,
         first: &[&std::path::Path],
@@ -381,9 +333,6 @@ mod tests {
     ) -> Outcome {
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let upload_name = unique_upload_name();
-        let uploaded = bin.join(&upload_name);
-        std::fs::write(&uploaded, upload).unwrap();
         let dirs = first.iter().map(|p| p.to_path_buf());
         let path = std::env::join_paths(dirs.chain(with_bin.then_some(bin))).unwrap();
         // Found before PATH is narrowed to the test's directories.
@@ -392,7 +341,7 @@ mod tests {
             .find(|p| p.is_file())
             .expect("python3 on PATH");
         let mut python = Command::new(python)
-            .args(["-I", "-", &upload.len().to_string(), &upload_name])
+            .args(["-I", "-c", SCRIPT, &upload.len().to_string()])
             .env("HOME", home)
             .env("PATH", path)
             .stdin(Stdio::piped())
@@ -403,29 +352,32 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(SCRIPT.as_bytes())
+            .write_all(upload.as_bytes())
             .unwrap();
         let output = python.wait_with_output().unwrap();
-        assert!(!uploaded.exists(), "the upload is cleaned up");
         outcome(&String::from_utf8_lossy(&output.stdout), "")
     }
 
-    #[test]
-    fn concurrent_adopts_do_not_clobber_each_other() {
-        let home = std::env::temp_dir().join(format!("gliff-adopt-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let a = "#!/bin/sh\necho --control; echo gliff-server 9.1\n";
-        let b = "#!/bin/sh\necho --control; echo gliff-server 9.2\n";
-        let (o1, o2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| adopt(&home, a, &[], true));
-            let h2 = s.spawn(|| adopt(&home, b, &[], true));
-            (h1.join().unwrap(), h2.join().unwrap())
-        });
-        assert!(matches!(o1, Outcome::Ready(_)), "{o1:?}");
-        assert!(matches!(o2, Outcome::Ready(_)), "{o2:?}");
-        let installed = std::fs::read_to_string(home.join(".local/bin/gliff-server")).unwrap();
-        assert!(installed == a || installed == b, "{installed:?}");
-        std::fs::remove_dir_all(&home).unwrap();
+    fn adopt(
+        home: &std::path::Path,
+        upload: &str,
+        first: &[&std::path::Path],
+        with_bin: bool,
+    ) -> Outcome {
+        let res = adopt_raw(home, upload, first, with_bin);
+        assert!(
+            std::fs::read_dir(home.join(".local/bin"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".gliff-upload-")
+                }),
+            "the upload is cleaned up"
+        );
+        res
     }
 
     #[test]
@@ -523,6 +475,22 @@ mod tests {
     }
 
     #[test]
+    fn update_server_command_has_no_shell_escapes_and_decodes_script() {
+        let remote = update_server_remote_command("42");
+        assert!(
+            remote.iter().all(|arg| !arg.contains('\\')),
+            "shell command must not rely on backslash escaping"
+        );
+        let hex = &remote[4];
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let decoded: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(String::from_utf8(decoded).unwrap(), SCRIPT);
+    }
+
+    #[test]
     fn without_a_reply_the_ssh_error_is_shown() {
         assert_eq!(
             outcome("", "bash: line 1: python3: command not found\n"),
@@ -538,80 +506,32 @@ mod tests {
     }
 
     #[test]
-    fn upload_scripts_hold_no_quotes_or_backslashes() {
-        assert!(!UPLOAD_SCRIPT.contains(['\'', '\\']));
-        assert!(!REMOVE_UPLOAD_SCRIPT.contains(['\'', '\\']));
-    }
-
-    #[test]
-    fn upload_script_keeps_complete_file_and_removes_truncated_or_colliding_ones() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let home = std::env::temp_dir().join(format!("gliff upload test {}", std::process::id()));
+    fn concurrent_adopts_do_not_clobber_each_other() {
+        let home = std::env::temp_dir().join(format!("gliff-adopt-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let name = ".gliff-server.upload.test";
-        let dest = home.join(".local/bin").join(name);
-
-        // Complete upload succeeds with mode 0600 and exact bytes.
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", UPLOAD_SCRIPT, "gliff", name, "5"])
-            .env("HOME", &home)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(b"hello").unwrap();
-        assert!(child.wait().unwrap().success());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
-        assert_eq!(
-            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
-            0o600
+        let a = "#!/bin/sh\necho --control; echo gliff-server 9.1\n";
+        let b = "#!/bin/sh\necho --control; echo gliff-server 9.2\n";
+        let (o1, o2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| adopt_raw(&home, a, &[], true));
+            let h2 = s.spawn(|| adopt_raw(&home, b, &[], true));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(matches!(o1, Outcome::Ready(_)), "{o1:?}");
+        assert!(matches!(o2, Outcome::Ready(_)), "{o2:?}");
+        assert!(
+            std::fs::read_dir(home.join(".local/bin"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".gliff-upload-")
+                }),
+            "all concurrent uploads are cleaned up"
         );
-
-        // Cleanup script removes it and succeeds even when already absent.
-        assert!(Command::new("/bin/sh")
-            .args(["-c", REMOVE_UPLOAD_SCRIPT, "gliff", name])
-            .env("HOME", &home)
-            .status()
-            .unwrap()
-            .success());
-        assert!(!dest.exists());
-        assert!(Command::new("/bin/sh")
-            .args(["-c", REMOVE_UPLOAD_SCRIPT, "gliff", name])
-            .env("HOME", &home)
-            .status()
-            .unwrap()
-            .success());
-
-        // Short stdin (simulating SSH timeout EOF) fails and self-deletes.
-        let mut short = Command::new("/bin/sh")
-            .args(["-c", UPLOAD_SCRIPT, "gliff", name, "10"])
-            .env("HOME", &home)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        short.stdin.take().unwrap().write_all(b"hi").unwrap();
-        assert!(!short.wait().unwrap().success());
-        assert!(!dest.exists(), "truncated upload must be removed");
-
-        // Pre-existing symlink is refused and removed without touching target.
-        let target = home.join("keep.txt");
-        std::fs::write(&target, "untouched").unwrap();
-        std::os::unix::fs::symlink(&target, &dest).unwrap();
-        let mut sym = Command::new("/bin/sh")
-            .args(["-c", UPLOAD_SCRIPT, "gliff", name, "5"])
-            .env("HOME", &home)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // The script refuses without reading, so it may be gone already.
-        if let Err(e) = sym.stdin.take().unwrap().write_all(b"hello") {
-            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
-        }
-        assert!(!sym.wait().unwrap().success());
-        assert!(!dest.exists());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
-
+        let installed = std::fs::read_to_string(home.join(".local/bin/gliff-server")).unwrap();
+        assert!(installed == a || installed == b, "{installed:?}");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
