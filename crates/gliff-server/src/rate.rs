@@ -598,6 +598,16 @@ impl RateController {
         self.target = self.target.clamp(self.min, self.effective_max());
     }
 
+    /// Capture fell back to the CPU tier mid-session. The link has not
+    /// changed, so keep the target, the start-up phase and the congestion
+    /// history; only the ceiling drops, to `CPU_MAX_BITRATE` unless
+    /// `--bitrate` set one. The CPU stream is never larger than the GPU one,
+    /// so the new floor cannot raise a throttled target.
+    pub fn fall_back_to_cpu(&mut self, pixels: u64, streams: u32, max_fps: u32) {
+        self.fixed_cap = self.fixed_cap.or(Some(CPU_MAX_BITRATE));
+        self.reconfigure(pixels, streams, max_fps);
+    }
+
     pub fn target(&self) -> u32 {
         self.target
     }
@@ -1276,5 +1286,56 @@ mod tests {
         let before = ctl.target();
         ctl.reconfigure(1280 * 720, 1, 15);
         assert_eq!(ctl.target(), before.clamp(ctl.min, ctl.effective_max()));
+    }
+
+    #[test]
+    fn cpu_fallback_keeps_a_throttled_rate_and_its_history() {
+        let pixels = 1920 * 1080;
+        let mut sim = Sim::new(pixels, 2, 60);
+        // The link collapses after start-up and the GPU session backs off.
+        sim.run(10.0, 60, 20.0, 50e6);
+        sim.run(10.0, 60, 20.0, 1.5e6);
+        let throttled = sim.ctl.target();
+        assert!(throttled < INITIAL_BPS, "target {throttled}");
+        assert!(!sim.ctl.is_slow_start());
+        let last_congestion = sim.ctl.last_congestion;
+        assert!(last_congestion.is_some());
+
+        sim.ctl.fall_back_to_cpu(pixels, 2, 60);
+        assert_eq!(sim.ctl.target(), throttled);
+        assert!(!sim.ctl.is_slow_start());
+        assert_eq!(sim.ctl.last_congestion, last_congestion);
+
+        // The same congested link never sees the startup bitrate again.
+        for _ in 0..50 {
+            sim.run(0.1, 60, 20.0, 1.5e6);
+            assert!(!sim.ctl.is_slow_start());
+            assert!(sim.ctl.target() < INITIAL_BPS, "{}", sim.ctl.target());
+        }
+    }
+
+    #[test]
+    fn cpu_fallback_lowers_a_high_rate_to_the_cpu_ceiling() {
+        let pixels = 1920 * 1080;
+        let fast = |cap| {
+            let mut ctl = RateController::new(pixels, 2, 60, cap);
+            ctl.target = ctl.effective_max();
+            ctl.slow_start = false;
+            ctl
+        };
+
+        let mut ctl = fast(None);
+        assert!(ctl.target() > CPU_MAX_BITRATE);
+        ctl.fall_back_to_cpu(pixels, 2, 60);
+        assert_eq!(ctl.target(), CPU_MAX_BITRATE);
+        assert!(!ctl.is_slow_start());
+        // A later ladder step keeps the CPU ceiling.
+        ctl.reconfigure(pixels, 2, 60);
+        assert_eq!(ctl.effective_max(), CPU_MAX_BITRATE);
+
+        // An explicit `--bitrate` still wins over the CPU default.
+        let mut ctl = fast(Some(20_000_000));
+        ctl.fall_back_to_cpu(pixels, 2, 60);
+        assert_eq!(ctl.target(), 20_000_000);
     }
 }

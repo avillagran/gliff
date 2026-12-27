@@ -287,7 +287,6 @@ where
         unchanged_streak: 0,
         idle_capture_at: None,
         last_change_at: Instant::now(),
-        user_bitrate: cfg.bitrate,
         gpu_bands: gliff_sw::convert::BandHashes::default(),
         gpu_hash_enabled: true,
         gpu_hash_slow_streak: 0,
@@ -570,8 +569,6 @@ struct Session {
     idle_capture_at: Option<Instant>,
     /// Last time a changed frame was encoded (governs idle hibernation).
     last_change_at: Instant,
-    /// Explicit `--bitrate` cap from CLI, if any.
-    user_bitrate: Option<u32>,
     /// Per-band RGB hashes for linear dmabuf static-frame skipping on GPU tier
     /// (self-disables if mapping fails or exceeds the UMA latency threshold).
     gpu_bands: gliff_sw::convert::BandHashes,
@@ -1328,11 +1325,10 @@ impl Session {
         } else {
             1
         };
-        self.ctl = RateController::new(
+        self.ctl.fall_back_to_cpu(
             self.stream.0 as u64 * self.stream.1 as u64,
             streams,
             MAX_FPS,
-            self.user_bitrate.or(Some(CPU_MAX_BITRATE)),
         );
         self.settings = encoder_settings(
             self.stream.0,
