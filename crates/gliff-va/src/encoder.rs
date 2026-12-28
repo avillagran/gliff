@@ -183,26 +183,15 @@ impl H264Encoder {
     pub fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
         let framerate = framerate.max(1);
         let vbv_ms = vbv_ms.max(20);
-        if bitrate == self.settings.bitrate
-            && framerate == self.settings.framerate
-            && vbv_ms == self.settings.vbv_ms
-        {
-            return;
-        }
-        if self.is_i965
-            && self.started
-            && !i965_rate_update_due(
-                (
-                    self.settings.bitrate,
-                    self.settings.framerate,
-                    self.settings.vbv_ms,
-                ),
-                (bitrate, framerate, vbv_ms),
-            )
-        {
-            return;
-        }
-        self.pending_rate = Some((bitrate, framerate, vbv_ms));
+        self.pending_rate = next_rate(
+            (
+                self.settings.bitrate,
+                self.settings.framerate,
+                self.settings.vbv_ms,
+            ),
+            (bitrate, framerate, vbv_ms),
+            self.is_i965 && self.started,
+        );
     }
 
     /// Encode the input surface. The caller must have finished writing it.
@@ -580,6 +569,18 @@ fn use_i965_vbr(vendor: &str, supported: u32) -> bool {
         && supported & va::VA_RC_VBR != 0
 }
 
+/// The rate change to apply with the next frame, if any. It replaces an earlier
+/// one that no frame has applied yet: a cut the controller has since taken back
+/// must not reach the encoder.
+fn next_rate(
+    current: (u32, u32, u32),
+    wanted: (u32, u32, u32),
+    debounce: bool,
+) -> Option<(u32, u32, u32)> {
+    let due = wanted != current && (!debounce || i965_rate_update_due(current, wanted));
+    due.then_some(wanted)
+}
+
 fn i965_rate_update_due(current: (u32, u32, u32), wanted: (u32, u32, u32)) -> bool {
     let ((cur_br, cur_fps, cur_vbv), (new_br, new_fps, new_vbv)) = (current, wanted);
     if (new_br as f64) <= cur_br as f64 * 0.75 {
@@ -645,5 +646,19 @@ mod driver_tests {
             (10_000_000, 30, 500),
             (10_000_000, 30, 100)
         ));
+    }
+
+    #[test]
+    fn a_later_rate_request_replaces_an_unapplied_one() {
+        let current = (10_000_000, 30, 500);
+        let cut = (5_000_000, 30, 500);
+        let drift = (9_800_000, 30, 500);
+        assert_eq!(next_rate(current, cut, true), Some(cut));
+        // Back at, or close to, the rate the encoder runs at: nothing to apply.
+        assert_eq!(next_rate(current, current, true), None);
+        assert_eq!(next_rate(current, current, false), None);
+        assert_eq!(next_rate(current, drift, true), None);
+        // Only the i965 driver is debounced.
+        assert_eq!(next_rate(current, drift, false), Some(drift));
     }
 }

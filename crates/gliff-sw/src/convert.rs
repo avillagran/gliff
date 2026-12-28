@@ -20,10 +20,7 @@ pub const BAND_ROWS: usize = 16;
 fn convert_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let threads = (logical / 2).clamp(1, 4);
+        let threads = crate::cpu::physical_cores().min(4);
         if threads <= 1 {
             return None;
         }

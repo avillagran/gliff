@@ -284,12 +284,12 @@ where
         refines: MAX_REFINES,
         next_refine_at: Instant::now(),
         recaptured: false,
-        unchanged_streak: 0,
         idle_capture_at: None,
-        last_change_at: Instant::now(),
+        last_active_at: Instant::now(),
         gpu_bands: gliff_sw::convert::BandHashes::default(),
         gpu_hash_enabled: true,
         gpu_hash_slow_streak: 0,
+        gpu_hash_paused_until: None,
         last_refine_bitrate: 0,
         ladder,
         base_stream: stream,
@@ -563,17 +563,17 @@ struct Session {
     next_refine_at: Instant,
     /// The one-shot first-frame recapture has fired.
     recaptured: bool,
-    /// Consecutive captured frames with identical pixels (CPU tier).
-    unchanged_streak: u32,
     /// When to request the next capture while the screen is static.
     idle_capture_at: Option<Instant>,
-    /// Last time a changed frame was encoded (governs idle hibernation).
-    last_change_at: Instant,
-    /// Per-band RGB hashes for linear dmabuf static-frame skipping on GPU tier
-    /// (self-disables if mapping fails or exceeds the UMA latency threshold).
+    /// The last changed frame, input event or keyframe request. Idle capture
+    /// pacing and encoder hibernation both count from here.
+    last_active_at: Instant,
+    /// Per-band RGB hashes for linear dmabuf static-frame skipping on GPU tier.
+    /// Off for good if mapping fails, paused while it is too slow.
     gpu_bands: gliff_sw::convert::BandHashes,
     gpu_hash_enabled: bool,
     gpu_hash_slow_streak: u8,
+    gpu_hash_paused_until: Option<Instant>,
     /// Bitrate target when the last still frame was encoded or refined, so a
     /// large rate ramp (e.g. SlowStart 3 -> 40 Mbps) re-arms refinement.
     last_refine_bitrate: u32,
@@ -607,13 +607,28 @@ const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
-/// Consecutive identical captures before entering idle capture pacing.
-const IDLE_STREAK_THRESHOLD: u32 = 3;
+/// How long the pixels must stay the same, with no input, before captures slow
+/// down. Wall-clock time, because identical frames come back at the output's
+/// refresh rate: a count of them would trip between two frames of a video.
+const IDLE_BACKOFF_AFTER: Duration = Duration::from_millis(200);
 /// Idle capture interval: strictly below Hyprland's 500 ms `m_shareStopTimer`
 /// so sharing stays active without `screencast` IPC churn or forced redraws.
 const IDLE_CAPTURE_BACKOFF: Duration = Duration::from_millis(250);
 /// Drop the software encoder heap after this long with zero pixel changes.
 const IDLE_HIBERNATE_AFTER: Duration = Duration::from_secs(30);
+/// The longest the GPU tier may block the session on mapping and hashing a
+/// captured frame. After `GPU_HASH_SLOW_FRAMES` in a row above it, hashing
+/// stops for `GPU_HASH_RETRY_AFTER`.
+const GPU_HASH_BUDGET: Duration = Duration::from_millis(12);
+const GPU_HASH_SLOW_FRAMES: u8 = 3;
+const GPU_HASH_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// When to capture next after an unchanged frame: at once while the screen was
+/// active a moment ago, after a pause once it has been still for a while.
+fn idle_capture_at(last_active_at: Instant, now: Instant) -> Option<Instant> {
+    (now.saturating_duration_since(last_active_at) >= IDLE_BACKOFF_AFTER)
+        .then(|| now + IDLE_CAPTURE_BACKOFF)
+}
 
 enum SendOutcome {
     Sent(usize),
@@ -919,6 +934,11 @@ impl Session {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let size = image.extent();
+                // Set before a mirrored output is refitted below, so the refit
+                // sees that a frame of the new size is already here.
+                self.pending = Some(image);
+                self.capture_asked = false;
+                self.blocked_noted = false;
                 if !self.output.is_headless() && size != (self.output.width, self.output.height) {
                     self.output.width = size.0;
                     self.output.height = size.1;
@@ -942,9 +962,6 @@ impl Session {
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
                 }
-                self.pending = Some(image);
-                self.capture_asked = false;
-                self.blocked_noted = false;
             }
             Some(Incoming::Cursor {
                 width,
@@ -1009,9 +1026,7 @@ impl Session {
                 if self.matches_output(&frame) {
                     match self.encode_and_send(&frame, false, true)? {
                         SendOutcome::Sent(_) => {
-                            self.unchanged_streak = 0;
-                            self.idle_capture_at = None;
-                            self.last_change_at = now;
+                            self.wake_capture();
                             // On GPU tier, keep the dmabuf for refinement
                             // (import-cache hit). On CPU tier, the encoder
                             // caches the converted I420 frame directly so the
@@ -1025,10 +1040,7 @@ impl Session {
                             self.next_refine_at = now + REFINE_EVERY;
                         }
                         SendOutcome::Unchanged => {
-                            self.unchanged_streak = self.unchanged_streak.saturating_add(1);
-                            if self.unchanged_streak >= IDLE_STREAK_THRESHOLD {
-                                self.idle_capture_at = Some(now + IDLE_CAPTURE_BACKOFF);
-                            }
+                            self.idle_capture_at = idle_capture_at(self.last_active_at, now);
                         }
                         SendOutcome::Deferred => return Ok(()),
                     }
@@ -1082,7 +1094,7 @@ impl Session {
     }
 
     fn wake_capture(&mut self) {
-        self.unchanged_streak = 0;
+        self.last_active_at = Instant::now();
         self.idle_capture_at = None;
     }
 
@@ -1091,7 +1103,7 @@ impl Session {
     }
 
     fn hibernate_wake(&self) -> Instant {
-        self.last_change_at + IDLE_HIBERNATE_AFTER
+        self.last_active_at + IDLE_HIBERNATE_AFTER
     }
 
     fn can_hibernate(&self) -> bool {
@@ -1249,11 +1261,27 @@ impl Session {
                 self.settings = settings;
                 self.stream = want;
                 self.chroma = chroma;
-                // `pending` stays: a captured frame is output-sized, and a
-                // ladder change does not touch the output. Dropping it here
-                // would freeze the screen on its previous content whenever a
-                // step lands just before the screen goes still (the pump's
-                // matches_output check handles real output changes).
+                // `pending` stays across a ladder change: a captured frame is
+                // output-sized, and a ladder change does not touch the output.
+                // Dropping it here would freeze the screen on its previous
+                // content whenever a step lands just before the screen goes
+                // still. Frames from before an output resize do go: the pump
+                // would discard them, and counting them as available here
+                // would skip the recapture below.
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|f| !self.matches_output(f))
+                {
+                    self.pending = None;
+                }
+                if self
+                    .last_frame
+                    .as_ref()
+                    .is_some_and(|f| !self.matches_output(f))
+                {
+                    self.last_frame = None;
+                }
                 self.want_keyframe = true;
                 self.encode_us = 0.0;
                 // The kept still frame produces the new config's keyframe at
@@ -1347,7 +1375,6 @@ impl Session {
         self.want_keyframe = true;
         self.refines = 0;
         self.next_refine_at = Instant::now();
-        self.last_change_at = Instant::now();
         self.wake_capture();
         self.send_config();
         Ok(())
@@ -1371,33 +1398,43 @@ impl Session {
         }
         // On UMA GPUs with linear capture dmabufs (modifier == 0), hash pixel
         // bands before dispatching Vulkan compute + VA-API encode so a static
-        // headless screen skips GPU work and network traffic too. Auto-disables
-        // if mapping fails or is too slow (e.g. PCIe readback on discrete GPUs).
+        // headless screen skips GPU work and network traffic too. Stops if
+        // mapping fails, and pauses while it is too slow (PCIe readback on a
+        // discrete GPU, or a busy GPU that makes the map wait).
         if matches!(self.video, VideoTier::Gpu(_))
             && self.gpu_hash_enabled
+            && self
+                .gpu_hash_paused_until
+                .is_none_or(|until| Instant::now() >= until)
             && !app_limited
             && !frame.buffer.is_shm()
             && frame.buffer.info.modifier == 0
         {
             let w = frame.buffer.info.width as usize & !1;
             let h = frame.buffer.info.height as usize & !1;
-            match frame.buffer.with_mapped(|mapped, stride| {
-                // Time only the CPU scan, not `gbm_bo_map`'s GPU fence wait.
-                let ht0 = Instant::now();
-                let changed = self
-                    .gpu_bands
-                    .diff_and_update(mapped, stride as usize, w, h);
-                (changed, ht0.elapsed())
-            }) {
-                Ok((changed, hash_dur)) => {
-                    if self.frame_id > 2 && hash_dur > Duration::from_millis(12) {
+            // Time the map as well as the scan: its wait for the GPU and its
+            // cache flush block the session just the same.
+            let ht0 = Instant::now();
+            let mapped = frame.buffer.with_mapped(|mapped, stride| {
+                self.gpu_bands
+                    .diff_and_update(mapped, stride as usize, w, h)
+            });
+            let hash_dur = ht0.elapsed();
+            match mapped {
+                Ok(changed) => {
+                    if self.frame_id > 2 && hash_dur > GPU_HASH_BUDGET {
                         self.gpu_hash_slow_streak = self.gpu_hash_slow_streak.saturating_add(1);
-                        if self.gpu_hash_slow_streak >= 3 {
+                        if self.gpu_hash_slow_streak >= GPU_HASH_SLOW_FRAMES {
                             tracing::debug!(
                                 hash_us = hash_dur.as_micros(),
-                                "disabling GPU linear-dmabuf idle hash (slow scan)"
+                                "pausing the GPU linear-dmabuf idle hash (slow map or scan)"
                             );
-                            self.gpu_hash_enabled = false;
+                            self.gpu_hash_slow_streak = 0;
+                            self.gpu_hash_paused_until =
+                                Some(Instant::now() + GPU_HASH_RETRY_AFTER);
+                            // Frames sent during the pause are not hashed, so
+                            // the old hashes must not match a later frame.
+                            self.gpu_bands.invalidate();
                         }
                     } else {
                         self.gpu_hash_slow_streak = 0;
@@ -1447,6 +1484,11 @@ impl Session {
     /// Re-encode the software encoder's cached I420 frame (for still-picture
     /// refinement or idle `RequestKeyframe`).
     fn encode_cached_and_send(&mut self, app_limited: bool) -> Result<Option<usize>> {
+        if self.encoder.is_hibernated() {
+            // Keep the encoder this wakes for a full idle period, instead of
+            // dropping it again right after the refinement passes.
+            self.last_active_at = Instant::now();
+        }
         let key = std::mem::take(&mut self.want_keyframe);
         let t0 = Instant::now();
         let Some(encoded) = self.encoder.encode_cached(key)? else {
@@ -1756,18 +1798,22 @@ impl VideoEncoder {
                 )?))
             }
             Self::Cpu(enc) => {
+                // Only the pixel preparation runs on the mapped capture. The
+                // H.264 encode takes far longer and needs just the encoder's
+                // own planes, so by then the GBM device lock and any copy of
+                // the frame are released.
                 let (w, h) = (stream.0 as usize, stream.1 as usize);
                 // Fast zero-copy path: no transform and no downscale. Hash and
                 // convert directly from the mapped GBM dmabuf into the
                 // encoder's persistent I420 planes without allocating a packed
                 // BGRA copy.
-                let encoded = if frame.transform == 0 && frame.extent() == stream {
+                let ready = if frame.transform == 0 && frame.extent() == stream {
                     let swap_rb = !matches!(
                         drm_fourcc::DrmFourcc::try_from(frame.buffer.info.fourcc),
                         Ok(drm_fourcc::DrmFourcc::Xrgb8888 | drm_fourcc::DrmFourcc::Argb8888)
                     );
                     frame.buffer.with_mapped(|mapped, stride| {
-                        enc.encode_strided(
+                        enc.prepare_strided(
                             mapped,
                             stride as usize,
                             swap_rb,
@@ -1793,9 +1839,12 @@ impl VideoEncoder {
                             h,
                         )
                     };
-                    enc.encode_strided(&pixels, w * 4, false, force_keyframe, skip_if_unchanged)?
+                    enc.prepare_strided(&pixels, w * 4, false, force_keyframe, skip_if_unchanged)?
                 };
-                Ok(encoded.map(|f| EncodedFrame {
+                if !ready {
+                    return Ok(None);
+                }
+                Ok(enc.encode_cached(force_keyframe)?.map(|f| EncodedFrame {
                     main: f.main,
                     aux: f.aux,
                     keyframe: f.keyframe,
@@ -2334,6 +2383,22 @@ mod tests {
             assert!(matches!(msg, ServerMsg::Error { code: c, .. } if c == code));
         }
     }
+    #[test]
+    fn captures_slow_down_only_after_a_still_period() {
+        let start = Instant::now();
+        // Identical frames between two frames of a 15 fps video.
+        assert_eq!(idle_capture_at(start, start), None);
+        assert_eq!(
+            idle_capture_at(start, start + Duration::from_millis(67)),
+            None
+        );
+        let still = start + IDLE_BACKOFF_AFTER;
+        assert_eq!(
+            idle_capture_at(start, still),
+            Some(still + IDLE_CAPTURE_BACKOFF)
+        );
+    }
+
     #[test]
     fn slow_dpms_ipc_does_not_block_the_streaming_runtime() {
         let (started, ready) = std::sync::mpsc::channel();

@@ -21,33 +21,13 @@ use openh264_sys2::{
 use std::sync::{Arc, Mutex};
 
 pub mod convert;
+mod cpu;
 
 use convert::{BandHashes, I420};
 
-/// Tune the C allocator so multi-megabyte buffers (like OpenH264 encoder state)
-/// are served via `mmap` and returned to the OS immediately on `free`, instead
-/// of staying pinned in glibc's `brk` heap. No-op outside Linux glibc.
-pub fn configure_allocator() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        // `M_MMAP_THRESHOLD` from `<malloc.h>` is `-3`. Fixing it disables
-        // glibc's dynamic threshold growth (which otherwise climbs to 32 MiB
-        // after large frees and keeps encoder buffers trapped in `[heap]`).
-        const M_MMAP_THRESHOLD: i32 = -3;
-        const THRESHOLD_BYTES: i32 = 1024 * 1024;
-        extern "C" {
-            fn mallopt(param: i32, value: i32) -> i32;
-        }
-        // SAFETY: `mallopt` is a standard glibc process-wide allocator knob
-        // called at startup with valid constant arguments.
-        unsafe {
-            let _ = mallopt(M_MMAP_THRESHOLD, THRESHOLD_BYTES);
-        }
-    }
-}
-
-/// Ask glibc to release free top-of-heap pages back to the OS after dropping a
-/// large software encoder. No-op outside Linux glibc.
+/// Ask glibc to return every free page of its heap to the OS after dropping a
+/// large software encoder. This covers pages below the top of the heap too, so
+/// `M_MMAP_THRESHOLD` needs no tuning. No-op outside Linux glibc.
 pub fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -458,9 +438,7 @@ impl Encoder {
     /// Encode strided 32-bit RGB pixels (`swap_rb` for RGBA/RGBX) straight into
     /// reusable I420 planes without intermediate full-frame BGRA copies.
     ///
-    /// When `skip_if_unchanged` is true and no pixel band changed since the
-    /// last encoded frame (and no keyframe is forced), returns `Ok(None)` with
-    /// zero conversion and zero OpenH264 work.
+    /// Returns `Ok(None)` when [`Encoder::prepare_strided`] skips the frame.
     pub fn encode_strided(
         &mut self,
         src: &[u8],
@@ -469,11 +447,33 @@ impl Encoder {
         force_keyframe: bool,
         skip_if_unchanged: bool,
     ) -> Result<Option<EncodedFrame>> {
+        if !self.prepare_strided(src, stride, swap_rb, force_keyframe, skip_if_unchanged)? {
+            return Ok(None);
+        }
+        self.encode_cached(force_keyframe)
+    }
+
+    /// The first half of [`Encoder::encode_strided`]: convert the pixels into
+    /// the cached I420 planes, which [`Encoder::encode_cached`] then encodes
+    /// without `src`. A caller that holds a lock or a mapping for `src` can
+    /// release it in between.
+    ///
+    /// When `skip_if_unchanged` is true and no pixel band changed since the
+    /// last encoded frame (and no keyframe is forced), returns `Ok(false)` with
+    /// zero conversion: there is nothing to encode.
+    pub fn prepare_strided(
+        &mut self,
+        src: &[u8],
+        stride: usize,
+        swap_rb: bool,
+        force_keyframe: bool,
+        skip_if_unchanged: bool,
+    ) -> Result<bool> {
         let (w, h) = (self.settings.width as usize, self.settings.height as usize);
         let any_dirty = self.bands.diff_and_update(src, stride, w, h);
         let have_cached = self.has_cached_frame();
         if skip_if_unchanged && !force_keyframe && !any_dirty && have_cached {
-            return Ok(None);
+            return Ok(false);
         }
 
         if self.dual {
@@ -504,8 +504,7 @@ impl Encoder {
                 );
             }
         }
-
-        self.encode_cached(force_keyframe)
+        Ok(true)
     }
 
     /// Re-encode the cached I420 frame (for still-picture refinement or an idle
@@ -623,11 +622,11 @@ const MAX_ENCODER_THREADS: u16 = 4;
 /// count rather than the byte count when running multi-threaded.
 const MAX_SLICE_BYTES: u32 = 1 << 20;
 
-/// Pick OpenH264 thread count for the host CPU.
+/// Pick the OpenH264 thread count: one per physical core, up to four.
 ///
 /// Multi-slice OpenH264 allocates ~125-130 MB of extra per-thread slice state
-/// at QHD/2530x1310 with almost no wall-time speedup on 2-core hosts, so hosts
-/// with <= 4 logical CPUs run 1 thread (`SM_SINGLE_SLICE`, saving ~133 MB).
+/// at QHD/2530x1310 with almost no wall-time speedup on 2-core hosts, so those
+/// run 1 thread (`SM_SINGLE_SLICE`, saving ~133 MB).
 /// Override with `GLIFF_SW_THREADS=1..4`.
 fn encoder_threads() -> u16 {
     if let Ok(val) = std::env::var("GLIFF_SW_THREADS") {
@@ -635,15 +634,14 @@ fn encoder_threads() -> u16 {
             return n.clamp(1, MAX_ENCODER_THREADS);
         }
     }
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if logical <= 4 {
+    encoder_threads_for(cpu::physical_cores())
+}
+
+fn encoder_threads_for(physical_cores: usize) -> u16 {
+    if physical_cores <= 2 {
         1
-    } else if logical <= 8 {
-        2
     } else {
-        MAX_ENCODER_THREADS
+        physical_cores.min(MAX_ENCODER_THREADS as usize) as u16
     }
 }
 
@@ -1204,6 +1202,46 @@ mod tests {
         assert!(woken.keyframe);
         assert!(!encoder.is_hibernated());
         assert!(decoder.decode(&woken.main, &[]).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_prepared_frame_encodes_after_its_pixels_are_gone() {
+        for dual in [false, true] {
+            let settings = EncoderSettings {
+                width: 320,
+                height: 240,
+                bitrate: 4_000_000,
+                framerate: 30,
+            };
+            let mut encoder = Encoder::new(settings, dual).expect("encoder");
+            let mut decoder = Decoder::new(dual, 320, 240).expect("decoder");
+            let src = synthetic_bgra(320, 240, 0);
+            assert!(encoder
+                .prepare_strided(&src, 320 * 4, false, false, true)
+                .expect("prepare"));
+            assert!(!encoder
+                .prepare_strided(&src, 320 * 4, false, false, true)
+                .expect("prepare the same pixels"));
+            drop(src);
+            let frame = encoder
+                .encode_cached(false)
+                .expect("encode")
+                .expect("frame");
+            assert!(frame.keyframe);
+            let aux = frame.aux.unwrap_or_default();
+            assert!(decoder.decode(&frame.main, &aux).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn encoder_threads_follow_physical_cores() {
+        // Dual cores stay on the single-slice path; four real cores and up
+        // use all four threads OpenH264 has, with or without SMT.
+        let threads: Vec<u16> = [1, 2, 3, 4, 8, 12]
+            .into_iter()
+            .map(encoder_threads_for)
+            .collect();
+        assert_eq!(threads, [1, 1, 3, 4, 4, 4]);
     }
 
     #[test]
