@@ -280,6 +280,7 @@ where
         fps_cmd,
         encode_us: 0.0,
         next_send_at: Instant::now(),
+        next_mode_set_at: Instant::now(),
         last_frame: None,
         refines: MAX_REFINES,
         next_refine_at: Instant::now(),
@@ -554,6 +555,7 @@ struct Session {
     encode_us: f64,
     /// The pace slot for the next frame.
     next_send_at: Instant,
+    next_mode_set_at: Instant,
     /// The last frame that went out, kept for still-picture refinement and
     /// for the keyframe after a ladder step on a static screen. It pins one
     /// capture ring slot, which the ring's extra buffer pays for.
@@ -961,6 +963,21 @@ impl Session {
                         self.want_keyframe = true;
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
+                }
+                // A config reload drops the monitor rule behind a headless
+                // output's mode, so set it again. Hyprland applies it
+                // asynchronously; give it a second before the next try.
+                let now = Instant::now();
+                if self.output.is_headless()
+                    && size != (self.output.width, self.output.height)
+                    && now >= self.next_mode_set_at
+                {
+                    self.next_mode_set_at = now + Duration::from_secs(1);
+                    let out = &self.output;
+                    tracing::info!(out.width, out.height, "setting the headless mode again");
+                    self.instance
+                        .set_monitor_mode(&out.name, out.width, out.height, 60, out.scale)
+                        .ok();
                 }
             }
             Some(Incoming::Cursor {
