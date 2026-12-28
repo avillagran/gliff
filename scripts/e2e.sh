@@ -189,6 +189,9 @@ for resize_case in "${resize_cases[@]}"; do
     sleep 1
     mirror=$(hyprctl monitors -j | python3 -c "import sys,json; print(next(m['name'] for m in json.load(sys.stdin) if 'e2emirror' in m['name']))")
     set_monitor "$mirror" 1280x800@60
+    # Notifications are drawn on the focused output. The server skips frames
+    # that did not change, so they have to appear on the one it captures.
+    hyprctl dispatch "hl.dsp.focus({ monitor = \"$mirror\" })" >/dev/null 2>&1
     sleep 1
     server_env=()
     if [ "$resize_case" = shm-fallback ]; then
