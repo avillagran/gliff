@@ -559,9 +559,6 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
             deferred_starts.push(s);
         }
     }
-    // The address bar showed for the empty tabs; with sessions open it
-    // folds into the +.
-    show_address_bar(&ui, false);
     let first = from_cli
         .first()
         .and_then(|e| find_session(&ui, machine_name(e)))
@@ -583,6 +580,10 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         }
         None => show_nothing(&ui),
     }
+    // The address bar showed for the empty tabs; with sessions open it
+    // folds into the +. It stays while there are no tabs, so this waits
+    // until the first session has its tab.
+    show_address_bar(&ui, false);
 }
 
 const CONNECT_ICON: &str = "go-next-symbolic";
