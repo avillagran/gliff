@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reversible binary overlay for Gliff 0.5.1 combining all open feature and
+# Reversible binary overlay for Gliff 0.5.3 combining all open feature and
 # performance PRs from avillagran/gliff:
 #   - Performance & media: #208, #169 (stream-pause), #160 (LAN startup), #170
 #   - External screens & edge control: #99, #101, #102, #103, #105, #106, #108, #109
@@ -15,23 +15,23 @@
 # Usage: install.sh [--check | --uninstall]
 set -euo pipefail
 
-RELEASE_TAG="patch-gliff-perf-v7"
+RELEASE_TAG="patch-gliff-perf-v8"
 BASE_URL="https://github.com/avillagran/gliff/releases/download/${RELEASE_TAG}"
 STATE_DIR="/var/lib/omarchy-patches/gliff-perf"
 BINS=(gliff gliff-server gliff-probe)
 RUNTIME_PKGS=(libvpx opus)
 
-X86_TAR="gliff-perf-0.5.1-x86_64.tar.gz"
-X86_TAR_SHA="e4eaa5a05156845b3254f70e13e406528e34e5c18bc08dba49e90638d21c1933"
-X86_GLIFF_SHA="01e497767de4d62bb43bfd20c7608e6a5fdaf0fe813b4981e2b99998e19890a7"
-X86_SERVER_SHA="cf1fe75f0a75c34837d715751ba8cc56af7c52baef2189646379f32ad38983be"
-X86_PROBE_SHA="b05af39df48d77ef88d6e114c2e16995e1f610b5877a857dfc771c1e9932d65b"
+X86_TAR="gliff-perf-0.5.3-x86_64.tar.gz"
+X86_TAR_SHA="d022006fc6ce6764dd5ad81876feb56cf58834392a8b1da4957a300c9010bd60"
+X86_GLIFF_SHA="6e5da07cd156df943ceb9d768163f4c651a3533c717437aea99fc72cc430204b"
+X86_SERVER_SHA="d5b58151fbca9b0474b13bb5f02c4f6fc95e3148fe986424fad5f449e1cabd32"
+X86_PROBE_SHA="4e73dec1e71f285dbf30a9014600d7ea5fad5e2a4b5a1585d13c55aa9ee68bf7"
 
-ARM_TAR="gliff-perf-0.5.1-aarch64.tar.gz"
-ARM_TAR_SHA="2b34db051db0f17dab07282cabbfdbcf752b62c713d616fdee2bdf052b7ccfa8"
-ARM_GLIFF_SHA="97a1e7b0e5523b201a0da3ab00b40f282c14cd22ce8359a8120c9e5776434dbd"
-ARM_SERVER_SHA="cf34bb345a78ef28a8a7564ece9b06b95d18d62d28ee4c7c4100b6f9153c4801"
-ARM_PROBE_SHA="f9c243af437505870a43f4752b114059b613d32b96ec0b960923d2e8b93f2c43"
+ARM_TAR="gliff-perf-0.5.3-aarch64.tar.gz"
+ARM_TAR_SHA="5b3832c3c7c8a391bf6854b0e484cd3c17b8a18f54a4976664df61a3c52d4106"
+ARM_GLIFF_SHA="bf75add9dab8b92843b71ae38970b7cd117f7767dc92e3b5234adc3be85596af"
+ARM_SERVER_SHA="62f37720cc640445d703ddd1caa1303d8e070f8e40b03eaaa57072001c09ab1c"
+ARM_PROBE_SHA="4f92f37ea5e2ac1b0075ef2000d3d2676762453463e0c53d57711730efafde35"
 
 mode="install"
 case "${1:-}" in
