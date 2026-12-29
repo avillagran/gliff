@@ -81,10 +81,14 @@ Every crate with `unsafe` documents the safety requirements at each block.
   With no port configured, the client retries once on 2222 after port 22
   refuses the connection, turns the keys down or has no `gliff-server`; in the
   last two cases only if 2222 presents itself as one of those servers. A new
-  host key is accepted there only on the first contact with the host, judged
-  from the known-hosts files before connecting and never from what ssh prints.
+  host key is accepted there only on the first contact with the host, on either
+  port, judged from the known-hosts files before connecting and never from what
+  ssh prints.
   When port 22 let the user in, the client reads the server's public key from
-  the user's own files over that connection and trusts it for that session.
+  the user's own files over that connection and trusts it for that session,
+  unless ssh already has a key or a `KnownHostsCommand` to go by. Unless it is
+  the first contact, the retry runs with `StrictHostKeyChecking=yes`, whatever
+  ssh config says; on the first contact, a setting of the user's stays.
 
 - **The protocol evolves without version bumps.** Peers ignore fields they do
   not know and skip whole messages they do not know, since the frame header
