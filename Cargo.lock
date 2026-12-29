@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-bridge"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "bytes",
  "gliff-proto",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-cua"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-foreign"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-vnc"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "des 0.8.1",
  "flate2",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-edge"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "calloop",
  "hypr-ipc",
