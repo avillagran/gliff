@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/omacom/gliff/actions/workflows/ci.yml/badge.svg)](https://github.com/omacom/gliff/actions/workflows/ci.yml)
 
-## Gliff 0.5.3 Full Patch (`patch-gliff-perf-v8`)
+## Gliff 0.5.3 Full Patch (`patch-gliff-perf-v9`)
 
-Reversible pre-built binary overlay (`x86_64` and `aarch64`) on top of stock Gliff `0.4.x` / `0.5.x` ([`patch-gliff-perf-v8`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v8)), bundling all 20 open feature and performance pull requests (`#99`, `#101`–`#103`, `#105`–`#106`, `#108`–`#109`, `#131`, `#133`–`#135`, `#147`–`#148`, `#160`, `#169`, `#170`, `#195`, `#208`, `#209`). It installs into `/usr/bin`, upgrades cleanly in-place while preserving the stock pacman backup, and removes stale local `~/.local` / `/usr/local/bin` overrides so the app launcher uses the official desktop entry.
+Reversible pre-built binary overlay (`x86_64` and `aarch64`) on top of stock Gliff `0.4.x` / `0.5.x` ([`patch-gliff-perf-v9`](https://github.com/avillagran/gliff/releases/tag/patch-gliff-perf-v9)), bundling all 20 open feature and performance pull requests (`#99`, `#101`–`#103`, `#105`–`#106`, `#108`–`#109`, `#131`, `#133`–`#135`, `#147`–`#148`, `#160`, `#169`, `#170`, `#195`, `#208`, `#209`). It installs into `/usr/bin`, upgrades cleanly in-place while preserving the stock pacman backup, and removes stale local `~/.local` / `/usr/local/bin` overrides so the app launcher uses the official desktop entry.
 
 **Install or upgrade:**
 
