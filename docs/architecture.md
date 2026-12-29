@@ -86,7 +86,7 @@ Every crate with `unsafe` documents the safety requirements at each block.
   the user's own files over that connection and trusts it for that session,
   unless ssh already has a key or a `KnownHostsCommand` to go by. Unless it is
   the first contact, the retry runs with `StrictHostKeyChecking=yes`, whatever
-  ssh config says.
+  ssh config says; on the first contact, a setting of the user's stays.
 
 - **The protocol evolves without version bumps.** Peers ignore fields they do
   not know and skip whole messages they do not know, since the frame header

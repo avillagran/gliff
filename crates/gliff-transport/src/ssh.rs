@@ -217,8 +217,8 @@ fn ssh_command(target: &SshTarget, accept_new_host_keys: bool) -> (Command, bool
         Some("yes")
     };
     let first_contact = accept_new_host_keys
-        && policy.is_some()
         && config
+            .filter(|c| policy.is_some() || takes_new_host_keys(c))
             .and_then(|c| SshConfigView::parse(&c))
             .is_some_and(|view| !view.host_is_known());
     let mut cmd = Command::new("ssh");
@@ -729,6 +729,17 @@ struct SshConfigOutput {
 /// default `ask`, i.e. neither ssh config nor ssh_args set it.
 fn host_key_checking_is_default(config: &str) -> bool {
     config.lines().any(|l| l == "stricthostkeychecking ask")
+}
+
+/// Whether the user set ssh to take unknown host keys by itself. `ssh -G`
+/// prints `no` and `off` as `false`.
+fn takes_new_host_keys(config: &str) -> bool {
+    config.lines().any(|l| {
+        matches!(
+            l,
+            "stricthostkeychecking accept-new" | "stricthostkeychecking false"
+        )
+    })
 }
 
 fn ssh_config_brief(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
@@ -1563,11 +1574,18 @@ debug2: match not found
         );
         // Without a new key to accept, ssh must refuse rather than ask.
         assert_eq!(command("other", &[], false), (Some("yes".into()), false));
-        // What the user set stays, and nothing is added to it.
-        assert_eq!(
-            command("other", &["-o", "StrictHostKeyChecking=no"], true),
-            (Some("no".into()), false)
-        );
+        // What the user set stays, and nothing is added to it. It is a first
+        // contact only if that takes a new key.
+        for (setting, takes_new) in [("accept-new", true), ("no", true), ("yes", false)] {
+            let option = format!("StrictHostKeyChecking={setting}");
+            for (host, unknown) in [("other", true), ("box", false)] {
+                assert_eq!(
+                    command(host, &["-o", &option], true),
+                    (Some(setting.to_owned()), takes_new && unknown),
+                    "{host} {setting}"
+                );
+            }
+        }
     }
 
     /// Ask the real ssh what the fallback's arguments come to, with the user's
