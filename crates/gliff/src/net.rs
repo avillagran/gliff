@@ -24,7 +24,7 @@ use gliff_transport::clipboard::progress::Progress;
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
 use gliff_transport::{
     fallback_ssh_target, on_gliff_port, spawn_ssh, spawn_ssh_with_options, ssh_auth_probe, Framed,
-    SshAuthInfo, SshStream, SshTarget,
+    Port22, SshAuthInfo, SshStream, SshTarget,
 };
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -152,9 +152,40 @@ enum SshFailure {
     Retryable(String),
 }
 
-fn is_connection_refused(stderr: &str) -> bool {
+/// The exit status ssh gives its own failures. Any other is the remote
+/// command's.
+const SSH_FAILED: i32 = 255;
+
+fn is_missing_server(stderr: &str, exit_code: Option<i32>) -> bool {
+    exit_code == Some(COMMAND_NOT_FOUND) || {
+        let lower = stderr.to_ascii_lowercase();
+        // cmd.exe, then PowerShell.
+        lower.contains("is not recognized as an internal or external command")
+            || lower.contains("is not recognized as the name of a cmdlet")
+    }
+}
+
+/// Whether the server turned the keys down after one too many, as a server
+/// that also takes passwords does when there is no terminal to type one in.
+fn is_too_many_keys(lower: &str) -> bool {
+    lower.contains("too many authentication failures")
+}
+
+/// Why port 22 led to no gliff server, when port 2222 is worth a try. A Mac
+/// or PC with its system ssh server on answers there, but gliff-osx and
+/// gliff-win listen on 2222. A login that worked counts whatever the shell
+/// said about the missing command, since that depends on its language.
+fn port22_outcome(stderr: &str, exit_code: Option<i32>, first_contact: bool) -> Option<Port22> {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("connection refused")
+    match exit_code? {
+        0 => None,
+        SSH_FAILED if lower.contains("connection refused") => Some(Port22::Refused),
+        SSH_FAILED if lower.contains("permission denied (") || is_too_many_keys(&lower) => {
+            Some(Port22::Denied { first_contact })
+        }
+        SSH_FAILED => None,
+        _ => Some(Port22::NoServer),
+    }
 }
 
 /// Classify a pre-handshake SSH failure (before any `ServerMsg` was decoded
@@ -167,9 +198,7 @@ fn diagnose_ssh_failure(
     probe_auth: impl FnOnce() -> SshAuthInfo,
 ) -> Option<SshFailure> {
     let lower = stderr.to_ascii_lowercase();
-    if exit_code == Some(COMMAND_NOT_FOUND)
-        || lower.contains("is not recognized as an internal or external command")
-    {
+    if is_missing_server(stderr, exit_code) {
         let mut message = "gliff-server is not installed on the remote machine".to_string();
         if let Some(there) = on_gliff_port(host) {
             message.push_str(&format!(
@@ -178,11 +207,17 @@ fn diagnose_ssh_failure(
         }
         return Some(SshFailure::Fatal(message));
     }
-    if lower.contains("permission denied (") {
-        if lower.contains("publickey") {
+    let too_many_keys = is_too_many_keys(&lower);
+    if lower.contains("permission denied (") || too_many_keys {
+        if lower.contains("publickey") || too_many_keys {
             let auth = probe_auth();
             if !auth.has_any_key && auth.uses_default_ed25519 {
                 return Some(SshFailure::KeyMissing);
+            }
+            if too_many_keys {
+                return Some(SshFailure::Fatal(
+                    "SSH keys rejected — approve this computer on the remote machine, or name the right key in ~/.ssh/config if this one has many".into(),
+                ));
             }
             return Some(SshFailure::Fatal(
                 "SSH key rejected — approve this computer on the remote machine or add your key to its authorized_keys".into(),
@@ -507,6 +542,7 @@ impl Worker {
                             stdin,
                             stdout,
                             stderr,
+                            first_contact,
                         } = if tried_fallback {
                             spawn_ssh_with_options(&active_target, accept_new_keys)?
                         } else {
@@ -545,13 +581,17 @@ impl Worker {
                                 let stderr_text = stderr.collect().await;
 
                                 // Reactive port-2222 fallback for gliff-win / gliff-osx:
-                                // only probe 2222 after default port 22 refused.
-                                if !tried_fallback && is_connection_refused(&stderr_text) {
-                                    if let Some(fb) = fallback_ssh_target(&active_target) {
+                                // only probe 2222 after port 22 led to no server.
+                                let port22 = (!tried_fallback)
+                                    .then(|| port22_outcome(&stderr_text, exit_code, first_contact))
+                                    .flatten();
+                                if let Some(port22) = port22 {
+                                    if let Some(fb) = fallback_ssh_target(&active_target, port22) {
                                         tracing::info!(
                                             host = %target.host,
+                                            ?port22,
                                             accept_new_host_keys = fb.accept_new_host_keys,
-                                            "port 22 refused; retrying on port 2222"
+                                            "no gliff server on port 22; retrying on port 2222"
                                         );
                                         active_target = fb.target;
                                         accept_new_keys = fb.accept_new_host_keys;
@@ -1847,6 +1887,56 @@ mod session_tests {
         assert!(matches!(
             error_status(SshFatal("rejected".into()).into()),
             Status::SshFatal(m) if m == "rejected"
+        ));
+    }
+
+    #[test]
+    fn port_22_without_a_gliff_server_leads_to_2222() {
+        let outcome = |stderr: &str, code| port22_outcome(stderr, Some(code), false);
+        let refused = "ssh: connect to host mac port 22: Connection refused";
+        assert_eq!(outcome(refused, 255), Some(Port22::Refused));
+        for (missing, code) in [
+            ("zsh:1: command not found: gliff-server", 127),
+            // A Windows machine in Spanish.
+            ("\"gliff-server\" no se reconoce como un comando interno", 1),
+        ] {
+            assert_eq!(outcome(missing, code), Some(Port22::NoServer), "{missing}");
+        }
+        let macos =
+            "Received disconnect from 10.0.0.2 port 22:2: Too many authentication failures\n\
+                     Disconnected from 10.0.0.2 port 22";
+        let denied = "me@mac: Permission denied (publickey,keyboard-interactive).";
+        for text in [macos, denied] {
+            for first_contact in [true, false] {
+                assert_eq!(
+                    port22_outcome(text, Some(255), first_contact),
+                    Some(Port22::Denied { first_contact })
+                );
+            }
+        }
+        // Text the network can have ssh print does not make a first contact.
+        let forged = format!("Warning: Permanently added 'mac' (ED25519)\n{macos}");
+        assert_eq!(
+            outcome(&forged, 255),
+            Some(Port22::Denied {
+                first_contact: false
+            })
+        );
+        for other in [
+            "Host key verification failed.",
+            "ssh: connect to host mac port 22: Connection timed out",
+        ] {
+            assert_eq!(outcome(other, 255), None, "{other}");
+        }
+        assert_eq!(outcome("", 0), None);
+        assert_eq!(port22_outcome(denied, None, false), None);
+        let has_key = || SshAuthInfo {
+            has_any_key: true,
+            uses_default_ed25519: true,
+        };
+        assert!(matches!(
+            diagnose_ssh_failure(macos, Some(255), "mac", false, has_key),
+            Some(SshFailure::Fatal(m)) if m.contains("SSH keys rejected")
         ));
     }
 

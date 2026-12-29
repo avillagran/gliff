@@ -68,10 +68,26 @@ pub struct SshStream {
     pub stdin: ChildStdin,
     pub stdout: ChildStdout,
     pub stderr: SshStderr,
+    /// No known-hosts file named this host before the connection, and an
+    /// unknown key was going to be accepted.
+    pub first_contact: bool,
+}
+
+/// What the attempt on the default port showed before a fallback to 2222.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port22 {
+    /// Nothing listens there.
+    Refused,
+    /// The system's own ssh server let us in, but no gliff server started.
+    NoServer,
+    /// The system's own ssh server turned our keys down. `first_contact`
+    /// comes from [`SshStream::first_contact`], never from what ssh printed:
+    /// anyone on the network can have it print text of theirs.
+    Denied { first_contact: bool },
 }
 
 /// A reactive fallback connection on port 2222 (`gliff-win`, `gliff-osx`),
-/// produced only after the default port 22 refused the connection.
+/// produced only after the default port 22 led to no gliff server.
 #[derive(Debug, Clone)]
 pub struct SshFallback {
     pub target: SshTarget,
@@ -108,7 +124,7 @@ pub fn spawn_ssh_with_options(
     target: &SshTarget,
     accept_new_host_keys: bool,
 ) -> io::Result<SshStream> {
-    let mut cmd = ssh_command(target, accept_new_host_keys);
+    let (mut cmd, first_contact) = ssh_command(target, accept_new_host_keys);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -143,6 +159,7 @@ pub fn spawn_ssh_with_options(
             buf: captured,
             task,
         },
+        first_contact,
     })
 }
 
@@ -183,18 +200,34 @@ fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) {
     buf.extend_from_slice(chunk);
 }
 
-fn ssh_command(target: &SshTarget, accept_new_host_keys: bool) -> Command {
+/// The ssh command for `target`, and whether this is the first contact with
+/// the host.
+fn ssh_command(target: &SshTarget, accept_new_host_keys: bool) -> (Command, bool) {
     let (host, ssh_args) = target_with_inline_port(target);
-    let add_accept_new = accept_new_host_keys && host_key_checking_is_default(&ssh_args, &host);
+    let config = ssh_config_brief(&ssh_args, &host).map(|out| out.stdout);
+    let policy = config
+        .as_deref()
+        .filter(|c| host_key_checking_is_default(c))
+        .map(|_| match accept_new_host_keys {
+            true => "accept-new",
+            // Not ssh's own `ask`, which would wait for an answer in the
+            // terminal gliff was started from.
+            false => "yes",
+        });
+    let first_contact = accept_new_host_keys
+        && policy.is_some()
+        && config
+            .and_then(|c| SshConfigView::parse(&c))
+            .is_some_and(|view| !view.host_is_known());
     let mut cmd = Command::new("ssh");
     cmd.args(build_ssh_args(
         &ssh_args,
         &host,
         &target.server_bin,
         &target.server_args,
-        add_accept_new,
+        policy,
     ));
-    cmd
+    (cmd, first_contact)
 }
 
 /// Split any inline `:port` out of `target.host` into `-p PORT`.
@@ -216,16 +249,16 @@ fn build_ssh_args(
     host: &str,
     server_bin: &str,
     server_args: &[String],
-    add_accept_new: bool,
+    host_key_policy: Option<&str>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"]
         .into_iter()
         .map(OsString::from)
         .collect();
     args.extend(ssh_args.iter().map(OsString::from));
-    if add_accept_new {
+    if let Some(policy) = host_key_policy {
         args.push("-o".into());
-        args.push("StrictHostKeyChecking=accept-new".into());
+        args.push(format!("StrictHostKeyChecking={policy}").into());
     }
     args.push("--".into());
     args.push(host.into());
@@ -236,12 +269,18 @@ fn build_ssh_args(
 }
 
 /// Check whether `target` should reactively fall back to port 2222 (`gliff-win`
-/// / `gliff-osx`) after a pre-handshake `Connection refused` on port 22.
+/// / `gliff-osx`) after port 22 led to no gliff server.
 ///
 /// Only triggers when nothing configured a port (no inline port, no `ssh://`
 /// port, no `-p`/`Port` in `ssh_args`, no `ProxyJump`/`ProxyCommand`, and no
-/// explicit `Port` in ssh config) and TCP port 2222 accepts connections.
-pub fn fallback_ssh_target(target: &SshTarget) -> Option<SshFallback> {
+/// explicit `Port` in ssh config) and TCP port 2222 accepts connections. When
+/// port 22 did answer, port 2222 must also present itself as gliff-osx or
+/// gliff-win, so that an unrelated service there never hides what is wrong
+/// on port 22.
+///
+/// When port 22 let us in, the key of the user's own gliff server is read over
+/// that connection and is the only new one trusted.
+pub fn fallback_ssh_target(target: &SshTarget, port22: Port22) -> Option<SshFallback> {
     let (host, inline_port) = split_host_port(&target.host);
     if inline_port.is_some() || ssh_uri_has_port(&target.host) || args_set_port(&target.ssh_args) {
         return None;
@@ -254,19 +293,141 @@ pub fn fallback_ssh_target(target: &SshTarget) -> Option<SshFallback> {
     if view.proxied || view.explicit_port || view.port != 22 {
         return None;
     }
-    if probe_port(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family) != PortState::Open {
-        return None;
-    }
-    let already_known =
-        view.known_hosts_elsewhere || host_in_known_hosts(&view.hostname, &view.known_hosts_files);
+    let first_contact = match port22 {
+        Port22::Refused => {
+            if probe_port(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family)
+                != PortState::Open
+            {
+                return None;
+            }
+            !view.host_is_known()
+        }
+        Port22::NoServer => false,
+        Port22::Denied { first_contact } => first_contact,
+    };
     let mut fallback = target.clone();
-    fallback.host = host;
+    fallback.host = host.clone();
     fallback.ssh_args.push("-p".into());
     fallback.ssh_args.push(GLIFF_ALT_SSH_PORT.to_string());
+    if port22 != Port22::Refused {
+        let server = gliff_server_on(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family)?;
+        let pinned = format!("[{}]:{GLIFF_ALT_SSH_PORT}", view.hostname);
+        // A key that is already known for port 2222 has to be the one there.
+        if port22 == Port22::NoServer && !host_in_known_hosts(&pinned, &view.known_hosts_files) {
+            match host_key_of(server, &target.ssh_args, &host)
+                .as_deref()
+                .and_then(trust_only_for_this_run)
+            {
+                Some(option) => fallback.ssh_args.extend(["-o".into(), option]),
+                None => tracing::debug!("could not read the key of the server on port 2222"),
+            }
+        }
+    }
     Some(SshFallback {
         target: fallback,
-        accept_new_host_keys: !already_known,
+        accept_new_host_keys: first_contact,
     })
+}
+
+/// A gliff server with an ssh server of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GliffServer {
+    Osx,
+    Win,
+}
+
+impl GliffServer {
+    /// Recognise one by the identification string its ssh server opens with.
+    fn from_banner(line: &str) -> Option<Self> {
+        match line.trim_end().strip_prefix("SSH-2.0-")? {
+            "gliff_osx" => Some(Self::Osx),
+            "gliff_win" => Some(Self::Win),
+            _ => None,
+        }
+    }
+
+    /// Where it keeps its host key, as seen from the home directory an ssh
+    /// login starts in. Other accounts of that machine cannot write to the
+    /// first, and `ssh-keygen` refuses a key file others own or can read.
+    fn host_key_file(self) -> &'static str {
+        match self {
+            Self::Osx => "Library/Application Support/gliff-osx/ssh_host_ed25519_key",
+            Self::Win => "C:/ProgramData/gliff-win/ssh_host_ed25519_key",
+        }
+    }
+}
+
+/// The gliff server that answers on `host:port`, if one does.
+fn gliff_server_on(host: &str, port: u16, family: AddressFamily) -> Option<GliffServer> {
+    let addrs = select_probe_addrs((host, port).to_socket_addrs().ok()?, family);
+    addrs.iter().find_map(|addr| {
+        let mut stream = TcpStream::connect_timeout(addr, PORT_PROBE_TIMEOUT).ok()?;
+        let deadline = Instant::now() + BANNER_TIMEOUT;
+        let mut line = Vec::new();
+        while !line.contains(&b'\n') && line.len() < 256 {
+            // Out of time leaves zero, which is refused.
+            let left = deadline.saturating_duration_since(Instant::now());
+            stream.set_read_timeout(Some(left)).ok()?;
+            let mut chunk = [0u8; 256];
+            match stream.read(&mut chunk).ok()? {
+                0 => return None,
+                n => line.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let line = line.split(|&b| b == b'\n').next()?;
+        GliffServer::from_banner(std::str::from_utf8(line).ok()?)
+    })
+}
+
+/// Read the public half of the gliff server's host key over port 22, whose
+/// own key ssh has just verified. Reading the user's file, rather than asking
+/// whatever listens on port 2222, keeps other accounts of a shared machine
+/// from passing off a server of theirs.
+fn host_key_of(server: GliffServer, ssh_args: &[String], host: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("ssh");
+    for option in [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "ForwardAgent=no",
+        "ClearAllForwardings=yes",
+    ] {
+        cmd.args(["-o", option]);
+    }
+    cmd.arg("-T")
+        .args(ssh_args)
+        .arg("--")
+        .arg(host)
+        .arg(format!("ssh-keygen -y -f \"{}\"", server.host_key_file()));
+    let out = run_cmd_with_timeout(cmd, HOST_KEY_TIMEOUT)?;
+    out.status
+        .success()
+        .then(|| ed25519_public_key(&String::from_utf8_lossy(&out.stdout)))?
+}
+
+/// The Ed25519 key in the output of `ssh-keygen -y` as `ssh-ed25519 BASE64`.
+/// Nothing but a well-formed one passes, since it goes into an ssh option.
+fn ed25519_public_key(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let key = line
+            .strip_prefix("ssh-ed25519 ")?
+            .split_whitespace()
+            .next()?;
+        let well_formed = key.len() == 68
+            && key.starts_with("AAAAC3NzaC1lZDI1NTE5AAAAI")
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+        well_formed.then(|| format!("ssh-ed25519 {key}"))
+    })
+}
+
+/// The ssh option that makes `key` a known one for a single run, without
+/// writing to the user's `known_hosts`.
+fn trust_only_for_this_run(key: &str) -> Option<String> {
+    let echo = ["/usr/bin/echo", "/bin/echo"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())?;
+    Some(format!("KnownHostsCommand={echo} * {key}"))
 }
 
 /// Inspect OpenSSH's effective `IdentityFile`s and `IdentityAgent` for `target`
@@ -517,6 +678,9 @@ fn run_cmd_with_timeout(mut cmd: std::process::Command, timeout: Duration) -> Op
 /// running, such as one a `Match exec` started, can hold them for good.
 const PIPE_GRACE: Duration = Duration::from_millis(250);
 
+/// How much of a command's output is kept; the rest is read and dropped.
+const MOST_OUTPUT: usize = 1 << 20;
+
 /// A pipe being read to its end on a thread of its own.
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
@@ -533,9 +697,10 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
             if n == 0 {
                 break;
             }
-            into.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(&chunk[..n]);
+            let mut into = into.lock().unwrap_or_else(|e| e.into_inner());
+            if into.len() < MOST_OUTPUT {
+                into.extend_from_slice(&chunk[..n]);
+            }
         }
         let _ = done.send(());
     });
@@ -557,11 +722,10 @@ struct SshConfigOutput {
     stderr: String,
 }
 
-/// Whether ssh's effective StrictHostKeyChecking for this host is the default
-/// `ask`, i.e. neither ssh config nor ssh_args set it.
-fn host_key_checking_is_default(ssh_args: &[String], host: &str) -> bool {
-    ssh_config_brief(ssh_args, host)
-        .is_some_and(|out| out.stdout.lines().any(|l| l == "stricthostkeychecking ask"))
+/// Whether ssh's effective StrictHostKeyChecking in `ssh -G` output is the
+/// default `ask`, i.e. neither ssh config nor ssh_args set it.
+fn host_key_checking_is_default(config: &str) -> bool {
+    config.lines().any(|l| l == "stricthostkeychecking ask")
 }
 
 fn ssh_config_brief(ssh_args: &[String], host: &str) -> Option<SshConfigOutput> {
@@ -594,6 +758,10 @@ fn ssh_config_verbose(ssh_args: &[String], host: &str) -> Option<SshConfigOutput
 /// The port gliff-osx and gliff-win serve ssh on when port 22 is taken by
 /// the system's own server, or not available to a user app.
 const GLIFF_ALT_SSH_PORT: u16 = 2222;
+/// How long the host may take to report the key of its gliff server.
+const HOST_KEY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the server on port 2222 may take to identify itself.
+const BANNER_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long one TCP probe of a candidate port may take.
 const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
@@ -822,9 +990,21 @@ struct SshConfigView {
     known_hosts_files: Vec<PathBuf>,
     /// Known hosts may also be somewhere this cannot look.
     known_hosts_elsewhere: bool,
+    /// The name ssh files this host's key under in place of its own.
+    host_key_alias: Option<String>,
 }
 
 impl SshConfigView {
+    /// Whether ssh may already know a key for this host.
+    fn host_is_known(&self) -> bool {
+        let name = match (&self.host_key_alias, self.port) {
+            (Some(alias), _) => alias.clone(),
+            (None, 22) => self.hostname.clone(),
+            (None, port) => format!("[{}]:{port}", self.hostname),
+        };
+        self.known_hosts_elsewhere || host_in_known_hosts(&name, &self.known_hosts_files)
+    }
+
     fn parse(output: &str) -> Option<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self::parse_with_home(output, home.as_deref())
@@ -835,6 +1015,7 @@ impl SshConfigView {
         let mut address_family = AddressFamily::Any;
         let mut known_hosts_files = Vec::new();
         let mut known_hosts_elsewhere = false;
+        let mut host_key_alias = None;
         for line in output.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
@@ -843,6 +1024,7 @@ impl SshConfigView {
             match key {
                 "hostname" => hostname = Some(value.to_owned()),
                 "port" => port = value.parse().ok(),
+                "hostkeyalias" => host_key_alias = Some(value.to_owned()),
                 "proxyjump" | "proxycommand" => proxied |= !value.eq_ignore_ascii_case("none"),
                 "addressfamily" => {
                     address_family = match value {
@@ -871,6 +1053,7 @@ impl SshConfigView {
             address_family,
             known_hosts_files,
             known_hosts_elsewhere,
+            host_key_alias,
         })
     }
 }
@@ -966,7 +1149,7 @@ mod tests {
     #[test]
     fn host_cannot_supply_ssh_options() {
         let host = "-oProxyCommand=touch /tmp/unwanted";
-        let args: Vec<_> = build_ssh_args(&[], host, "gliff-server", &[], true)
+        let args: Vec<_> = build_ssh_args(&[], host, "gliff-server", &[], None)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1018,7 +1201,7 @@ mod tests {
     fn inline_port_translates_to_dash_p() {
         let target = SshTarget::new("2@192.168.1.75:2222");
         let (host, ssh_args) = target_with_inline_port(&target);
-        let args: Vec<_> = build_ssh_args(&ssh_args, &host, &target.server_bin, &[], false)
+        let args: Vec<_> = build_ssh_args(&ssh_args, &host, &target.server_bin, &[], None)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1064,6 +1247,7 @@ mod tests {
                     PathBuf::from("/etc/ssh/kh"),
                 ],
                 known_hosts_elsewhere: false,
+                host_key_alias: None,
             })
         );
         let jumped = "hostname 10.0.0.2\nport 22\nproxyjump bastion\n";
@@ -1284,6 +1468,97 @@ debug2: match not found
             .filter(|_| terminal.try_send(vec![b'x']).is_ok())
             .count();
         assert!((64..=65).contains(&sent), "{sent}");
+    }
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+
+    #[test]
+    fn only_a_well_formed_host_key_is_taken() {
+        let commented = format!("{KEY} me@mac\r\n");
+        assert_eq!(ed25519_public_key(&commented).as_deref(), Some(KEY));
+        for bad in [
+            String::new(),
+            "zsh: command not found: ssh-keygen".into(),
+            "ssh-ed25519".into(),
+            KEY.replace("ssh-ed25519", "ssh-rsa"),
+            format!("{KEY}AAAA"),
+            KEY.replace("Hh4f", "%h4f").replace("HR4f", "%R4f"),
+        ] {
+            assert_eq!(ed25519_public_key(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_gliff_server_is_recognised_on_the_alternative_port() {
+        let answer = |banner: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                io::Write::write_all(&mut stream, banner.as_bytes()).unwrap();
+            });
+            let found = gliff_server_on("127.0.0.1", port, AddressFamily::Inet);
+            server.join().unwrap();
+            found
+        };
+        assert_eq!(answer("SSH-2.0-gliff_osx\r\n"), Some(GliffServer::Osx));
+        assert_eq!(answer("SSH-2.0-gliff_win\r\n"), Some(GliffServer::Win));
+        assert_eq!(answer("SSH-2.0-OpenSSH_10.6\r\n"), None);
+        assert_eq!(answer("HTTP/1.1 400 Bad Request\r\n"), None);
+        assert_eq!(answer(""), None);
+    }
+
+    /// Ask the real ssh about a known host: its name on either port and an
+    /// alias must count, whatever the attempt on port 22 printed.
+    #[test]
+    fn a_known_host_never_gets_a_new_key_accepted() {
+        if !installed("ssh") || !installed("ssh-keygen") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let known = dir.path().join("known_hosts");
+        std::fs::write(&known, format!("box,[box]:2222,alias {KEY}\n")).unwrap();
+        let command = |host: &str, extra: &[&str], accept_new: bool| {
+            let mut target = SshTarget::new(host);
+            target.ssh_args = [
+                "-F",
+                "/dev/null",
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+            ]
+            .map(String::from)
+            .to_vec();
+            target
+                .ssh_args
+                .push(format!("UserKnownHostsFile={}", known.display()));
+            target.ssh_args.extend(extra.iter().map(|a| a.to_string()));
+            let (cmd, first_contact) = ssh_command(&target, accept_new);
+            let policy = cmd
+                .as_std()
+                .get_args()
+                .filter_map(|a| a.to_str()?.strip_prefix("StrictHostKeyChecking="))
+                .map(str::to_owned)
+                .next();
+            (policy, first_contact)
+        };
+        let new = Some("accept-new".to_owned());
+        assert_eq!(command("other", &[], true), (new.clone(), true));
+        assert_eq!(command("box", &[], true), (new.clone(), false));
+        assert_eq!(command("box:2222", &[], true), (new.clone(), false));
+        assert_eq!(command("box:2200", &[], true), (new.clone(), true));
+        assert_eq!(
+            command("other", &["-o", "HostKeyAlias=alias"], true),
+            (new, false)
+        );
+        // Without a new key to accept, ssh must refuse rather than ask.
+        assert_eq!(command("other", &[], false), (Some("yes".into()), false));
+        // What the user set stays, and nothing is added to it.
+        assert_eq!(
+            command("other", &["-o", "StrictHostKeyChecking=no"], true),
+            (Some("no".into()), false)
+        );
     }
 
     #[test]
