@@ -92,9 +92,9 @@ pub enum Port22 {
 pub struct SshFallback {
     pub target: SshTarget,
     /// Whether unknown host keys may be trusted on first use. Disabled when
-    /// `known_hosts` already has an entry for this host (on port 22), so an
-    /// attacker resetting port 22 cannot downgrade a known host to an untrusted
-    /// listener on port 2222.
+    /// `known_hosts` already has an entry for this host, on port 22 or 2222,
+    /// so an attacker resetting port 22 cannot downgrade a known host to an
+    /// untrusted listener on port 2222.
     pub accept_new_host_keys: bool,
 }
 
@@ -316,7 +316,7 @@ pub fn fallback_ssh_target(target: &SshTarget, port22: Port22) -> Option<SshFall
         let server = gliff_server_on(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family)?;
         // What ssh already goes by for port 2222 has to decide there: a key on
         // file, or a KnownHostsCommand of the user's that ours would replace.
-        if port22 == Port22::NoServer && !view.key_is_known(GLIFF_ALT_SSH_PORT) {
+        if port22 == Port22::NoServer && view.is_new_on_gliff_port() {
             match host_key_of(server, &target.ssh_args, &host)
                 .as_deref()
                 .and_then(trust_only_for_this_run)
@@ -328,7 +328,7 @@ pub fn fallback_ssh_target(target: &SshTarget, port22: Port22) -> Option<SshFall
     }
     Some(SshFallback {
         target: fallback,
-        accept_new_host_keys: first_contact,
+        accept_new_host_keys: first_contact && view.is_new_on_gliff_port(),
     })
 }
 
@@ -1014,6 +1014,12 @@ impl SshConfigView {
         self.key_is_known(self.port)
     }
 
+    /// Whether a new key may be accepted on port 2222. One on file has to
+    /// match, even if the user's own `StrictHostKeyChecking no` would go on.
+    fn is_new_on_gliff_port(&self) -> bool {
+        !self.key_is_known(GLIFF_ALT_SSH_PORT)
+    }
+
     /// Whether ssh may already know a key for this host on `port`. An alias
     /// is one name for every port.
     fn key_is_known(&self, port: u16) -> bool {
@@ -1644,6 +1650,14 @@ debug2: match not found
         assert!(known("hostname stale\n"));
         assert!(!known("hostname box\n"));
         assert!(known("hostname box\nhostkeyalias alias\n"));
+        // Known on port 2222 only: new on port 22, but not for the fallback.
+        let config = format!(
+            "port 22\nhostname stale\nuserknownhostsfile {}\n",
+            file.display()
+        );
+        let view = SshConfigView::parse(&config).unwrap();
+        assert!(!view.host_is_known());
+        assert!(!view.is_new_on_gliff_port());
         // With an alias, ssh does not look at the host's own name.
         assert!(!known("hostname stale\nhostkeyalias other\n"));
         // A command of the user's may know the key, and ours would replace it.
