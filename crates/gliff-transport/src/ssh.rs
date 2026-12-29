@@ -205,15 +205,17 @@ fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) {
 fn ssh_command(target: &SshTarget, accept_new_host_keys: bool) -> (Command, bool) {
     let (host, ssh_args) = target_with_inline_port(target);
     let config = ssh_config_brief(&ssh_args, &host).map(|out| out.stdout);
-    let policy = config
-        .as_deref()
-        .filter(|c| host_key_checking_is_default(c))
-        .map(|_| match accept_new_host_keys {
-            true => "accept-new",
-            // Not ssh's own `ask`, which would wait for an answer in the
-            // terminal gliff was started from.
-            false => "yes",
-        });
+    let policy = if accept_new_host_keys {
+        config
+            .as_deref()
+            .is_some_and(host_key_checking_is_default)
+            .then_some("accept-new")
+    } else {
+        // Whatever the user set, and even if ssh config could not be read:
+        // gliff chose to come here, not the user. It also keeps ssh's own
+        // `ask` from waiting for an answer in the terminal.
+        Some("yes")
+    };
     let first_contact = accept_new_host_keys
         && policy.is_some()
         && config
@@ -255,11 +257,12 @@ fn build_ssh_args(
         .into_iter()
         .map(OsString::from)
         .collect();
-    args.extend(ssh_args.iter().map(OsString::from));
+    // Before `ssh_args`, since ssh keeps the first value it is given.
     if let Some(policy) = host_key_policy {
         args.push("-o".into());
         args.push(format!("StrictHostKeyChecking={policy}").into());
     }
+    args.extend(ssh_args.iter().map(OsString::from));
     args.push("--".into());
     args.push(host.into());
     args.push(server_bin.into());
@@ -311,9 +314,9 @@ pub fn fallback_ssh_target(target: &SshTarget, port22: Port22) -> Option<SshFall
     fallback.ssh_args.push(GLIFF_ALT_SSH_PORT.to_string());
     if port22 != Port22::Refused {
         let server = gliff_server_on(&view.hostname, GLIFF_ALT_SSH_PORT, view.address_family)?;
-        let pinned = format!("[{}]:{GLIFF_ALT_SSH_PORT}", view.hostname);
-        // A key that is already known for port 2222 has to be the one there.
-        if port22 == Port22::NoServer && !host_in_known_hosts(&pinned, &view.known_hosts_files) {
+        // What ssh already goes by for port 2222 has to decide there: a key on
+        // file, or a KnownHostsCommand of the user's that ours would replace.
+        if port22 == Port22::NoServer && !view.key_is_known(GLIFF_ALT_SSH_PORT) {
             match host_key_of(server, &target.ssh_args, &host)
                 .as_deref()
                 .and_then(trust_only_for_this_run)
@@ -995,9 +998,15 @@ struct SshConfigView {
 }
 
 impl SshConfigView {
-    /// Whether ssh may already know a key for this host.
+    /// Whether ssh may already know a key for this host on the port in use.
     fn host_is_known(&self) -> bool {
-        let name = match (&self.host_key_alias, self.port) {
+        self.key_is_known(self.port)
+    }
+
+    /// Whether ssh may already know a key for this host on `port`. An alias
+    /// is one name for every port.
+    fn key_is_known(&self, port: u16) -> bool {
+        let name = match (&self.host_key_alias, port) {
             (Some(alias), _) => alias.clone(),
             (None, 22) => self.hostname.clone(),
             (None, port) => format!("[{}]:{port}", self.hostname),
@@ -1559,6 +1568,68 @@ debug2: match not found
             command("other", &["-o", "StrictHostKeyChecking=no"], true),
             (Some("no".into()), false)
         );
+    }
+
+    /// Ask the real ssh what the fallback's arguments come to, with the user's
+    /// own setting in ssh config and on the command line.
+    #[test]
+    fn a_fallback_without_a_trusted_key_is_always_strict() {
+        if !installed("ssh") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for setting in ["accept-new", "no", "ask"] {
+            let config = dir.path().join(setting);
+            std::fs::write(&config, format!("StrictHostKeyChecking {setting}\n")).unwrap();
+            for extra in [None, Some(format!("StrictHostKeyChecking={setting}"))] {
+                let mut target = SshTarget::new("box");
+                target.ssh_args = vec!["-F".into(), config.display().to_string()];
+                if let Some(extra) = extra {
+                    target.ssh_args.extend(["-o".into(), extra]);
+                }
+                let (cmd, _) = ssh_command(&target, false);
+                let out = std::process::Command::new("ssh")
+                    .arg("-G")
+                    .args(cmd.as_std().get_args())
+                    .output()
+                    .unwrap();
+                let effective = String::from_utf8_lossy(&out.stdout).into_owned();
+                assert!(
+                    effective.lines().any(|l| l == "stricthostkeychecking true"),
+                    "{setting}: {effective}"
+                );
+            }
+        }
+        // ssh config that cannot be read must not loosen it either.
+        let mut broken = SshTarget::new("box");
+        broken.ssh_args = vec!["-F".into(), "/nonexistent/config".into()];
+        let (cmd, first_contact) = ssh_command(&broken, false);
+        assert!(cmd
+            .as_std()
+            .get_args()
+            .any(|a| a == "StrictHostKeyChecking=yes"));
+        assert!(!first_contact);
+    }
+
+    #[test]
+    fn a_key_is_looked_up_under_the_name_ssh_uses() {
+        if !installed("ssh-keygen") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts");
+        std::fs::write(&file, format!("alias,[stale]:2222 {KEY}\n")).unwrap();
+        let known = |lines: &str| {
+            let config = format!("port 22\nuserknownhostsfile {}\n{lines}", file.display());
+            SshConfigView::parse(&config).unwrap().key_is_known(2222)
+        };
+        assert!(known("hostname stale\n"));
+        assert!(!known("hostname box\n"));
+        assert!(known("hostname box\nhostkeyalias alias\n"));
+        // With an alias, ssh does not look at the host's own name.
+        assert!(!known("hostname stale\nhostkeyalias other\n"));
+        // A command of the user's may know the key, and ours would replace it.
+        assert!(known("hostname box\nknownhostscommand /usr/bin/keys %H\n"));
     }
 
     #[test]
