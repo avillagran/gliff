@@ -597,13 +597,13 @@ impl Decoder {
         // The decoders run through VA-API, which knows nothing of Vulkan's
         // semaphores: wait for their surfaces before the recombine reads them.
         self.main.wait(main_idx)?;
-        if let (Some(dec), Some(i)) = (&self.aux, aux_idx) {
+        if let (Some(dec), Some(i)) = (&mut self.aux, aux_idx) {
             dec.wait(i)?;
         }
         let t_wait = t0.elapsed() - t_main - t_aux;
         let main_img = self.main.image(main_idx)?;
-        let aux_img = match (&mut self.aux, aux_idx) {
-            (Some(dec), Some(i)) => Some(dec.image(i)?),
+        let aux_img = match (&self.aux, aux_idx) {
+            (Some(d), Some(i)) => Some(d.image(i)?),
             _ => None,
         };
         let (dst, _) = &self.outputs[idx];
@@ -645,22 +645,25 @@ impl Decoder {
 struct DecodeStream {
     gpu: Arc<Gpu>,
     dec: H264Decoder,
-    /// Imported Vulkan images, populated lazily per surface index only after
-    /// that surface has been decoded into and synced. Exporting an undecoded
-    /// surface breaks VA-API drivers such as `libva-v4l2request` that finalize
-    /// a surface's aligned CAPTURE layout on its first decode and reject later
-    /// decodes into an already-exported layout.
+    /// Imported Vulkan images, populated by `wait` only after a surface has
+    /// been decoded into and synced. Exporting an undecoded surface breaks
+    /// VA-API drivers such as `libva-v4l2request` that finalize a surface's
+    /// aligned CAPTURE layout on its first decode and reject later decodes
+    /// into an already-exported layout.
     images: Vec<Option<Image>>,
     generation: u64,
+    reexport_each_frame: bool,
 }
 
 impl DecodeStream {
     fn new(gpu: &Arc<Gpu>, width: u32, height: u32) -> Result<Self> {
+        let reexport_each_frame = gpu.va.vendor.contains("V4L2 stateful");
         Ok(Self {
             gpu: gpu.clone(),
             dec: H264Decoder::new(&gpu.va, &gpu.va_caps, width, height)?,
             images: Vec::new(),
             generation: 0,
+            reexport_each_frame,
         })
     }
 
@@ -668,26 +671,29 @@ impl DecodeStream {
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<usize>> {
         let idx = self.dec.decode(access_unit)?;
         if self.dec.generation() != self.generation {
-            self.images = std::iter::repeat_with(|| None)
-                .take(self.dec.surfaces().len())
-                .collect();
+            self.images = (0..self.dec.surfaces().len()).map(|_| None).collect();
             self.generation = self.dec.generation();
         }
         Ok(idx)
     }
 
-    fn wait(&self, idx: usize) -> Result<()> {
-        Ok(self.dec.surfaces()[idx].sync()?)
+    fn wait(&mut self, idx: usize) -> Result<()> {
+        let surface = &self.dec.surfaces()[idx];
+        surface.sync()?;
+        // Stateful V4L2 M2M decoders (such as Qualcomm Iris) bind a fresh
+        // CAPTURE buffer to the surface on each decode, so the exported
+        // dmabuf cannot be cached across frames.
+        if self.reexport_each_frame || self.images[idx].is_none() {
+            self.images[idx] = Some(import_decoded(&self.gpu, &surface.export()?)?);
+        }
+        Ok(())
     }
 
-    /// Return the imported Vulkan image for a surface that has finished
-    /// decoding, exporting and importing it on first use.
-    fn image(&mut self, idx: usize) -> Result<&Image> {
-        if self.images[idx].is_none() {
-            let desc = self.dec.surfaces()[idx].export()?;
-            self.images[idx] = Some(import_decoded(&self.gpu, &desc)?);
-        }
-        Ok(self.images[idx].as_ref().expect("populated above"))
+    fn image(&self, idx: usize) -> Result<&Image> {
+        self.images
+            .get(idx)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::Unsupported("decoded surface has no imported image".into()))
     }
 
     fn last_image(&self) -> Option<&Image> {
