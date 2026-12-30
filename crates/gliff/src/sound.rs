@@ -300,6 +300,7 @@ fn ssh_exec_command(target: &gliff_transport::SshTarget, remote_cmd: String) -> 
     ssh_args.extend(target.ssh_args.iter().cloned());
     let mut exec = gliff_transport::SshExecTarget::new(host, remote_cmd);
     exec.ssh_args = ssh_args;
+    exec.accept_new_host_keys = target.accept_new_host_keys;
     let argv = gliff_transport::ssh_exec_argv(&exec);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);

@@ -58,6 +58,7 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -318,6 +319,8 @@ struct Session {
     remember_login: Cell<bool>,
     /// An ssh machine that did not answer was checked for RDP and RustDesk.
     probed: Cell<bool>,
+    /// ssh had no key for the machine when the tab first connected to it.
+    first_contact: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -369,6 +372,7 @@ impl Session {
             asking: Cell::new(false),
             remember_login: Cell::new(false),
             probed: Cell::new(false),
+            first_contact: Arc::default(),
         }
     }
 }
@@ -2029,6 +2033,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let first_contact = s.first_contact.clone();
     std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -2040,6 +2045,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 input: input_rx,
                 keymap,
                 login,
+                first_contact,
             }
             .run(shutdown_rx);
         })
@@ -2162,44 +2168,39 @@ fn probe_foreign(ui: Rc<App>, s: Rc<Session>) {
     let host = orig_target.host.clone();
     glib::spawn_future_local(async move {
         // Fast auto-switch to port 2222 when `gliff-win` or `gliff-osx` answers there.
-        if gliff_transport::split_host_port(&host).1.is_none() {
-            let probe_host = host.clone();
-            let is_gliff_2222 = gtk::gio::spawn_blocking(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()
-                    .is_some_and(|rt| {
-                        rt.block_on(gliff_transport::probe_gliff_ssh_port(&probe_host, 2222))
-                    })
-            })
-            .await
-            .unwrap_or(false);
-
-            if is_gliff_2222 {
-                // It connected meanwhile, or the tab was closed.
-                if s.connected.get()
-                    || find_session(&ui, &s.name).is_none_or(|o| !Rc::ptr_eq(&o, &s))
-                {
-                    return;
-                }
-                let new_name = gliff_transport::with_ssh_port(&host, 2222);
-                tracing::info!(machine = %s.name, target = %new_name, "found Gliff SSH server on port 2222; switching automatically");
-                let mut next_target = orig_target;
-                next_target.host = new_name.clone();
-                update_config(&ui, |c| c.rename(&s.name, &new_name));
-                stop_session(&ui, &s.name);
-                match find_session(&ui, &new_name) {
-                    Some(open) => show_session(&ui, &open),
-                    None => open_session(&ui, Endpoint::Ssh(next_target)),
-                }
-                show_address_bar(&ui, false);
-                show_hint(
-                    &ui,
-                    &format!("Found Gliff server on port 2222 — connecting to {new_name}"),
-                );
+        let first_contact = s.first_contact.load(Ordering::Relaxed);
+        let found = gtk::gio::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?
+                .block_on(gliff_transport::gliff_port_target(
+                    &orig_target,
+                    first_contact,
+                ))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(next_target) = found {
+            // It connected meanwhile, or the tab was closed.
+            if s.connected.get() || find_session(&ui, &s.name).is_none_or(|o| !Rc::ptr_eq(&o, &s)) {
                 return;
             }
+            let new_name = next_target.host.clone();
+            tracing::info!(machine = %s.name, target = %new_name, "found Gliff SSH server on port 2222; switching automatically");
+            update_config(&ui, |c| c.rename(&s.name, &new_name));
+            stop_session(&ui, &s.name);
+            match find_session(&ui, &new_name) {
+                Some(open) => show_session(&ui, &open),
+                None => open_session(&ui, Endpoint::Ssh(next_target)),
+            }
+            show_address_bar(&ui, false);
+            show_hint(
+                &ui,
+                &format!("Found Gliff server on port 2222 — connecting to {new_name}"),
+            );
+            return;
         }
 
         let Some(kind) = foreign_ui::probe(&host).await else {
@@ -2300,6 +2301,39 @@ fn offer_update_host_key(
         s.retries.set(0);
         s.gave_up.set(false);
         start_session(ui_cb.clone(), s.clone());
+    });
+    dialog.present(Some(&ui.window));
+}
+
+/// Ask before trusting a new key from the gliff server found on port 2222 of
+/// a machine whose own key was already known: gliff went there by itself, and
+/// anyone on the network could answer.
+fn offer_trust_host_key(ui: Rc<App>, s: Rc<Session>, generation: u64, host: String) {
+    let body = format!(
+        "A Gliff server answers at {host}, but this computer has not seen its key before, \
+         and it already knew this machine.\n\n\
+         Connect only if you installed gliff-osx or gliff-win there."
+    );
+    let dialog = adw::AlertDialog::new(Some(&format!("Trust the server at {host}?")), Some(&body));
+    dialog.set_heading_use_markup(false);
+    dialog.set_body_use_markup(false);
+    dialog.add_responses(&[("cancel", "Cancel"), ("trust", "Trust & Connect")]);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let ui_cb = ui.clone();
+    dialog.connect_response(None, move |_, response| {
+        let current = s.generation.get() == generation
+            && find_session(&ui_cb, &s.name).is_some_and(|open| Rc::ptr_eq(&open, &s));
+        let Endpoint::Ssh(target) = &s.endpoint else {
+            return;
+        };
+        if response != "trust" || !current {
+            return;
+        }
+        let mut target = target.clone();
+        target.accept_new_host_keys = true;
+        stop_session(&ui_cb, &s.name);
+        open_session(&ui_cb, Endpoint::Ssh(target));
     });
     dialog.present(Some(&ui.window));
 }
@@ -2689,6 +2723,14 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         "SSH host key changed — confirm update to reconnect",
                     );
                     offer_update_host_key(ui.clone(), s.clone(), generation, host, details);
+                    return glib::ControlFlow::Break;
+                }
+                Status::HostKeyUnknown(host) => {
+                    tracing::warn!(machine = %s.name, %host, "SSH host key not known");
+                    show_disconnected(&ui, &s);
+                    s.gave_up.set(true);
+                    set_status(&ui, &s, "SSH host key not known — confirm to connect");
+                    offer_trust_host_key(ui.clone(), s.clone(), generation, host);
                     return glib::ControlFlow::Break;
                 }
                 Status::Error(e) => {
