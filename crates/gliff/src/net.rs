@@ -6,6 +6,7 @@
 //! and plain values cross to the GTK thread.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -126,6 +127,9 @@ pub enum Status {
         host: String,
         details: String,
     },
+    /// The server gliff found by itself on port 2222 of this host showed a
+    /// key ssh does not know, on a host that was known before.
+    HostKeyUnknown(String),
     Error(String),
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
@@ -158,6 +162,10 @@ struct HostKeyChanged {
     details: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the host key of {0} is not known")]
+struct HostKeyUnknown(String);
+
 /// The remote shell could not find the server binary.
 #[derive(Debug, thiserror::Error)]
 #[error("gliff-server is not installed on the remote machine")]
@@ -189,6 +197,10 @@ fn error_status(e: anyhow::Error) -> Status {
     }
     e.downcast::<HostKeyChanged>()
         .map(|HostKeyChanged { host, details }| Status::HostKeyChanged { host, details })
+        .or_else(|e| {
+            e.downcast::<HostKeyUnknown>()
+                .map(|HostKeyUnknown(host)| Status::HostKeyUnknown(host))
+        })
         .or_else(|e| {
             e.downcast::<Incompatible>()
                 .map(|Incompatible(message)| Status::Incompatible(message))
@@ -451,6 +463,8 @@ pub struct Worker {
     pub keymap: Keymap,
     /// For a foreign endpoint, what to log in with.
     pub login: Option<Login>,
+    /// Set once ssh connects to a machine it had no key for.
+    pub first_contact: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -573,6 +587,9 @@ impl Worker {
                 }
                 let ssh_target_for_save = target.clone();
                 let mut ssh = spawn_ssh(target)?;
+                if ssh.first_contact {
+                    self.first_contact.store(true, Ordering::Relaxed);
+                }
                 let stderr_tail = ssh.stderr_tail();
                 let on_connected: Option<Box<dyn FnOnce()>> = Some(Box::new(move || {
                     if let Some(save) = pending_save.lock().ok().and_then(|mut g| g.take()) {
@@ -602,9 +619,14 @@ impl Worker {
                         tokio::time::timeout(std::time::Duration::from_secs(1), ssh.child.wait())
                             .await;
                     let tail = stderr_tail.lock().map(|g| g.join("\n")).unwrap_or_default();
-                    if tail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
-                        || tail.contains("Host key verification failed")
+                    let changed = tail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED");
+                    if !changed
+                        && !target.accept_new_host_keys
+                        && tail.contains("Host key verification failed")
                     {
+                        return Err(HostKeyUnknown(target.host.clone()).into());
+                    }
+                    if changed || tail.contains("Host key verification failed") {
                         return Err(HostKeyChanged {
                             host: target.host.clone(),
                             details: tail,
